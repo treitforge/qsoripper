@@ -21,8 +21,6 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $startScript = Join-Path $repoRoot 'start-qsoripper.ps1'
 $stopScript = Join-Path $repoRoot 'stop-qsoripper.ps1'
-$engineStatePath = Join-Path (Join-Path $repoRoot 'artifacts') 'run'
-$engineStatePath = Join-Path $engineStatePath 'qsoripper-engine.json'
 $dotnetRoot = Join-Path (Join-Path $repoRoot 'src') 'dotnet'
 $cliRoot = Join-Path $dotnetRoot 'QsoRipper.Cli'
 $cliProject = Join-Path $cliRoot 'QsoRipper.Cli.csproj'
@@ -35,8 +33,14 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
 }
 
 $runId = [Guid]::NewGuid().ToString('N')
-$runDirectory = Join-Path $OutputDirectory $runId
+$runDirectory = Join-Path ([IO.Path]::GetFullPath($OutputDirectory)) $runId
 $null = New-Item -ItemType Directory -Path $runDirectory -Force
+$engineRuntimeDirectory = Join-Path $runDirectory 'engine'
+$engineStatePath = Join-Path $engineRuntimeDirectory 'qsoripper-engine.json'
+$null = New-Item -ItemType Directory -Path $engineRuntimeDirectory
+# Stop the Rust engine's dotenv search at the test directory.
+$null = New-Item -ItemType File -Path (Join-Path $engineRuntimeDirectory '.env')
+$script:engineEndpoint = $null
 
 $stationCallsign = 'K7TST'
 $profileName = 'Conformance'
@@ -53,7 +57,8 @@ function Write-Step([string]$Message) {
 }
 
 function Stop-TestEngine {
-    & $stopScript | Out-Null
+    & $stopScript -RuntimeDirectory $engineRuntimeDirectory | Out-Null
+    $script:engineEndpoint = $null
 }
 
 function Invoke-Cli {
@@ -69,15 +74,10 @@ function Invoke-Cli {
     $startInfo.RedirectStandardError = $true
     $startInfo.UseShellExecute = $false
     $startInfo.ArgumentList.Add($cliDll)
+    $startInfo.ArgumentList.Add('--endpoint')
+    $startInfo.ArgumentList.Add($script:engineEndpoint)
 
-    foreach ($name in @(
-            'QSORIPPER_QRZ_XML_USERNAME',
-            'QSORIPPER_QRZ_XML_PASSWORD',
-            'QSORIPPER_QRZ_USER_AGENT',
-            'QSORIPPER_QRZ_XML_BASE_URL',
-            'QSORIPPER_QRZ_LOGBOOK_API_KEY',
-            'QSORIPPER_QRZ_LOGBOOK_BASE_URL'
-        )) {
+    foreach ($name in @($startInfo.Environment.Keys | Where-Object { $_ -like 'QSORIPPER_*' })) {
         $null = $startInfo.Environment.Remove($name)
     }
 
@@ -122,6 +122,14 @@ function Get-StartedEngineState {
     }
 
     return Get-Content -LiteralPath $engineStatePath -Raw | ConvertFrom-Json
+}
+
+function Assert-TestEngineConfig([string]$ExpectedPath, [string]$ReportedPath) {
+    $pathComparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    if ([string]::IsNullOrWhiteSpace($ReportedPath) -or
+        -not [string]::Equals([IO.Path]::GetFullPath($ExpectedPath), [IO.Path]::GetFullPath($ReportedPath), $pathComparison)) {
+        throw 'The responding engine does not use the conformance config. Stopping before any test writes.'
+    }
 }
 
 function Get-ObjectPropertyValue {
@@ -266,10 +274,21 @@ function Start-TestEngine {
         [string]$SqlitePath
     )
 
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    try {
+        $listener.Start()
+        $listenAddress = $listener.LocalEndpoint.ToString()
+    }
+    finally {
+        $listener.Stop()
+    }
+
     $parameters = @{
         Engine = $EngineProfile
         ConfigPath = $ConfigPath
-        ForceRestart = $true
+        ListenAddress = $listenAddress
+        RuntimeDirectory = $engineRuntimeDirectory
+        Isolated = $true
     }
 
     if (-not [string]::IsNullOrWhiteSpace($Storage)) {
@@ -289,7 +308,32 @@ function Start-TestEngine {
         throw "Failed to start engine profile '$EngineProfile'."
     }
 
-    return Get-StartedEngineState
+    $state = Get-StartedEngineState
+    $script:engineEndpoint = "http://$($state.listenAddress)"
+    $statusResult = Invoke-Cli -Arguments @('--engine', $EngineProfile, 'setup', '--status', '--json')
+    # Setup status returns exit code 1 for an engine that needs setup.
+    $response = $statusResult.StdOut | ConvertFrom-Json -ErrorAction SilentlyContinue
+    $status = Get-ObjectPropertyValue -Object $response -Name 'status' -DefaultValue $null
+    Assert-TestEngineConfig -ExpectedPath $ConfigPath -ReportedPath (Get-ObjectPropertyValue -Object $status -Name 'configPath')
+
+    $runtimeResult = Invoke-Cli -Arguments @('--engine', $EngineProfile, 'config', '--json')
+    if ($runtimeResult.ExitCode -ne 0) {
+        throw 'Could not verify conformance storage. Stopping before any test writes.'
+    }
+    $runtime = $runtimeResult.StdOut | ConvertFrom-Json
+    $expectedStorage = if ($Storage -eq 'memory') { 'memory' } else { 'sqlite' }
+    if ($runtime.activeStorageBackend -ne $expectedStorage) {
+        throw 'The engine does not use the expected conformance storage backend. Stopping before any test writes.'
+    }
+    if ($expectedStorage -eq 'sqlite') {
+        $reportedDatabase = [IO.Path]::GetFullPath($runtime.persistenceLocation)
+        $relativePath = [IO.Path]::GetRelativePath((Split-Path -Parent $ConfigPath), $reportedDatabase)
+        if ([IO.Path]::IsPathRooted($relativePath) -or $relativePath -eq '..' -or
+            $relativePath.StartsWith("..$([IO.Path]::DirectorySeparatorChar)")) {
+            throw 'The engine database is outside the conformance directory. Stopping before any test writes.'
+        }
+    }
+    return $state
 }
 
 function Invoke-ConformanceScenario {
@@ -658,9 +702,6 @@ function Select-ScenarioResult {
 }
 
 try {
-    Write-Step 'Stopping any existing tracked engine'
-    Stop-TestEngine
-
     if (-not $SkipBuild -or -not (Test-Path -LiteralPath $cliDll)) {
         Write-Step 'Building QsoRipper CLI (Release)'
         dotnet build $cliProject -c Release

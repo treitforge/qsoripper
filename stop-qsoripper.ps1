@@ -7,12 +7,14 @@
 param(
     [string]$Engine,
     [switch]$All,
-    [int]$TimeoutSeconds = 15
+    [int]$TimeoutSeconds = 15,
+    [string]$RuntimeDirectory = (Join-Path $PSScriptRoot 'artifacts' 'run')
 )
 
 $ErrorActionPreference = 'Stop'
 
-$runtimeDirectory = Join-Path $PSScriptRoot 'artifacts' | Join-Path -ChildPath 'run'
+. (Join-Path $PSScriptRoot 'scripts' 'EngineProcess.ps1')
+
 $legacyStatePath = Join-Path $runtimeDirectory 'qsoripper-engine.json'
 $stateGlob = 'qsoripper-engine-*.json'
 
@@ -106,7 +108,7 @@ function Wait-ForProcessStop([int]$ProcessId, [int]$TimeoutSeconds) {
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     while ([DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 200
-        if ($null -eq (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
+        if (Test-ProcessStopped -ProcessId $ProcessId) {
             return $true
         }
     }
@@ -192,7 +194,7 @@ foreach ($processId in $targetProcessIds) {
         'engine'
     }
 
-    if ($null -eq $process) {
+    if ($null -eq $process -or (Test-ProcessStopped -ProcessId $process.Id)) {
         foreach ($entry in $entriesForProcess) {
             Remove-Item -LiteralPath $entry.Path -Force -ErrorAction SilentlyContinue
         }

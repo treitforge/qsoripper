@@ -336,6 +336,7 @@ internal sealed class UxFixtureEngineClient : IEngineClient
             return Task.FromResult(
                 new SyncWithQrzResponse
                 {
+                    Complete = true,
                     UploadedRecords = uploadedCount,
                     DownloadedRecords = 0
                 });

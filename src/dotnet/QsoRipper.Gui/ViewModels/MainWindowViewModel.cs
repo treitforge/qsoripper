@@ -379,6 +379,12 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
                 return;
             }
 
+            if (!response.Complete)
+            {
+                SyncStatusText = "Sync failed: the engine did not report completion.";
+                return;
+            }
+
             var up = response.UploadedRecords;
             var down = response.DownloadedRecords;
             var conflicts = response.ConflictRecords;

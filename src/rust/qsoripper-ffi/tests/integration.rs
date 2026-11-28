@@ -1,17 +1,9 @@
 //! Integration tests for the QsoRipper FFI library.
 //!
-//! These tests exercise the `extern "C"` functions end-to-end against a
-//! running `qsoripper-server`.  They are **skipped** when no server is
-//! reachable on `QSORIPPER_TEST_ENDPOINT` (default `http://127.0.0.1:50051`).
-//!
-//! To run:
-//! ```text
-//! # Terminal 1 — start the engine with in-memory storage
-//! ./start-qsoripper.ps1 -Storage memory
-//!
-//! # Terminal 2 — run the tests
-//! cargo test -p qsoripper-ffi --test integration
-//! ```
+//! These tests exercise the C ABI against a dedicated engine with memory storage.
+//! Set `QSORIPPER_TEST_ENDPOINT` to the test engine's loopback endpoint.
+//! Set `QSORIPPER_TEST_CONFIG_PATH` to its absolute, temporary config path.
+//! The engine tests skip when no test endpoint is specified.
 
 #![allow(
     unsafe_code,
@@ -24,7 +16,13 @@
 )]
 
 use std::ffi::CString;
-use std::net::TcpStream;
+use std::path::Path;
+use std::time::Duration;
+
+use qsoripper_core::proto::qsoripper::services::{
+    developer_control_service_client::DeveloperControlServiceClient,
+    setup_service_client::SetupServiceClient, GetRuntimeConfigRequest, GetSetupStatusRequest,
+};
 
 use qsoripper_ffi::{
     QsrLogQsoRequest, QsrLogQsoResult, QsrLookupResult, QsrQsoDetail, QsrQsoList, QsrRigStatus,
@@ -78,24 +76,56 @@ fn fill_buf(buf: &mut [u8], s: &str) {
     }
 }
 
-fn test_endpoint() -> String {
-    std::env::var("QSORIPPER_TEST_ENDPOINT")
-        .unwrap_or_else(|_| "http://127.0.0.1:50051".to_string())
-}
-
-/// Returns true if the gRPC server is listening.
-fn server_is_reachable() -> bool {
-    let endpoint = test_endpoint();
-    let addr = endpoint
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
-    TcpStream::connect(addr).is_ok()
+fn verify_test_engine(endpoint: &str) {
+    let config_path = std::env::var("QSORIPPER_TEST_CONFIG_PATH")
+        .expect("Set QSORIPPER_TEST_CONFIG_PATH to the dedicated test config path");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    runtime.block_on(async {
+        let target = tonic::transport::Endpoint::from_shared(endpoint.to_owned())
+            .expect("valid test endpoint");
+        assert_eq!(target.uri().host(), Some("127.0.0.1"), "use IPv4 loopback");
+        let port = target.uri().port_u16().expect("use a dedicated test port");
+        assert!(!matches!(port, 50051 | 50052), "use a dedicated test port");
+        let channel = target
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .expect("connect to the test engine");
+        let setup = SetupServiceClient::new(channel.clone())
+            .get_setup_status(GetSetupStatusRequest {})
+            .await
+            .expect("read test engine setup")
+            .into_inner()
+            .status
+            .expect("test engine setup status");
+        assert!(
+            Path::new(&config_path).is_absolute()
+                && Path::new(&setup.config_path) == Path::new(&config_path),
+            "the engine does not use the dedicated test config"
+        );
+        let config = DeveloperControlServiceClient::new(channel)
+            .get_runtime_config(GetRuntimeConfigRequest {})
+            .await
+            .expect("read test engine runtime config")
+            .into_inner()
+            .snapshot
+            .expect("test engine runtime config");
+        assert_eq!(
+            config.active_storage_backend, "memory",
+            "FFI tests require memory storage"
+        );
+    });
 }
 
 /// Connect to the server, returning a raw client pointer.
 /// Panics if connection fails.
 fn connect() -> *mut std::ffi::c_void {
-    let endpoint = test_endpoint();
+    let endpoint = std::env::var("QSORIPPER_TEST_ENDPOINT").expect("test endpoint");
+    verify_test_engine(&endpoint);
     let c_endpoint = CString::new(endpoint.clone()).expect("CString::new failed");
     let client = unsafe { qsr_connect(c_endpoint.as_ptr()) };
     assert!(
@@ -118,11 +148,8 @@ fn last_error() -> String {
 
 macro_rules! skip_if_no_server {
     () => {
-        if !server_is_reachable() {
-            eprintln!(
-                "SKIP: QsoRipper server not reachable at {}",
-                test_endpoint()
-            );
+        if std::env::var_os("QSORIPPER_TEST_ENDPOINT").is_none() {
+            eprintln!("SKIP: no dedicated QsoRipper test endpoint specified");
             return;
         }
     };

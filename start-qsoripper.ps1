@@ -17,12 +17,15 @@ param(
     [string]$ConfigPath,
     [int]$StartupTimeoutSeconds = 30,
     [switch]$SkipBuild,
-    [switch]$ForceRestart
+    [switch]$ForceRestart,
+    [string]$RuntimeDirectory = (Join-Path $PSScriptRoot 'artifacts' 'run'),
+    [switch]$Isolated
 )
 
 $ErrorActionPreference = 'Stop'
 
-$runtimeDirectory = Join-Path $PSScriptRoot 'artifacts' | Join-Path -ChildPath 'run'
+. (Join-Path $PSScriptRoot 'scripts' 'EngineProcess.ps1')
+
 $legacyStatePath = Join-Path $runtimeDirectory 'qsoripper-engine.json'
 $statePath = $null
 $dotenvPath = Join-Path $PSScriptRoot '.env'
@@ -192,20 +195,6 @@ function Get-LogTail([string]$Path) {
     }
 
     return Get-Content -LiteralPath $Path -Tail 20
-}
-
-function Test-ProcessStopped([int]$ProcessId) {
-    if ($null -eq (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
-        return $true
-    }
-
-    if ($IsLinux) {
-        # An exited process can keep its PID until its parent reaps it.
-        $status = Get-Content -LiteralPath "/proc/$ProcessId/stat" -Raw -ErrorAction SilentlyContinue
-        return $status -match '(?s)^\d+ \(.*\) Z '
-    }
-
-    return $false
 }
 
 function Stop-TrackedProcess([int]$ProcessId) {
@@ -618,8 +607,16 @@ function Resolve-EngineProfile([string]$RequestedEngine, [object[]]$Profiles) {
     throw "Unknown engine profile '$RequestedEngine'. Known values: $($knownProfiles -join ', ')."
 }
 
+if ($Isolated -and ($ForceRestart -or [string]::IsNullOrWhiteSpace($Engine) -or
+        [string]::IsNullOrWhiteSpace($ConfigPath) -or [string]::IsNullOrWhiteSpace($ListenAddress) -or
+        -not $PSBoundParameters.ContainsKey('RuntimeDirectory'))) {
+    throw 'Isolated startup requires an explicit engine, config, listen address, and runtime directory.'
+}
+
 New-Item -ItemType Directory -Path $runtimeDirectory -Force | Out-Null
-Import-DotEnv -Path $dotenvPath
+if (-not $Isolated) {
+    Import-DotEnv -Path $dotenvPath
+}
 
 if ([string]::IsNullOrWhiteSpace($Engine)) {
     $Engine = if ([string]::IsNullOrWhiteSpace($env:QSORIPPER_ENGINE)) {
@@ -793,6 +790,11 @@ $tokens = @{
 $filePath = Resolve-TemplateValue -Template $profile.LaunchFilePath -Tokens $tokens
 $argumentList = Resolve-TemplateList -Templates $profile.LaunchArguments -Tokens $tokens
 $environmentOverrides = @{}
+if ($Isolated) {
+    foreach ($variable in Get-ChildItem Env:QSORIPPER_*) {
+        $environmentOverrides[$variable.Name] = $null
+    }
+}
 foreach ($entry in $profile.EnvironmentTemplates.GetEnumerator()) {
     $resolvedValue = Resolve-TemplateValue -Template $entry.Value -Tokens $tokens
     if (-not [string]::IsNullOrWhiteSpace($resolvedValue)) {
@@ -808,23 +810,48 @@ if ($filePath -eq 'dotnet' -and $argumentList.Count -gt 0 -and -not (Test-Path -
     throw "Launch target not found at $($argumentList[0])."
 }
 
+foreach ($probeTarget in $probeTargets) {
+    if (Test-TcpEndpoint -TargetHost $probeTarget.Host -Port $probeTarget.Port) {
+        throw "Endpoint already in use: $(Format-HttpEndpoint -TargetHost $probeTarget.Host -Port $probeTarget.Port)."
+    }
+}
+
 Write-Info "Starting $($profile.DisplayName) on $ListenAddress."
-$startProcessParameters = @{
-    FilePath = $filePath
-    ArgumentList = $argumentList
-    WorkingDirectory = $PSScriptRoot
-    RedirectStandardOutput = $stdoutPath
-    RedirectStandardError = $stderrPath
-    PassThru = $true
-}
-
-if ($IsWindows) {
-    $startProcessParameters.WindowStyle = 'Hidden'
-}
-
+$workingDirectory = if ($Isolated) { $runtimeDirectory } else { $PSScriptRoot }
 $process = $null
 Invoke-WithTemporaryEnvironment -EnvironmentOverrides $environmentOverrides -Action {
-    $script:process = Start-Process @startProcessParameters
+    if ($IsWindows) {
+        $startProcessParameters = @{
+            FilePath = $filePath
+            ArgumentList = $argumentList
+            WorkingDirectory = $workingDirectory
+            RedirectStandardOutput = $stdoutPath
+            RedirectStandardError = $stderrPath
+            WindowStyle = 'Hidden'
+            PassThru = $true
+        }
+        $script:process = Start-Process @startProcessParameters
+        return
+    }
+
+    # Open the log files in the child so they stay writable after PowerShell exits.
+    $stdoutFile = [IO.Path]::GetFullPath($stdoutPath)
+    $stderrFile = [IO.Path]::GetFullPath($stderrPath)
+    [IO.File]::WriteAllText($stdoutFile, '')
+    [IO.File]::WriteAllText($stderrFile, '')
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new('/bin/sh')
+    $startInfo.WorkingDirectory = $workingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.ArgumentList.Add('-c')
+    $startInfo.ArgumentList.Add('stdout=$1; stderr=$2; shift 2; exec "$@" </dev/null >>"$stdout" 2>>"$stderr"')
+    $startInfo.ArgumentList.Add('qsoripper-engine')
+    $startInfo.ArgumentList.Add($stdoutFile)
+    $startInfo.ArgumentList.Add($stderrFile)
+    $startInfo.ArgumentList.Add($filePath)
+    foreach ($argument in $argumentList) {
+        $startInfo.ArgumentList.Add($argument)
+    }
+    $script:process = [System.Diagnostics.Process]::Start($startInfo)
 }
 
 $state = [pscustomobject]@{
@@ -847,9 +874,15 @@ $deadline = [DateTime]::UtcNow.AddSeconds($StartupTimeoutSeconds)
 $startupErrorPattern = '(?i)address already in use|only one usage of each socket address'
 
 while ([DateTime]::UtcNow -lt $deadline) {
-    $runningProcess = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
-    if ($null -eq $runningProcess) {
-        $stderrTail = Get-LogTail -Path $stderrPath
+    $stderrTail = Get-LogTail -Path $stderrPath
+    if (($stderrTail -join [Environment]::NewLine) -match $startupErrorPattern) {
+        Stop-TrackedProcess -ProcessId $process.Id
+        Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+        Remove-StateIfTrackedProcess -Path $legacyStatePath -ProcessId $process.Id
+        throw "QsoRipper failed to start because the endpoint is already in use.`n$($stderrTail -join [Environment]::NewLine)"
+    }
+
+    if (Test-ProcessStopped -ProcessId $process.Id) {
         $stdoutTail = Get-LogTail -Path $stdoutPath
         $details = @($stderrTail + $stdoutTail) -join [Environment]::NewLine
         throw "QsoRipper exited during startup.`n$details"
@@ -868,14 +901,6 @@ while ([DateTime]::UtcNow -lt $deadline) {
             Write-Host "Logs: $stdoutPath" -ForegroundColor Green
             exit 0
         }
-    }
-
-    $stderrTail = Get-LogTail -Path $stderrPath
-    if (($stderrTail -join [Environment]::NewLine) -match $startupErrorPattern) {
-        Stop-TrackedProcess -ProcessId $process.Id
-        Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
-        Remove-StateIfTrackedProcess -Path $legacyStatePath -ProcessId $process.Id
-        throw "QsoRipper failed to start because the endpoint is already in use.`n$($stderrTail -join [Environment]::NewLine)"
     }
 
     Start-Sleep -Milliseconds 250

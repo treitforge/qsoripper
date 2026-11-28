@@ -150,7 +150,10 @@ Describe 'Linux build and launch scripts' {
                 $node.Name -eq 'Test-LinuxQsoRipperEngine'
         }, $false)
         . ([scriptblock]::Create($function.Extent.Text))
-        $shell = Start-Process sh -ArgumentList '-c', "'sleep 1; : qsoripper-server'" -PassThru
+        $startInfo = [System.Diagnostics.ProcessStartInfo]::new('sh')
+        $startInfo.ArgumentList.Add('-c')
+        $startInfo.ArgumentList.Add('sleep 1; : qsoripper-server')
+        $shell = [System.Diagnostics.Process]::Start($startInfo)
         try {
             Assert-BuildEquals (Test-LinuxQsoRipperEngine ([pscustomobject]@{ EngineId = 'rust-tonic' }) $shell) $false
         }
@@ -161,13 +164,15 @@ Describe 'Linux build and launch scripts' {
 
     It 'finishes stopping a Rust engine when its parent has not reaped it' -Skip:(-not $IsLinux) {
         $repo = Split-Path -Parent $PSScriptRoot
-        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
-            (Join-Path $repo 'start-qsoripper.ps1'), [ref]$null, [ref]$null)
-        foreach ($definition in $ast.FindAll({
-            param($node)
-            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-                $node.Name -in @('Test-ProcessStopped', 'Stop-TrackedProcess')
-        }, $false)) {
+        . (Join-Path $repo 'scripts' 'EngineProcess.ps1')
+        foreach ($scriptName in 'start-qsoripper.ps1', 'stop-qsoripper.ps1') {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+                (Join-Path $repo $scriptName), [ref]$null, [ref]$null)
+            $definition = $ast.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                    $node.Name -in @('Stop-TrackedProcess', 'Wait-ForProcessStop')
+            }, $false)
             . ([scriptblock]::Create($definition.Extent.Text))
         }
 
@@ -180,8 +185,110 @@ Describe 'Linux build and launch scripts' {
         Mock Start-Sleep {}
         Stop-TrackedProcess -ProcessId 123
         Stop-TrackedProcess -ProcessId 123
+        Wait-ForProcessStop -ProcessId 123 -TimeoutSeconds 2 | Should -BeTrue
         Should -Invoke Stop-Process -Times 1 -Exactly
-        Should -Invoke Start-Sleep -Times 1 -Exactly
+        Should -Invoke Start-Sleep -Times 2 -Exactly
+    }
+}
+
+Describe 'Engine startup' {
+    It 'keeps engine logs writable after the launcher exits' -Skip:(-not $IsLinux) {
+        $repo = Split-Path -Parent $PSScriptRoot
+        $pwsh = (Get-Process -Id $PID).Path
+        $fixtureRoot = Join-Path $TestDrive 'log fixture'
+        $binaryDirectory = Join-Path $fixtureRoot 'src' 'rust' 'target' 'debug'
+        $runtimeDirectory = Join-Path $fixtureRoot 'runtime with spaces'
+        $null = New-Item -ItemType Directory -Path $binaryDirectory
+        $scripts = New-Item -ItemType Directory -Path (Join-Path $fixtureRoot 'scripts')
+        Copy-Item (Join-Path $repo 'scripts' 'EngineProcess.ps1') $scripts.FullName
+        Copy-Item (Join-Path $repo 'start-qsoripper.ps1') $fixtureRoot
+        $binary = Join-Path $binaryDirectory 'qsoripper-server'
+        @'
+#!/usr/bin/env pwsh
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, [int]($args[1] -split ':')[1])
+$listener.Start()
+try {
+    $trigger = Join-Path (Get-Location).Path 'write-logs'
+    for ($attempt = 0; $attempt -lt 100; $attempt++) {
+        if (Test-Path -LiteralPath $trigger) {
+            [Console]::WriteLine('stdout after launch')
+            [Console]::Error.WriteLine('stderr after launch')
+            break
+        }
+        Start-Sleep -Milliseconds 50
+    }
+}
+finally {
+    $listener.Stop()
+}
+'@ | Set-Content -LiteralPath $binary
+        & chmod +x $binary
+        $LASTEXITCODE | Should -Be 0
+
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $listenAddress = $listener.LocalEndpoint.ToString()
+        $listener.Stop()
+
+        $null = & $pwsh -NoProfile -File (Join-Path $fixtureRoot 'start-qsoripper.ps1') -Engine rust -SkipBuild `
+            -ConfigPath (Join-Path $fixtureRoot 'config.toml') -RuntimeDirectory $runtimeDirectory -ListenAddress $listenAddress
+        $LASTEXITCODE | Should -Be 0
+        $null = New-Item -ItemType File -Path (Join-Path $fixtureRoot 'write-logs')
+        $stdout = Join-Path $runtimeDirectory 'qsoripper-local-rust.stdout.log'
+        $stderr = Join-Path $runtimeDirectory 'qsoripper-local-rust.stderr.log'
+        for ($attempt = 0; $attempt -lt 40; $attempt++) {
+            if ((Get-Item -LiteralPath $stderr).Length -gt 0) {
+                break
+            }
+            Start-Sleep -Milliseconds 50
+        }
+        Get-Content -LiteralPath $stdout -Raw | Should -Match 'stdout after launch'
+        Get-Content -LiteralPath $stderr -Raw | Should -Match 'stderr after launch'
+    }
+
+    It 'rejects a conformance endpoint that reports a different config' {
+        $repo = Split-Path -Parent $PSScriptRoot
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $repo 'tests' 'Run-EngineConformance.ps1'), [ref]$null, [ref]$null)
+        $definition = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Assert-TestEngineConfig'
+        }, $false)
+        . ([scriptblock]::Create($definition.Extent.Text))
+        $testConfig = Join-Path $TestDrive 'test-config.toml'
+        $otherConfig = Join-Path $TestDrive 'other-config.toml'
+
+        { Assert-TestEngineConfig -ExpectedPath $testConfig -ReportedPath $testConfig } | Should -Not -Throw
+        { Assert-TestEngineConfig -ExpectedPath $testConfig -ReportedPath $otherConfig } |
+            Should -Throw '*does not use the conformance config*'
+    }
+
+    It 'rejects an occupied endpoint without recording a new process' {
+        $repo = Split-Path -Parent $PSScriptRoot
+        $pwsh = (Get-Process -Id $PID).Path
+        Copy-Item (Join-Path $repo 'start-qsoripper.ps1') $TestDrive
+        $scripts = New-Item -ItemType Directory -Path (Join-Path $TestDrive 'scripts') -Force
+        Copy-Item (Join-Path $repo 'scripts' 'EngineProcess.ps1') $scripts.FullName
+        $binaryDirectory = Join-Path $TestDrive 'src' 'rust' 'target' 'debug'
+        $null = New-Item -ItemType Directory -Path $binaryDirectory -Force
+        $binaryName = if ($IsWindows) { 'qsoripper-server.exe' } else { 'qsoripper-server' }
+        $null = New-Item -ItemType File -Path (Join-Path $binaryDirectory $binaryName)
+        $runtimeDirectory = Join-Path $TestDrive 'engine-state'
+
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        try {
+            $listener.Start()
+            $output = & $pwsh -NoProfile -File (Join-Path $TestDrive 'start-qsoripper.ps1') -Engine rust -SkipBuild `
+                -ConfigPath (Join-Path $TestDrive 'config.toml') -RuntimeDirectory $runtimeDirectory `
+                -ListenAddress $listener.LocalEndpoint.ToString() 2>&1
+            $LASTEXITCODE | Should -Not -Be 0
+            ($output -join "`n") | Should -Match 'Endpoint already in use'
+            (Test-Path (Join-Path $runtimeDirectory 'qsoripper-engine.json')) | Should -BeFalse
+        }
+        finally {
+            $listener.Stop()
+        }
     }
 }
 

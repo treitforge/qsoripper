@@ -489,7 +489,10 @@ internal sealed class RecentQsoItemViewModel : ObservableObject, IEditableObject
             return false;
         }
 
-        updated.UtcTimestamp = Timestamp.FromDateTimeOffset(utcTimestamp);
+        if (!StringComparer.Ordinal.Equals(UtcDisplay, sourceState.UtcDisplay))
+        {
+            updated.UtcTimestamp = Timestamp.FromDateTimeOffset(utcTimestamp);
+        }
 
         var workedCallsign = NormalizeToken(WorkedCallsign, uppercase: true);
         if (workedCallsign.Length == 0)
@@ -520,7 +523,7 @@ internal sealed class RecentQsoItemViewModel : ObservableObject, IEditableObject
             || !TryApplyOptionalUInt(Dxcc, "DXCC", value => updated.WorkedDxcc = value, updated.ClearWorkedDxcc, out error)
             || !TryApplyOptionalUInt(CqZone, "CQ zone", value => updated.WorkedCqZone = value, updated.ClearWorkedCqZone, out error)
             || !TryApplyOptionalUInt(ItuZone, "ITU zone", value => updated.WorkedItuZone = value, updated.ClearWorkedItuZone, out error)
-            || !TryApplyUtcEnd(updated, out error))
+            || (!StringComparer.Ordinal.Equals(UtcEndDisplay, sourceState.UtcEndDisplay) && !TryApplyUtcEnd(updated, out error)))
         {
             return false;
         }

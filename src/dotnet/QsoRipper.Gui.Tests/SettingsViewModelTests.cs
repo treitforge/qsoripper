@@ -9,6 +9,31 @@ namespace QsoRipper.Gui.Tests;
 public class SettingsViewModelTests
 {
     [Fact]
+    public async Task SaveRejectsMalformedGridSquare()
+    {
+        var client = new UxFixtureEngineClient(new UxCaptureFixture());
+        var viewModel = new SettingsViewModel(client);
+        await viewModel.LoadAsync();
+        viewModel.GridSquare = "N31";
+
+        await viewModel.SaveCommand.ExecuteAsync(null);
+
+        Assert.False(viewModel.DidSave);
+        Assert.Contains("grid", viewModel.ErrorMessage!, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(client.LastSaveSetupRequest);
+    }
+
+    [Fact]
+    public async Task NewStationProfileStartsWithUsableDefaultName()
+    {
+        var client = new UxFixtureEngineClient(new UxCaptureFixture { StationCallsign = string.Empty, ProfileName = string.Empty });
+        var viewModel = new SettingsViewModel(client);
+        await viewModel.LoadAsync();
+
+        Assert.Equal("Default", viewModel.ProfileName);
+    }
+
+    [Fact]
     public async Task SaveCommandRejectsInvalidRigControlValuesWithoutPersistingChanges()
     {
         var client = new UxFixtureEngineClient(

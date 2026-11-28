@@ -461,6 +461,8 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
 
         var targetProfile = EngineCatalog.GetProfile(profileId);
         var targetEndpoint = ResolveSwitchEndpoint(targetProfile);
+        var changedEngine = !string.Equals(_switchableEngine.CurrentProfile.ProfileId, targetProfile.ProfileId, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(_switchableEngine.CurrentEndpoint, targetEndpoint, StringComparison.OrdinalIgnoreCase);
         IsEngineSwitching = true;
         EngineSwitchStatusText = $"Switching to {targetProfile.DisplayName}\u2026";
         try
@@ -476,9 +478,13 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
             }
 
             ActiveEngineText = BuildEngineText(result.Profile, result.Endpoint);
-            await RefreshSetupContextAsync();
+            var setupStatus = await RefreshSetupContextAsync();
             await RecentQsos.RefreshAsync();
             await RefreshSyncStatusAsync();
+            if (changedEngine && setupStatus?.IsFirstRun == true)
+            {
+                await OpenWizardAsync();
+            }
         }
         finally
         {
@@ -1814,17 +1820,21 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         return timer;
     }
 
-    private async Task RefreshSetupContextAsync()
+    private async Task<QsoRipper.Services.SetupStatus?> RefreshSetupContextAsync()
     {
         try
         {
-            ApplySetupContext((await _engine.GetSetupStatusAsync()).Status);
+            var status = (await _engine.GetSetupStatusAsync()).Status;
+            ApplySetupContext(status);
+            IsSetupIncomplete = !status.SetupComplete;
             MarkEngineReachable();
+            return status;
         }
         catch (Grpc.Core.RpcException)
         {
             StatusMessage = "Engine unavailable";
             MarkEngineUnreachable();
+            return null;
         }
     }
 

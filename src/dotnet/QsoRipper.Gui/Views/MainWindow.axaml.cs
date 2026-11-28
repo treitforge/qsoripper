@@ -1254,13 +1254,26 @@ internal sealed partial class MainWindow : Window
     /// </summary>
     private bool TryHandleChooserKey(KeyEventArgs e)
     {
+        if ((e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta)) != 0)
+        {
+            return false;
+        }
+
         if (_viewModel!.IsSortChooserOpen)
         {
+            if (this.FindControl<Border>("SortChooserPanel")?.IsKeyboardFocusWithin != true)
+            {
+                return false;
+            }
             return HandleSortChooserKey(e);
         }
 
         if (_viewModel!.IsColumnChooserOpen)
         {
+            if (this.FindControl<Border>("ColumnChooserPanel")?.IsKeyboardFocusWithin != true)
+            {
+                return false;
+            }
             return HandleColumnChooserKey(e);
         }
 

@@ -901,11 +901,34 @@ internal sealed partial class MainWindow : Window
         }
 
         _viewModel.IsSettingsOpen = true;
+        GuiPerformanceTrace.Write("Settings.requested");
         var settingsVm = _viewModel.CreateSettingsViewModel();
         await settingsVm.LoadAsync();
+        GuiPerformanceTrace.Write("Settings.loaded");
 
         var dialog = new SettingsView { DataContext = settingsVm };
-        await dialog.ShowDialog(this);
+        GuiPerformanceTrace.Write("Settings.constructed");
+        var dialogTask = dialog.ShowDialog(this);
+        Dispatcher.UIThread.Post(async () =>
+        {
+            if (!dialog.IsVisible)
+            {
+                return;
+            }
+
+            try
+            {
+                GuiPerformanceTrace.Write("Settings.devices.start");
+                await settingsVm.RefreshRadioMonitorDevicesAsync();
+                GuiPerformanceTrace.Write("Settings.devices.complete");
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException)
+            {
+                GuiPerformanceTrace.Write("Settings.devices.error", ex.GetType().Name);
+                settingsVm.RadioMonitorBinaryStatus = "Unable to list audio devices.";
+            }
+        }, DispatcherPriority.Background);
+        await dialogTask;
         if (settingsVm.DidSave)
         {
             _viewModel.ApplySettingsUiPreferences(

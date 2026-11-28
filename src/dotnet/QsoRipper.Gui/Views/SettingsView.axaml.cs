@@ -6,6 +6,7 @@ using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Threading;
 using QsoRipper.Domain;
+using QsoRipper.Gui.Utilities;
 using QsoRipper.Gui.ViewModels;
 
 namespace QsoRipper.Gui.Views;
@@ -85,6 +86,7 @@ internal sealed partial class SettingsView : Window
 
     private void OnOpened(object? sender, EventArgs e)
     {
+        GuiPerformanceTrace.Write("Settings.opened");
         FocusSelectedSectionStarter();
     }
 

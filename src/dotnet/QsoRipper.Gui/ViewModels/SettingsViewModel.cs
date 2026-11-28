@@ -18,6 +18,7 @@ namespace QsoRipper.Gui.ViewModels;
 internal sealed partial class SettingsViewModel : ObservableObject
 {
     private readonly IEngineClient _engine;
+    private readonly Func<Task<IReadOnlyList<RadioMonitorDevice>>> _listRadioMonitorDevices;
 
     // Station Profile
     [ObservableProperty]
@@ -193,16 +194,11 @@ internal sealed partial class SettingsViewModel : ObservableObject
 
     /// <summary>
     /// Captured by <see cref="MainWindowViewModel.CreateSettingsViewModel"/> so
-    /// <see cref="RefreshRadioMonitorDevicesAsync"/> can preselect the persisted
-    /// device once the device list is populated. Avoids the race where the
-    /// catalog auto-selects "System default" before the caller can apply its
-    /// own preselection.
+    /// <see cref="LoadAsync"/> can select the persisted device before discovery.
     /// </summary>
     internal string? PendingPreselectDeviceOverride { get; set; }
 
     internal bool PendingPreselectIsLoopback { get; set; }
-
-    private bool _pendingPreselectConsumed;
 
     /// <summary>
     /// Resolved capture device name to forward to the decoder (empty = host
@@ -268,9 +264,10 @@ internal sealed partial class SettingsViewModel : ObservableObject
     /// </summary>
     internal event EventHandler<bool>? CloseRequested;
 
-    public SettingsViewModel(IEngineClient engine)
+    public SettingsViewModel(IEngineClient engine, Func<Task<IReadOnlyList<RadioMonitorDevice>>>? listRadioMonitorDevices = null)
     {
         _engine = engine;
+        _listRadioMonitorDevices = listRadioMonitorDevices ?? (() => RadioMonitorDeviceCatalog.ListAsync());
     }
 
     private static readonly HashSet<string> WsjtxIngestScalarPropertyNames = new(StringComparer.Ordinal)
@@ -310,9 +307,16 @@ internal sealed partial class SettingsViewModel : ObservableObject
     {
         IsLoading = true;
         ErrorMessage = null;
+        if (!RadioMonitorDevices.Contains(RadioMonitorDeviceCatalog.SystemDefault))
+        {
+            RadioMonitorDevices.Add(RadioMonitorDeviceCatalog.SystemDefault);
+        }
+        PreselectRadioMonitorDevice(PendingPreselectDeviceOverride, PendingPreselectIsLoopback);
         try
         {
+            GuiPerformanceTrace.Write("Settings.engine.start");
             var state = await _engine.GetWizardStateAsync();
+            GuiPerformanceTrace.Write("Settings.engine.complete");
             ApplyStatus(state.Status);
 
             var activeProfile = state.StationProfiles
@@ -333,7 +337,6 @@ internal sealed partial class SettingsViewModel : ObservableObject
             IsLoading = false;
         }
 
-        await RefreshRadioMonitorDevicesAsync().ConfigureAwait(true);
     }
 
     /// <summary>
@@ -381,39 +384,29 @@ internal sealed partial class SettingsViewModel : ObservableObject
         IsLoadingRadioMonitorDevices = true;
         try
         {
+            GuiPerformanceTrace.Write("Settings.devices.locate.start");
             var binary = CwDecoderProcessSampleSource.LocateBinary();
+            GuiPerformanceTrace.Write("Settings.devices.locate.complete", binary is null ? "decoder absent" : "decoder found");
             RadioMonitorBinaryStatus = binary is null
                 ? "Decoder not built — see experiments/cw-decoder/README.md"
                 : $"Decoder: {binary}";
 
-            var previousSelection = SelectedRadioMonitorDevice;
-            var devices = await RadioMonitorDeviceCatalog.ListAsync().ConfigureAwait(true);
+            GuiPerformanceTrace.Write("Settings.devices.catalog.start");
+            var devices = await _listRadioMonitorDevices().ConfigureAwait(true);
+            GuiPerformanceTrace.Write("Settings.devices.catalog.complete");
 
+            var previousSelection = SelectedRadioMonitorDevice;
             RadioMonitorDevices.Clear();
             foreach (var device in devices)
             {
                 RadioMonitorDevices.Add(device);
             }
 
-            // First refresh after construction: honor the caller's persisted
-            // preselection (set by MainWindowViewModel.CreateSettingsViewModel).
-            // This must run BEFORE the "preserve previousSelection" logic and
-            // BEFORE the SystemDefault fallback so we don't auto-select an
-            // unrelated entry.
-            if (!_pendingPreselectConsumed)
-            {
-                _pendingPreselectConsumed = true;
-                PreselectRadioMonitorDevice(PendingPreselectDeviceOverride, PendingPreselectIsLoopback);
-                return;
-            }
-
-            // Preserve user's selection across explicit refresh.
             if (previousSelection is not null)
             {
-                var match = RadioMonitorDevices.FirstOrDefault(d =>
-                    string.Equals(d.Name, previousSelection.Name, StringComparison.Ordinal)
-                    && d.IsLoopback == previousSelection.IsLoopback);
-                SelectedRadioMonitorDevice = match ?? RadioMonitorDeviceCatalog.SystemDefault;
+                PreselectRadioMonitorDevice(
+                    ReferenceEquals(previousSelection, RadioMonitorDeviceCatalog.SystemDefault) ? null : previousSelection.Name,
+                    previousSelection.IsLoopback);
             }
             else if (RadioMonitorDevices.Count > 0)
             {

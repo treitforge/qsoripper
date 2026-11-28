@@ -103,6 +103,20 @@ public sealed class MainWindowViewModelTests
     }
 
     [Fact]
+    public async Task SyncNowReportsFailureWhenTheEngineOnlySendsProgress()
+    {
+        var engine = new FakeEngineClient
+        {
+            SyncResponse = new SyncWithQrzResponse { CurrentAction = "Fetching QSOs" },
+        };
+        using var viewModel = new MainWindowViewModel(engine);
+
+        await viewModel.SyncNowCommand.ExecuteAsync(null);
+
+        Assert.Equal("Sync failed: the engine did not report completion.", viewModel.SyncStatusText);
+    }
+
+    [Fact]
     public async Task SyncNowShowsConflictCountWhenQrzDiffersFromLocal()
     {
         var engine = new FakeEngineClient

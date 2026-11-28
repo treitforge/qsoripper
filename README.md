@@ -156,7 +156,7 @@ pwsh -File launcher.ps1
 Use `pwsh -File runall.ps1` to build and start both engines, Avalonia, DebugHost, and CW Scope.
 Use `-NoEngines` to keep your current engine and start the selected apps.
 Run `pwsh -File build-and-test.ps1` before you start the engines to run the build, quality checks, and tests.
-The Rust FFI tests need a configured station profile when you run them against a live engine.
+The Rust FFI tests require a dedicated engine with memory storage, a temporary config file, and a test station profile.
 In a container without a display, install `xvfb` and `xauth`. Prefix the GUI command with `xvfb-run -a`.
 
 Install the optional MinGW-w64 tools to include the x86-64 Win32 GUI in the Ubuntu build.

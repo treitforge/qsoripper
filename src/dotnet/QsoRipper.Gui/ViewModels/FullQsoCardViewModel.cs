@@ -915,11 +915,15 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
         working.WorkedCallsign = workedCallsign;
         working.StationCallsign = NormalizeToken(StationCallsign, uppercase: true);
-        working.UtcTimestamp = Timestamp.FromDateTimeOffset(utcStart);
+        if (_sourceQso is null || !StringComparer.Ordinal.Equals(UtcStartText, FormatTimestamp(_sourceQso.UtcTimestamp)))
+        {
+            working.UtcTimestamp = Timestamp.FromDateTimeOffset(utcStart);
+        }
         working.Band = band;
         working.Mode = mode;
 
-        if (!TryApplyOptionalTimestamp(
+        if ((_sourceQso is null || !StringComparer.Ordinal.Equals(UtcEndText, FormatTimestamp(_sourceQso.UtcEndTimestamp)))
+            && !TryApplyOptionalTimestamp(
                 UtcEndText,
                 required: false,
                 value => working.UtcEndTimestamp = Timestamp.FromDateTimeOffset(value),

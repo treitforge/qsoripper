@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using QsoRipper.Gui.Services;
+using QsoRipper.Gui.Utilities;
 using QsoRipper.Services;
 using QsoRipper.Shared.Persistence;
 
@@ -172,6 +173,11 @@ internal sealed partial class SetupWizardViewModel : ObservableObject
         ErrorMessage = null;
         try
         {
+            if (CurrentStep is StationProfileStepViewModel station && !ValidateStationGrid(station))
+            {
+                return;
+            }
+
             // QRZ Logbook and WSJT-X use client-side validation only (no server round-trip).
             if (CurrentStep is QrzLogbookStepViewModel logbookStep)
             {
@@ -276,6 +282,11 @@ internal sealed partial class SetupWizardViewModel : ObservableObject
         {
             var logStep = Steps.OfType<LogFileStepViewModel>().First();
             var stationStep = Steps.OfType<StationProfileStepViewModel>().First();
+            if (!ValidateStationGrid(stationStep))
+            {
+                CurrentStepIndex = 1;
+                return;
+            }
             var qrzStep = Steps.OfType<QrzStepViewModel>().First();
             var logbookStep = Steps.OfType<QrzLogbookStepViewModel>().First();
             var wsjtxStep = Steps.OfType<WsjtxIngestStepViewModel>().First();
@@ -324,6 +335,18 @@ internal sealed partial class SetupWizardViewModel : ObservableObject
         {
             IsBusy = false;
         }
+    }
+
+    private bool ValidateStationGrid(StationProfileStepViewModel station)
+    {
+        if (MaidenheadGrid.IsValid(station.GridSquare))
+        {
+            return true;
+        }
+
+        station.ValidationSummary = "Grid Square: Enter a valid Maidenhead grid square.";
+        ErrorMessage = "Please fix the errors above before continuing.";
+        return false;
     }
 
     private ValidateSetupStepRequest BuildValidationRequest(int stepIndex)

@@ -10,6 +10,44 @@ namespace QsoRipper.Gui.Tests;
 public class RecentQsoListViewModelTests
 {
     [Fact]
+    public async Task SortingDuringGridEditPreservesPendingChanges()
+    {
+        var engine = new FakeEngineClient { RecentQsos = [CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original")] };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var item = viewModel.SelectedQso!;
+        viewModel.View.EditItem(item);
+        item.Note = "Changed";
+
+        viewModel.ApplySort(RecentQsoSortColumn.Callsign);
+
+        Assert.Equal("Changed", item.Note);
+        Assert.Equal(1, viewModel.PendingEditCount);
+    }
+
+    [Fact]
+    public async Task SavingGridEditPreservesTimestampPrecision()
+    {
+        var start = Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 4, 13, 22, 16, 37, TimeSpan.Zero).AddTicks(1234567));
+        var end = Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 4, 13, 22, 18, 51, TimeSpan.Zero).AddTicks(7654321));
+        var qso = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        qso.UtcTimestamp = start;
+        qso.UtcEndTimestamp = end;
+        var engine = new FakeEngineClient { RecentQsos = [qso] };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        viewModel.SelectedQso!.BeginEdit();
+        viewModel.SelectedQso.Note = "Changed";
+        viewModel.SelectedQso.EndEdit();
+
+        await viewModel.SaveEditsCommand.ExecuteAsync(null);
+
+        var saved = Assert.Single(engine.UpdatedQsos);
+        Assert.Equal(start, saved.UtcTimestamp);
+        Assert.Equal(end, saved.UtcEndTimestamp);
+    }
+
+    [Fact]
     public async Task RefreshAsyncLoadsDenseColumnsAndSelectsFirstItem()
     {
         var engine = new FakeEngineClient

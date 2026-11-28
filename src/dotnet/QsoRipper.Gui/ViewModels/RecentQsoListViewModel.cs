@@ -697,6 +697,11 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
         _suppressSortStateSync = true;
         try
         {
+            if (view.IsEditingItem)
+            {
+                view.CommitEdit();
+            }
+
             view.SortDescriptions.Clear();
             view.SortDescriptions.Add(
                 new DataGridComparerSortDescription(

@@ -10,6 +10,31 @@ namespace QsoRipper.Gui.Tests;
 public sealed class FullQsoCardViewModelTests
 {
     [Fact]
+    public async Task SavingUnrelatedEditPreservesTimestampPrecision()
+    {
+        var engine = new RecordingEngineClient();
+        var start = Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 7, 11, 2, 24, 37, TimeSpan.Zero).AddTicks(1234567));
+        var end = Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 7, 11, 2, 25, 42, TimeSpan.Zero).AddTicks(7654321));
+        var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "precision",
+            WorkedCallsign = "W1AW",
+            StationCallsign = "K7RND",
+            UtcTimestamp = start,
+            UtcEndTimestamp = end,
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        });
+
+        card.Comment = "Updated";
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastUpdatedQso);
+        Assert.Equal(start, engine.LastUpdatedQso.UtcTimestamp);
+        Assert.Equal(end, engine.LastUpdatedQso.UtcEndTimestamp);
+    }
+
+    [Fact]
     public async Task SaveCommandLogsNewQsoFromLoggerSeed()
     {
         var engine = new RecordingEngineClient();

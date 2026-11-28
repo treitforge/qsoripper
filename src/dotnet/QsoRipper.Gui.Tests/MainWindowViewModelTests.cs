@@ -1,5 +1,7 @@
 using Google.Protobuf.WellKnownTypes;
 using QsoRipper.Domain;
+using QsoRipper.EngineSelection;
+using QsoRipper.Gui.Inspection;
 using QsoRipper.Gui.Services;
 using QsoRipper.Gui.Utilities;
 using QsoRipper.Gui.ViewModels;
@@ -9,6 +11,20 @@ namespace QsoRipper.Gui.Tests;
 
 public sealed class MainWindowViewModelTests
 {
+    [Fact]
+    public async Task SwitchingToFirstRunEngineOpensSetupWizard()
+    {
+        var fixture = new UxFixtureEngineClient(new UxCaptureFixture { IsFirstRun = true, SetupComplete = false });
+        using var engine = new SwitchableEngineClient(
+            EngineCatalog.GetProfile(KnownEngineProfiles.LocalRust), "http://127.0.0.1:50051", _ => fixture);
+        using var viewModel = new MainWindowViewModel(engine);
+
+        await viewModel.SwitchToDotNetEngineCommand.ExecuteAsync(null);
+
+        Assert.True(viewModel.IsWizardOpen);
+        Assert.True(viewModel.IsSetupIncomplete);
+    }
+
     [Fact]
     public void FocusLoggerCommandDoesNotRequestGridFocus()
     {

@@ -9,6 +9,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using QsoRipper.Domain;
 using QsoRipper.Gui.Services;
+using QsoRipper.Gui.Utilities;
 using QsoRipper.Services;
 using QsoRipper.Shared.Persistence;
 
@@ -32,7 +33,7 @@ internal sealed partial class SettingsViewModel : ObservableObject
     private string _operatorCallsign = string.Empty;
 
     [ObservableProperty]
-    private string _profileName = string.Empty;
+    private string _profileName = "Default";
 
     [ObservableProperty]
     private string _county = string.Empty;
@@ -432,6 +433,12 @@ internal sealed partial class SettingsViewModel : ObservableObject
         ErrorMessage = null;
         try
         {
+            if (!string.IsNullOrWhiteSpace(GridSquare) && !MaidenheadGrid.IsValid(GridSquare))
+            {
+                ErrorMessage = "Enter a valid Maidenhead grid square.";
+                return;
+            }
+
             if (!TryValidateRigControlInputs(out var validationError))
             {
                 ErrorMessage = validationError;
@@ -643,7 +650,7 @@ internal sealed partial class SettingsViewModel : ObservableObject
 
     private void ApplyStationProfile(StationProfile profile)
     {
-        ProfileName = profile.ProfileName ?? string.Empty;
+        ProfileName = string.IsNullOrWhiteSpace(profile.ProfileName) ? "Default" : profile.ProfileName;
         Callsign = profile.StationCallsign ?? string.Empty;
         OperatorCallsign = profile.OperatorCallsign ?? string.Empty;
         OperatorName = profile.OperatorName ?? string.Empty;

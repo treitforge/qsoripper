@@ -33,6 +33,8 @@
 #define TIMER_MS        100
 #define STATUS_LIFETIME_MS  3000
 #define LOOKUP_DEBOUNCE_MS  500
+#define LOOKUP_RETRY_INITIAL_MS 2000
+#define LOOKUP_RETRY_MAX_MS 60000
 #define RIG_POLL_MS         500
 #define SPACE_WEATHER_REFRESH_MS (60 * 60 * 1000ULL)
 /* Tuning / behaviour constants */
@@ -412,6 +414,8 @@ typedef struct {
     int  lookup_in_progress;
     int  lookup_not_found;
     char lookup_error[128];
+    ULONGLONG lookup_retry_at;
+    unsigned lookup_retry_delay_ms;
     int  log_in_progress;
 
     /* Recent QSOs (heap-allocated; grows as needed) */
@@ -534,6 +538,9 @@ static void OnTimer(HWND hwnd);
 static void InitState(void);
 static void ClearForm(void);
 static void ApplyLookupResult(LookupResultMsg *res);
+static void PerformFfiLookup(const char *callsign, LookupResultMsg *res);
+static int LookupRetryReady(ULONGLONG now);
+static int LookupDebounceReady(ULONGLONG now);
 static void ClearLookupDisplay(void);
 static int FieldIsEngineManaged(enum Field f);
 static int FfiReportsSupported(void);
@@ -1052,6 +1059,47 @@ const char *qsr_test_get_last_looked_up(void)
     return g_state.last_looked_up;
 }
 
+int qsr_test_lookup_retry_scheduled(void) { return g_state.last_callsign_change != 0; }
+const char *qsr_test_lookup_error(void) { return g_state.lookup_error; }
+unsigned qsr_test_lookup_retry_delay(void) { return g_state.lookup_retry_delay_ms; }
+int qsr_test_lookup_retry_waits_until_deadline(void)
+{
+    return g_state.lookup_retry_at && !LookupRetryReady(g_state.lookup_retry_at - 1) &&
+           LookupRetryReady(g_state.lookup_retry_at);
+}
+void qsr_test_set_lookup_in_progress(int active) { g_state.lookup_in_progress = active; }
+int qsr_test_lookup_in_progress(void) { return g_state.lookup_in_progress; }
+int qsr_test_pending_debounce_survives_inflight(void)
+{
+    g_state.last_callsign_change = 1;
+    g_state.lookup_retry_at = 0;
+    g_state.lookup_in_progress = 1;
+    int blocked = !LookupDebounceReady(1001);
+    g_state.lookup_in_progress = 0;
+    return blocked && LookupDebounceReady(1001) && g_state.last_callsign_change == 1;
+}
+void qsr_test_run_ffi_lookup(struct QsrClient *client, fn_qsr_lookup lookup_fn, const char *callsign)
+{
+    LookupResultMsg *res = (LookupResultMsg *)calloc(1, sizeof(LookupResultMsg));
+    if (!res) return;
+    g_backend.mode = BACKEND_FFI;
+    g_backend.pf_lookup = lookup_fn;
+    backend_ffi_gate_init(&g_backend.ffi_gate, client);
+    safe_strcpy(res->callsign, sizeof(res->callsign), callsign);
+    res->generation = g_state.lookup_generation;
+    PerformFfiLookup(callsign, res);
+    ApplyLookupResult(res);
+}
+void qsr_test_apply_lookup_failure(const char *callsign, unsigned generation)
+{
+    LookupResultMsg *res = (LookupResultMsg *)calloc(1, sizeof(LookupResultMsg));
+    if (!res) return;
+    safe_strcpy(res->callsign, sizeof(res->callsign), callsign);
+    safe_strcpy(res->error_msg, sizeof(res->error_msg), "Lookup failed");
+    res->generation = generation;
+    ApplyLookupResult(res);
+}
+
 void qsr_test_clear_form(void)
 {
     ClearForm();
@@ -1485,6 +1533,8 @@ static void ClearForm(void)
     g_state.qso_started_at = 0;
     g_state.last_looked_up[0] = 0;
     g_state.last_callsign_change = 0;
+    g_state.lookup_retry_at = 0;
+    g_state.lookup_retry_delay_ms = 0;
     /* Invalidate any in-flight lookup so its result cannot resurrect
        last_looked_up after the form is cleared. See issue #330. */
     g_state.lookup_generation++;
@@ -2058,6 +2108,8 @@ static void ClearLookupDisplay(void)
     g_state.lookup_country[0] = 0;
     g_state.lookup_cq_zone = 0;
     g_state.last_looked_up[0] = 0;
+    g_state.lookup_retry_at = 0;
+    g_state.lookup_retry_delay_ms = 0;
     /* Invalidate any in-flight lookup so a stale result cannot poison
        last_looked_up after the user edits the callsign. See issue #330. */
     g_state.lookup_generation++;
@@ -2067,6 +2119,29 @@ static void ClearLookupDisplay(void)
     if (!g_state.lookup_field_manual[FIELD_WORKED_COUNTRY]) { g_state.worked_country[0] = 0; g_state.cursor_pos[FIELD_WORKED_COUNTRY] = 0; }
     if (!g_state.lookup_field_manual[FIELD_WORKED_CQ_ZONE]) { g_state.worked_cq_zone[0] = 0; g_state.cursor_pos[FIELD_WORKED_CQ_ZONE] = 0; }
     if (!g_state.lookup_field_manual[FIELD_QTH]) { g_state.qth[0] = 0; g_state.cursor_pos[FIELD_QTH] = 0; }
+}
+
+static void ScheduleLookupRetry(void)
+{
+    unsigned next_delay = g_state.lookup_retry_delay_ms
+        ? g_state.lookup_retry_delay_ms * 2 : LOOKUP_RETRY_INITIAL_MS;
+    g_state.lookup_retry_delay_ms = next_delay > LOOKUP_RETRY_MAX_MS
+        ? LOOKUP_RETRY_MAX_MS : next_delay;
+    ULONGLONG now = GetTickCount64();
+    g_state.lookup_retry_at = now + g_state.lookup_retry_delay_ms;
+    g_state.last_callsign_change = now ? now : 1;
+}
+
+static int LookupRetryReady(ULONGLONG now)
+{
+    return !g_state.lookup_retry_at || now >= g_state.lookup_retry_at;
+}
+
+static int LookupDebounceReady(ULONGLONG now)
+{
+    return g_state.last_callsign_change > 0 && strlen(g_state.callsign) >= 3 &&
+           now - g_state.last_callsign_change >= LOOKUP_DEBOUNCE_MS &&
+           LookupRetryReady(now) && !g_state.lookup_in_progress;
 }
 
 /* Apply a completed lookup result. Discards results whose generation no
@@ -2095,7 +2170,8 @@ static void ApplyLookupResult(LookupResultMsg *res)
             if (!g_state.lookup_field_manual[FIELD_WORKED_NAME] && !g_state.editing_local_id[0])
                 safe_strcpy(g_state.worked_name, sizeof(g_state.worked_name), res->name);
             g_state.cursor_pos[FIELD_WORKED_NAME] = (int)strlen(g_state.worked_name);
-            if (!g_state.lookup_field_manual[FIELD_WORKED_GRID] && !g_state.editing_local_id[0])
+            if (!g_state.lookup_field_manual[FIELD_WORKED_GRID] && !g_state.editing_local_id[0] &&
+                !strchr(g_state.callsign, '/'))
                 safe_strcpy(g_state.worked_grid, sizeof(g_state.worked_grid), res->grid);
             g_state.cursor_pos[FIELD_WORKED_GRID] = (int)strlen(g_state.worked_grid);
             if (!g_state.lookup_field_manual[FIELD_WORKED_COUNTRY] && !g_state.editing_local_id[0])
@@ -2118,11 +2194,47 @@ static void ApplyLookupResult(LookupResultMsg *res)
             g_state.lookup_not_found = 0;
             safe_strcpy(g_state.lookup_error, sizeof(g_state.lookup_error), res->error_msg);
         }
-        safe_strcpy(g_state.last_looked_up, sizeof(g_state.last_looked_up), res->callsign);
+        if (res->has_data || res->not_found) {
+            safe_strcpy(g_state.last_looked_up, sizeof(g_state.last_looked_up), res->callsign);
+            g_state.lookup_retry_at = 0;
+            g_state.lookup_retry_delay_ms = 0;
+        } else {
+            if (!res->error_msg[0])
+                safe_strcpy(g_state.lookup_error, sizeof(g_state.lookup_error), "Callsign lookup failed");
+            ScheduleLookupRetry();
+        }
     }
     g_state.lookup_in_progress = 0;
     if (submitted_unchanged) g_submitted_form = g_state;
     free(res);
+}
+
+static void PerformFfiLookup(const char *callsign, LookupResultMsg *res)
+{
+    struct QsrClient *ffi_client = NULL;
+    QsrLookupResult lr;
+    memset(&lr, 0, sizeof(lr));
+    if (!AcquireFfiClient(&ffi_client)) {
+        safe_strcpy(res->error_msg, sizeof(res->error_msg), "Callsign lookup unavailable");
+        return;
+    }
+    if (!g_backend.pf_lookup || g_backend.pf_lookup(ffi_client, callsign, &lr) != 0) {
+        safe_strcpy(res->error_msg, sizeof(res->error_msg), "Callsign lookup failed");
+    } else if (lr.has_data) {
+        res->has_data = 1;
+        safe_strcpy(res->name, sizeof(res->name), (const char *)lr.name);
+        safe_strcpy(res->qth, sizeof(res->qth), (const char *)lr.qth);
+        safe_strcpy(res->grid, sizeof(res->grid), (const char *)lr.grid);
+        safe_strcpy(res->country, sizeof(res->country), (const char *)lr.country);
+        res->cq_zone = lr.cq_zone;
+    } else if (lr.not_found) {
+        res->not_found = 1;
+    } else if (lr.error_msg[0]) {
+        safe_strcpy(res->error_msg, sizeof(res->error_msg), (const char *)lr.error_msg);
+    } else {
+        safe_strcpy(res->error_msg, sizeof(res->error_msg), "Callsign lookup failed");
+    }
+    ReleaseFfiClient();
 }
 
 static unsigned __stdcall LookupThread(void *param)
@@ -2135,27 +2247,7 @@ static unsigned __stdcall LookupThread(void *param)
     res->generation = arg->generation;
 
     if (g_backend.mode == BACKEND_FFI) {
-        struct QsrClient *ffi_client = NULL;
-        QsrLookupResult lr;
-        memset(&lr, 0, sizeof(lr));
-        if (AcquireFfiClient(&ffi_client) &&
-            g_backend.pf_lookup(ffi_client, arg->callsign, &lr) == 0) {
-            if (lr.has_data) {
-                res->has_data = 1;
-                safe_strcpy(res->name,    sizeof(res->name),    (const char *)lr.name);
-                safe_strcpy(res->qth,     sizeof(res->qth),     (const char *)lr.qth);
-                safe_strcpy(res->grid,    sizeof(res->grid),    (const char *)lr.grid);
-                safe_strcpy(res->country, sizeof(res->country), (const char *)lr.country);
-                res->cq_zone = lr.cq_zone;
-            } else if (lr.not_found) {
-                res->not_found = 1;
-            } else if (lr.error_msg[0]) {
-                safe_strcpy(res->error_msg, sizeof(res->error_msg), (const char *)lr.error_msg);
-            }
-        }
-        if (ffi_client) {
-            ReleaseFfiClient();
-        }
+        PerformFfiLookup(arg->callsign, res);
     } else {
         /* CLI path */
         char cmd[256];
@@ -4324,24 +4416,26 @@ static void OnChar(HWND hwnd, WPARAM ch)
 
 static void OnTimer(HWND hwnd)
 {
-    if (g_state.last_callsign_change > 0 &&
-        g_state.callsign[0] != 0 &&
-        strlen(g_state.callsign) >= 3) {
-        ULONGLONG elapsed = GetTickCount64() - g_state.last_callsign_change;
-        if (elapsed >= LOOKUP_DEBOUNCE_MS) {
-            g_state.last_callsign_change = 0;
-            if (!g_state.lookup_in_progress &&
-                _stricmp(g_state.callsign, g_state.last_looked_up) != 0) {
-                LookupThreadArg *arg = (LookupThreadArg *)malloc(sizeof(LookupThreadArg));
-                if (arg) {
-                    arg->hwnd = hwnd;
-                    safe_strcpy(arg->callsign, sizeof(arg->callsign), g_state.callsign);
-                    arg->generation = g_state.lookup_generation;
-                    g_state.lookup_in_progress = 1;
-                    uintptr_t h = _beginthreadex(NULL, 0, LookupThread, arg, 0, NULL);
-                    if (h) CloseHandle((HANDLE)h);
-                    else { free(arg); g_state.lookup_in_progress = 0; }
+    if (LookupDebounceReady(GetTickCount64())) {
+        g_state.last_callsign_change = 0;
+        if (_stricmp(g_state.callsign, g_state.last_looked_up) != 0) {
+            LookupThreadArg *arg = (LookupThreadArg *)malloc(sizeof(LookupThreadArg));
+            if (arg) {
+                arg->hwnd = hwnd;
+                safe_strcpy(arg->callsign, sizeof(arg->callsign), g_state.callsign);
+                arg->generation = g_state.lookup_generation;
+                g_state.lookup_in_progress = 1;
+                uintptr_t h = _beginthreadex(NULL, 0, LookupThread, arg, 0, NULL);
+                if (h) CloseHandle((HANDLE)h);
+                else {
+                    free(arg);
+                    g_state.lookup_in_progress = 0;
+                    safe_strcpy(g_state.lookup_error, sizeof(g_state.lookup_error), "Callsign lookup unavailable");
+                    ScheduleLookupRetry();
                 }
+            } else {
+                safe_strcpy(g_state.lookup_error, sizeof(g_state.lookup_error), "Callsign lookup unavailable");
+                ScheduleLookupRetry();
             }
         }
     }

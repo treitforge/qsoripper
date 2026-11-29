@@ -542,6 +542,9 @@ typedef struct QsrSpaceWeather {
 /**
  * Connect to the QsoRipper engine at the given endpoint.
  *
+ * Calls may share the handle when their input and output buffers do not alias.
+ * Wait for all calls to finish before disconnecting the handle.
+ *
  * # Parameters
  * - `endpoint`: Null-terminated UTF-8 string, e.g. `"http://127.0.0.1:50051"`.
  *
@@ -558,6 +561,7 @@ struct QsrClient *qsr_connect(const char *endpoint);
  *
  * # Safety
  * `client` must be a pointer returned by `qsr_connect`, or null (no-op).
+ * No other call may use the handle during or after disconnect.
  */
 void qsr_disconnect(struct QsrClient *client);
 

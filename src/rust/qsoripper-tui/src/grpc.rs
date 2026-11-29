@@ -26,6 +26,11 @@ use crate::form::{LogForm, BANDS, MODES};
 /// Enrichment snapshot from a callsign lookup: `(grid, country, cq_zone, dxcc)`.
 type LookupEnrichment = Option<(Option<String>, Option<String>, Option<u32>, Option<u32>)>;
 
+/// A lookup does not establish the operating location of a slash callsign.
+pub(crate) fn allow_lookup_grid(callsign: &str) -> bool {
+    !callsign.contains('/')
+}
+
 /// Create a tonic transport channel connected to the given endpoint URI.
 pub(crate) fn create_channel(endpoint: &str) -> anyhow::Result<Channel> {
     let endpoint = Endpoint::from_shared(endpoint.to_string()).context("invalid endpoint URI")?;
@@ -114,7 +119,11 @@ fn build_new_qso(form: &LogForm, lookup: LookupEnrichment) -> anyhow::Result<Qso
         serial_received: opt_string(&form.serial_rcvd),
         exchange_sent: opt_string(&form.exchange_sent),
         exchange_received: opt_string(&form.exchange_rcvd),
-        worked_grid: opt_string(&form.worked_grid).or(lookup_grid),
+        worked_grid: opt_string(&form.worked_grid).or_else(|| {
+            allow_lookup_grid(&form.callsign)
+                .then_some(lookup_grid)
+                .flatten()
+        }),
         worked_country: opt_string(&form.worked_country).or(lookup_country),
         worked_cq_zone: parse_optional_u32(&form.worked_cq_zone, "CQ zone")?.or(lookup_cq_zone),
         worked_dxcc: parse_optional_u32(&form.worked_dxcc, "DXCC")?.or(lookup_dxcc),
@@ -503,8 +512,11 @@ fn build_updated_qso(
         qso.exchange_received = opt_string(&form.exchange_rcvd);
     }
     if changed!(worked_grid) {
-        qso.worked_grid = opt_string(&form.worked_grid)
-            .or_else(|| initial_form.is_none().then_some(lookup_grid).flatten());
+        qso.worked_grid = opt_string(&form.worked_grid).or_else(|| {
+            (initial_form.is_none() && allow_lookup_grid(&form.callsign))
+                .then_some(lookup_grid)
+                .flatten()
+        });
     }
     if changed!(worked_country) {
         qso.worked_country = opt_string(&form.worked_country)
@@ -906,6 +918,22 @@ fn resolve_mode(mode_str: &str) -> (Mode, Option<&'static str>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_call_does_not_inherit_lookup_grid_but_keeps_manual_grid() {
+        let mut form = LogForm::new();
+        form.callsign = "W1AW/8".into();
+        let lookup = Some((Some("FN31".into()), None, None, None));
+        assert_eq!(
+            build_new_qso(&form, lookup.clone()).unwrap().worked_grid,
+            None
+        );
+        form.worked_grid = "EN80".into();
+        assert_eq!(
+            build_new_qso(&form, lookup).unwrap().worked_grid.as_deref(),
+            Some("EN80")
+        );
+    }
 
     #[test]
     fn new_qso_rejects_invalid_optional_fields() {

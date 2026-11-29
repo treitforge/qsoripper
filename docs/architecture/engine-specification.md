@@ -319,6 +319,9 @@ The operation supports these QSO fields:
 The operation does not create QSO rows.
 It does not call the QRZ Logbook API.
 It does not change `qrz_logid` or `sync_status`.
+It does not fill `worked_grid` for a callsign that contains `/`.
+The lookup record does not verify the operating location for that call.
+The operation keeps any existing `worked_grid` value.
 Repeated apply operations are idempotent.
 
 `BACKFILL_QSO_ENRICHMENT_MODE_UNSPECIFIED` uses preview behavior.

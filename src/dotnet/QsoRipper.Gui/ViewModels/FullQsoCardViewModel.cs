@@ -47,6 +47,12 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private string _lastAutoWorkedOperatorCallsign = string.Empty;
     private CancellationTokenSource? _lookupCts;
     private CallsignRecord? _lastLookupRecord;
+    private readonly HashSet<string> _lookupOwnedFields = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _lookupManualFields = new(StringComparer.Ordinal);
+    private bool _applyingLookup;
+    private bool _initialized;
+    private string _lookupCallsign = string.Empty;
+    private long _lookupGeneration;
 
     private FullQsoCardViewModel(IEngineClient engine, QsoLoggerViewModel? logger, QsoRecord? sourceQso, StationProfile? activeStationProfile)
     {
@@ -58,12 +64,14 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         {
             SeedFromQso(_sourceQso);
             InitializeStationTabState();
+            _initialized = true;
             return;
         }
 
         SeedFromLogger(logger ?? throw new ArgumentNullException(nameof(logger)));
         SeedFromStationProfile(activeStationProfile);
         InitializeStationTabState();
+        _initialized = true;
     }
 
     public static FullQsoCardViewModel ForNew(IEngineClient engine, QsoLoggerViewModel logger, StationProfile? activeStationProfile = null) =>
@@ -311,10 +319,21 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(WorkedOperatorCallsign)
-            || string.Equals(WorkedOperatorCallsign, _lastAutoWorkedOperatorCallsign, StringComparison.Ordinal))
+        if (!_initialized)
         {
+            return;
+        }
+
+        PrepareForLookup(normalized);
+
+        if (!_lookupManualFields.Contains(nameof(WorkedOperatorCallsign))
+            && (string.IsNullOrWhiteSpace(WorkedOperatorCallsign)
+            || string.Equals(WorkedOperatorCallsign, _lastAutoWorkedOperatorCallsign, StringComparison.Ordinal))
+            )
+        {
+            _applyingLookup = true;
             WorkedOperatorCallsign = normalized;
+            _applyingLookup = false;
             _lastAutoWorkedOperatorCallsign = normalized;
         }
 
@@ -323,9 +342,30 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     partial void OnWorkedOperatorCallsignChanged(string value)
     {
+        TrackManualLookupField(nameof(WorkedOperatorCallsign));
         if (string.IsNullOrWhiteSpace(value))
         {
             _lastAutoWorkedOperatorCallsign = string.Empty;
+        }
+    }
+
+    partial void OnWorkedOperatorNameChanged(string value) => TrackManualLookupField(nameof(WorkedOperatorName));
+    partial void OnWorkedGridChanged(string value) => TrackManualLookupField(nameof(WorkedGrid));
+    partial void OnWorkedCountryChanged(string value) => TrackManualLookupField(nameof(WorkedCountry));
+    partial void OnWorkedStateChanged(string value) => TrackManualLookupField(nameof(WorkedState));
+    partial void OnWorkedCountyChanged(string value) => TrackManualLookupField(nameof(WorkedCounty));
+    partial void OnWorkedContinentChanged(string value) => TrackManualLookupField(nameof(WorkedContinent));
+    partial void OnWorkedIotaChanged(string value) => TrackManualLookupField(nameof(WorkedIota));
+    partial void OnWorkedDxccChanged(string value) => TrackManualLookupField(nameof(WorkedDxcc));
+    partial void OnWorkedCqZoneChanged(string value) => TrackManualLookupField(nameof(WorkedCqZone));
+    partial void OnWorkedItuZoneChanged(string value) => TrackManualLookupField(nameof(WorkedItuZone));
+
+    private void TrackManualLookupField(string field)
+    {
+        if (_initialized && !_applyingLookup)
+        {
+            _lookupOwnedFields.Remove(field);
+            _lookupManualFields.Add(field);
         }
     }
 
@@ -489,11 +529,6 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     [RelayCommand]
     private async Task LookupWorkedCallsignAsync()
     {
-        if (IsLookingUp)
-        {
-            return;
-        }
-
         var lookupCallsign = NormalizeToken(
             FirstNonBlank(WorkedCallsign, WorkedOperatorCallsign),
             uppercase: true);
@@ -503,25 +538,45 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return;
         }
 
+        DisposeLookupCts();
+        _lookupCts = new CancellationTokenSource();
+        var ct = _lookupCts.Token;
+        var generation = _lookupGeneration;
         PrepareForLookup(lookupCallsign);
         IsLookingUp = true;
         LookupStatusText = $"Looking up {lookupCallsign}...";
 
         try
         {
-            LookupStatusText = await ExecuteLookupAsync(lookupCallsign, updateStatusText: true, CancellationToken.None);
+            var status = await ExecuteLookupAsync(lookupCallsign, updateStatusText: true, generation, ct);
+            if (IsCurrentLookup(lookupCallsign, generation, ct))
+            {
+                LookupStatusText = status;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
         }
         catch (RpcException ex)
         {
-            LookupStatusText = $"Lookup error: {ex.Status.Detail}";
+            if (IsCurrentLookup(lookupCallsign, generation, ct))
+            {
+                LookupStatusText = $"Lookup error: {ex.Status.Detail}";
+            }
         }
         catch (InvalidOperationException ex)
         {
-            LookupStatusText = $"Lookup error: {ex.Message}";
+            if (IsCurrentLookup(lookupCallsign, generation, ct))
+            {
+                LookupStatusText = $"Lookup error: {ex.Message}";
+            }
         }
         finally
         {
-            IsLookingUp = false;
+            if (generation == _lookupGeneration)
+            {
+                IsLookingUp = false;
+            }
         }
     }
 
@@ -546,7 +601,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
         if (logger.LastLookupRecord is { } record)
         {
-            ApplyLookup(record);
+            ApplyLookup(record, logger.Callsign);
         }
     }
 
@@ -613,6 +668,10 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         TxPower = qso.TxPower ?? string.Empty;
         WorkedOperatorCallsign = FirstNonBlank(qso.WorkedOperatorCallsign, qso.WorkedCallsign) ?? string.Empty;
         _lastAutoWorkedOperatorCallsign = WorkedOperatorCallsign;
+        if (qso.HasWorkedOperatorCallsign)
+        {
+            _lookupManualFields.Add(nameof(WorkedOperatorCallsign));
+        }
         WorkedOperatorName = qso.WorkedOperatorName ?? string.Empty;
         WorkedGrid = qso.WorkedGrid ?? string.Empty;
         WorkedCountry = qso.WorkedCountry ?? string.Empty;
@@ -674,33 +733,41 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
     }
 
-    private void ApplyLookup(CallsignRecord record)
+    private void ApplyLookup(CallsignRecord record, string lookupCallsign)
     {
         _lastLookupRecord = record;
-        WorkedOperatorCallsign = FirstNonBlank(WorkedOperatorCallsign, record.Callsign, record.CrossRef, WorkedCallsign) ?? string.Empty;
-        _lastAutoWorkedOperatorCallsign = WorkedOperatorCallsign;
-        WorkedOperatorName = FirstNonBlank(WorkedOperatorName, BuildName(record)) ?? string.Empty;
-        WorkedGrid = FirstNonBlank(WorkedGrid, record.GridSquare) ?? string.Empty;
-        WorkedCountry = FirstNonBlank(WorkedCountry, record.DxccCountryName, record.Country) ?? string.Empty;
-        WorkedState = FirstNonBlank(WorkedState, record.State) ?? string.Empty;
-        WorkedCounty = FirstNonBlank(WorkedCounty, record.County) ?? string.Empty;
-        WorkedContinent = FirstNonBlank(WorkedContinent, record.DxccContinent) ?? string.Empty;
-        WorkedIota = FirstNonBlank(WorkedIota, record.Iota) ?? string.Empty;
-
-        if (string.IsNullOrWhiteSpace(WorkedDxcc) && record.DxccEntityId != 0)
+        _lookupCallsign = lookupCallsign;
+        ApplyLookupField(nameof(WorkedOperatorCallsign), WorkedOperatorCallsign, FirstNonBlank(record.Callsign, record.CrossRef, WorkedCallsign), value => WorkedOperatorCallsign = value);
+        if (!_lookupManualFields.Contains(nameof(WorkedOperatorCallsign)))
         {
-            WorkedDxcc = record.DxccEntityId.ToString(CultureInfo.InvariantCulture);
+            _lastAutoWorkedOperatorCallsign = WorkedOperatorCallsign;
         }
-
-        if (string.IsNullOrWhiteSpace(WorkedCqZone) && record.HasCqZone)
+        ApplyLookupField(nameof(WorkedOperatorName), WorkedOperatorName, BuildName(record), value => WorkedOperatorName = value);
+        if (!WorkedCallsign.Contains('/', StringComparison.Ordinal))
         {
-            WorkedCqZone = record.CqZone.ToString(CultureInfo.InvariantCulture);
+            ApplyLookupField(nameof(WorkedGrid), WorkedGrid, record.GridSquare, value => WorkedGrid = value);
         }
+        ApplyLookupField(nameof(WorkedCountry), WorkedCountry, FirstNonBlank(record.DxccCountryName, record.Country), value => WorkedCountry = value);
+        ApplyLookupField(nameof(WorkedState), WorkedState, record.State, value => WorkedState = value);
+        ApplyLookupField(nameof(WorkedCounty), WorkedCounty, record.County, value => WorkedCounty = value);
+        ApplyLookupField(nameof(WorkedContinent), WorkedContinent, record.DxccContinent, value => WorkedContinent = value);
+        ApplyLookupField(nameof(WorkedIota), WorkedIota, record.Iota, value => WorkedIota = value);
+        ApplyLookupField(nameof(WorkedDxcc), WorkedDxcc, record.DxccEntityId == 0 ? null : record.DxccEntityId.ToString(CultureInfo.InvariantCulture), value => WorkedDxcc = value);
+        ApplyLookupField(nameof(WorkedCqZone), WorkedCqZone, record.HasCqZone ? record.CqZone.ToString(CultureInfo.InvariantCulture) : null, value => WorkedCqZone = value);
+        ApplyLookupField(nameof(WorkedItuZone), WorkedItuZone, record.HasItuZone ? record.ItuZone.ToString(CultureInfo.InvariantCulture) : null, value => WorkedItuZone = value);
+    }
 
-        if (string.IsNullOrWhiteSpace(WorkedItuZone) && record.HasItuZone)
+    private void ApplyLookupField(string field, string current, string? candidate, Action<string> set)
+    {
+        if (_lookupManualFields.Contains(field) || !string.IsNullOrWhiteSpace(current) || string.IsNullOrWhiteSpace(candidate))
         {
-            WorkedItuZone = record.ItuZone.ToString(CultureInfo.InvariantCulture);
+            return;
         }
+        _applyingLookup = true;
+        try
+        { set(candidate); }
+        finally { _applyingLookup = false; }
+        _lookupOwnedFields.Add(field);
     }
 
     private static string BuildLookupStatusText(string lookupCallsign, LookupResult result)
@@ -714,6 +781,8 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private void RestartLookupForWorkedCallsign(string workedCallsign)
     {
         DisposeLookupCts();
+        IsLookingUp = false;
+        LookupStatusText = string.Empty;
 
         if (workedCallsign.Length < 3)
         {
@@ -723,10 +792,10 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
 
         _lookupCts = new CancellationTokenSource();
-        _ = DebouncedLookupAsync(workedCallsign, _lookupCts.Token);
+        _ = DebouncedLookupAsync(workedCallsign, _lookupGeneration, _lookupCts.Token);
     }
 
-    private async Task DebouncedLookupAsync(string callsign, CancellationToken ct)
+    private async Task DebouncedLookupAsync(string callsign, long generation, CancellationToken ct)
     {
         try
         {
@@ -737,7 +806,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return;
         }
 
-        if (ct.IsCancellationRequested)
+        if (!IsCurrentLookup(callsign, generation, ct))
         {
             return;
         }
@@ -747,25 +816,39 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
         try
         {
-            LookupStatusText = await ExecuteLookupAsync(callsign, updateStatusText: false, ct);
+            var status = await ExecuteLookupAsync(callsign, updateStatusText: false, generation, ct);
+            if (IsCurrentLookup(callsign, generation, ct))
+            {
+                LookupStatusText = status;
+            }
         }
-        catch (TaskCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
         }
         catch (RpcException)
         {
-            LookupStatusText = "Lookup error";
+            if (IsCurrentLookup(callsign, generation, ct))
+            {
+                LookupStatusText = "Lookup error";
+            }
         }
         catch (InvalidOperationException)
         {
-            LookupStatusText = "Lookup error";
+            if (IsCurrentLookup(callsign, generation, ct))
+            {
+                LookupStatusText = "Lookup error";
+            }
         }
     }
 
-    private async Task<string> ExecuteLookupAsync(string lookupCallsign, bool updateStatusText, CancellationToken ct)
+    private bool IsCurrentLookup(string callsign, long generation, CancellationToken ct) =>
+        !ct.IsCancellationRequested && generation == _lookupGeneration
+        && string.Equals(callsign, NormalizeToken(FirstNonBlank(WorkedCallsign, WorkedOperatorCallsign), uppercase: true), StringComparison.Ordinal);
+
+    private async Task<string> ExecuteLookupAsync(string lookupCallsign, bool updateStatusText, long generation, CancellationToken ct)
     {
         var response = await _engine.LookupCallsignAsync(lookupCallsign, ct);
-        if (ct.IsCancellationRequested)
+        if (!IsCurrentLookup(lookupCallsign, generation, ct))
         {
             return LookupStatusText;
         }
@@ -773,7 +856,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         var result = response.Result;
         if (result.State == LookupState.Found && result.Record is { } record)
         {
-            ApplyLookup(record);
+            ApplyLookup(record, lookupCallsign);
             return updateStatusText ? BuildLookupStatusText(lookupCallsign, result) : string.Empty;
         }
 
@@ -793,11 +876,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return;
         }
 
-        var previousCallsign = FirstNonBlank(
-            _lastLookupRecord.Callsign,
-            _lastLookupRecord.CrossRef,
-            _lastLookupRecord.BaseCallsign);
-        if (string.Equals(previousCallsign, lookupCallsign, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(_lookupCallsign, lookupCallsign, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
@@ -807,43 +886,34 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private void ClearAppliedLookupFields()
     {
-        if (_lastLookupRecord is not { } record)
+        if (_lastLookupRecord is null)
         {
             return;
         }
 
-        ClearAutoField(WorkedOperatorName, BuildName(record), value => WorkedOperatorName = value);
-        ClearAutoField(WorkedGrid, record.GridSquare, value => WorkedGrid = value);
-        ClearAutoField(WorkedCountry, FirstNonBlank(record.DxccCountryName, record.Country), value => WorkedCountry = value);
-        ClearAutoField(WorkedState, record.State, value => WorkedState = value);
-        ClearAutoField(WorkedCounty, record.County, value => WorkedCounty = value);
-        ClearAutoField(WorkedContinent, record.DxccContinent, value => WorkedContinent = value);
-        ClearAutoField(WorkedIota, record.Iota, value => WorkedIota = value);
-
-        if (record.DxccEntityId != 0)
-        {
-            ClearAutoField(WorkedDxcc, record.DxccEntityId.ToString(CultureInfo.InvariantCulture), value => WorkedDxcc = value);
-        }
-
-        if (record.HasCqZone)
-        {
-            ClearAutoField(WorkedCqZone, record.CqZone.ToString(CultureInfo.InvariantCulture), value => WorkedCqZone = value);
-        }
-
-        if (record.HasItuZone)
-        {
-            ClearAutoField(WorkedItuZone, record.ItuZone.ToString(CultureInfo.InvariantCulture), value => WorkedItuZone = value);
-        }
+        ClearAutoField(nameof(WorkedOperatorName), value => WorkedOperatorName = value);
+        ClearAutoField(nameof(WorkedGrid), value => WorkedGrid = value);
+        ClearAutoField(nameof(WorkedCountry), value => WorkedCountry = value);
+        ClearAutoField(nameof(WorkedState), value => WorkedState = value);
+        ClearAutoField(nameof(WorkedCounty), value => WorkedCounty = value);
+        ClearAutoField(nameof(WorkedContinent), value => WorkedContinent = value);
+        ClearAutoField(nameof(WorkedIota), value => WorkedIota = value);
+        ClearAutoField(nameof(WorkedDxcc), value => WorkedDxcc = value);
+        ClearAutoField(nameof(WorkedCqZone), value => WorkedCqZone = value);
+        ClearAutoField(nameof(WorkedItuZone), value => WorkedItuZone = value);
 
         _lastLookupRecord = null;
+        _lookupCallsign = string.Empty;
     }
 
-    private static void ClearAutoField(string current, string? appliedValue, Action<string> clear)
+    private void ClearAutoField(string field, Action<string> clear)
     {
-        if (!string.IsNullOrWhiteSpace(appliedValue)
-            && string.Equals(current, appliedValue, StringComparison.Ordinal))
+        if (_lookupOwnedFields.Remove(field))
         {
-            clear(string.Empty);
+            _applyingLookup = true;
+            try
+            { clear(string.Empty); }
+            finally { _applyingLookup = false; }
         }
     }
 
@@ -855,6 +925,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private void DisposeLookupCts()
     {
+        _lookupGeneration++;
         if (_lookupCts is null)
         {
             return;
@@ -899,14 +970,18 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return false;
         }
 
-        if (!ProtoEnumDisplay.TryParseBand(SelectedBand, out var band))
+        var band = _sourceQso?.Band ?? Band.Unspecified;
+        if ((_sourceQso is null || !StringComparer.Ordinal.Equals(SelectedBand, ProtoEnumDisplay.ForBand(_sourceQso.Band)))
+            && !ProtoEnumDisplay.TryParseBand(SelectedBand, out band))
         {
             qso = new QsoRecord();
             error = $"Invalid band: {SelectedBand}.";
             return false;
         }
 
-        if (!ProtoEnumDisplay.TryParseMode(SelectedMode, out var mode))
+        var mode = _sourceQso?.Mode ?? Mode.Unspecified;
+        if ((_sourceQso is null || !StringComparer.Ordinal.Equals(SelectedMode, ProtoEnumDisplay.ForMode(_sourceQso.Mode)))
+            && !ProtoEnumDisplay.TryParseMode(SelectedMode, out mode))
         {
             qso = new QsoRecord();
             error = $"Invalid mode: {SelectedMode}.";
@@ -930,7 +1005,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
                 () => working.UtcEndTimestamp = null,
                 "UTC end",
                 out error)
-            || !TryApplyFrequency(
+            || ((_sourceQso is null || !StringComparer.Ordinal.Equals(FrequencyMhz, FormatSourceFrequency(_sourceQso))) && !TryApplyFrequency(
                 FrequencyMhz,
                 hz =>
                 {
@@ -946,33 +1021,33 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
                     working.ClearFrequencyKhz();
 #pragma warning restore CS0612
                 },
-                out error)
-            || !TryApplyOptionalRst(
+                out error))
+            || ((_sourceQso is null || !StringComparer.Ordinal.Equals(RstSent, FormatRst(_sourceQso.RstSent))) && !TryApplyOptionalRst(
                 RstSent,
                 value => working.RstSent = value,
                 () => working.RstSent = null,
                 "RST sent",
-                out error)
-            || !TryApplyOptionalRst(
+                out error))
+            || ((_sourceQso is null || !StringComparer.Ordinal.Equals(RstReceived, FormatRst(_sourceQso.RstReceived))) && !TryApplyOptionalRst(
                 RstReceived,
                 value => working.RstReceived = value,
                 () => working.RstReceived = null,
                 "RST received",
-                out error)
-            || !TryApplyOptionalTimestamp(
+                out error))
+            || ((_sourceQso is null || !StringComparer.Ordinal.Equals(QslSentDateText, FormatDate(_sourceQso.QslSentDate))) && !TryApplyOptionalTimestamp(
                 QslSentDateText,
                 required: false,
                 value => working.QslSentDate = Timestamp.FromDateTimeOffset(value),
                 () => working.QslSentDate = null,
                 "QSL sent date",
-                out error)
-            || !TryApplyOptionalTimestamp(
+                out error))
+            || ((_sourceQso is null || !StringComparer.Ordinal.Equals(QslReceivedDateText, FormatDate(_sourceQso.QslReceivedDate))) && !TryApplyOptionalTimestamp(
                 QslReceivedDateText,
                 required: false,
                 value => working.QslReceivedDate = Timestamp.FromDateTimeOffset(value),
                 () => working.QslReceivedDate = null,
                 "QSL received date",
-                out error)
+                out error))
             || !TryApplyOptionalUInt(WorkedDxcc, "DXCC", value => working.WorkedDxcc = value, working.ClearWorkedDxcc, out error)
             || !TryApplyOptionalUInt(WorkedCqZone, "CQ zone", value => working.WorkedCqZone = value, working.ClearWorkedCqZone, out error)
             || !TryApplyOptionalUInt(WorkedItuZone, "ITU zone", value => working.WorkedItuZone = value, working.ClearWorkedItuZone, out error))
@@ -981,42 +1056,70 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return false;
         }
 
-        ApplyOptionalString(Submode, value => working.Submode = value, working.ClearSubmode, uppercase: true);
-        ApplyOptionalString(TxPower, value => working.TxPower = value, working.ClearTxPower);
-        ApplyOptionalString(WorkedOperatorCallsign, value => working.WorkedOperatorCallsign = value, working.ClearWorkedOperatorCallsign, uppercase: true);
-        ApplyOptionalString(WorkedOperatorName, value => working.WorkedOperatorName = value, working.ClearWorkedOperatorName);
-        ApplyOptionalString(WorkedGrid, value => working.WorkedGrid = value, working.ClearWorkedGrid, uppercase: true);
-        ApplyOptionalString(WorkedCountry, value => working.WorkedCountry = value, working.ClearWorkedCountry);
-        ApplyOptionalString(WorkedState, value => working.WorkedState = value, working.ClearWorkedState);
-        ApplyOptionalString(WorkedCounty, value => working.WorkedCounty = value, working.ClearWorkedCounty);
-        ApplyOptionalString(WorkedIota, value => working.WorkedIota = value, working.ClearWorkedIota, uppercase: true);
-        ApplyOptionalString(WorkedContinent, value => working.WorkedContinent = value, working.ClearWorkedContinent, uppercase: true);
-        ApplyOptionalString(WorkedArrlSection, value => working.WorkedArrlSection = value, working.ClearWorkedArrlSection, uppercase: true);
-        ApplyOptionalString(Skcc, value => working.Skcc = value, working.ClearSkcc, uppercase: true);
-        ApplyOptionalString(QrzLogId, value => working.QrzLogid = value, working.ClearQrzLogid);
-        ApplyOptionalString(QrzBookId, value => working.QrzBookid = value, working.ClearQrzBookid);
-        ApplyOptionalString(ContestId, value => working.ContestId = value, working.ClearContestId);
-        ApplyOptionalString(SerialSent, value => working.SerialSent = value, working.ClearSerialSent);
-        ApplyOptionalString(SerialReceived, value => working.SerialReceived = value, working.ClearSerialReceived);
-        ApplyOptionalString(ExchangeSent, value => working.ExchangeSent = value, working.ClearExchangeSent);
-        ApplyOptionalString(ExchangeReceived, value => working.ExchangeReceived = value, working.ClearExchangeReceived);
-        ApplyOptionalString(PropMode, value => working.PropMode = value, working.ClearPropMode, uppercase: true);
-        ApplyOptionalString(SatName, value => working.SatName = value, working.ClearSatName, uppercase: true);
-        ApplyOptionalString(SatMode, value => working.SatMode = value, working.ClearSatMode, uppercase: true);
-        ApplyOptionalString(Notes, value => working.Notes = value, working.ClearNotes);
-        ApplyOptionalString(Comment, value => working.Comment = value, working.ClearComment);
-        ApplyOptionalString(CwDecodeTranscript, value => working.CwDecodeTranscript = value, working.ClearCwDecodeTranscript);
-        if (uint.TryParse(CwDecodeRxWpmText, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedRxWpm) && parsedRxWpm > 0)
+        if (_sourceQso is not null && mode != _sourceQso.Mode && StringComparer.Ordinal.Equals(Submode, _sourceQso.Submode ?? string.Empty))
+        {
+            working.ClearSubmode();
+        }
+        else
+        {
+            ApplyEditedOptionalString(Submode, _sourceQso?.Submode, value => working.Submode = value, working.ClearSubmode, uppercase: true);
+        }
+        ApplyEditedOptionalString(TxPower, _sourceQso?.TxPower, value => working.TxPower = value, working.ClearTxPower);
+        if (_sourceQso is null || _sourceQso.HasWorkedOperatorCallsign || _lookupManualFields.Contains(nameof(WorkedOperatorCallsign)))
+        {
+            ApplyEditedOptionalString(WorkedOperatorCallsign, _sourceQso is null ? null : FirstNonBlank(_sourceQso.WorkedOperatorCallsign, _sourceQso.WorkedCallsign), value => working.WorkedOperatorCallsign = value, working.ClearWorkedOperatorCallsign, uppercase: true);
+        }
+        ApplyEditedOptionalString(WorkedOperatorName, _sourceQso?.WorkedOperatorName, value => working.WorkedOperatorName = value, working.ClearWorkedOperatorName);
+        ApplyEditedOptionalString(WorkedGrid, _sourceQso?.WorkedGrid, value => working.WorkedGrid = value, working.ClearWorkedGrid, uppercase: true);
+        ApplyEditedOptionalString(WorkedCountry, _sourceQso?.WorkedCountry, value => working.WorkedCountry = value, working.ClearWorkedCountry);
+        ApplyEditedOptionalString(WorkedState, _sourceQso?.WorkedState, value => working.WorkedState = value, working.ClearWorkedState);
+        ApplyEditedOptionalString(WorkedCounty, _sourceQso?.WorkedCounty, value => working.WorkedCounty = value, working.ClearWorkedCounty);
+        ApplyEditedOptionalString(WorkedIota, _sourceQso?.WorkedIota, value => working.WorkedIota = value, working.ClearWorkedIota, uppercase: true);
+        ApplyEditedOptionalString(WorkedContinent, _sourceQso?.WorkedContinent, value => working.WorkedContinent = value, working.ClearWorkedContinent, uppercase: true);
+        ApplyEditedOptionalString(WorkedArrlSection, _sourceQso?.WorkedArrlSection, value => working.WorkedArrlSection = value, working.ClearWorkedArrlSection, uppercase: true);
+        ApplyEditedOptionalString(Skcc, _sourceQso?.Skcc, value => working.Skcc = value, working.ClearSkcc, uppercase: true);
+        ApplyEditedOptionalString(QrzLogId, _sourceQso?.QrzLogid, value => working.QrzLogid = value, working.ClearQrzLogid);
+        ApplyEditedOptionalString(QrzBookId, _sourceQso?.QrzBookid, value => working.QrzBookid = value, working.ClearQrzBookid);
+        ApplyEditedOptionalString(ContestId, _sourceQso?.ContestId, value => working.ContestId = value, working.ClearContestId);
+        ApplyEditedOptionalString(SerialSent, _sourceQso?.SerialSent, value => working.SerialSent = value, working.ClearSerialSent);
+        ApplyEditedOptionalString(SerialReceived, _sourceQso?.SerialReceived, value => working.SerialReceived = value, working.ClearSerialReceived);
+        ApplyEditedOptionalString(ExchangeSent, _sourceQso?.ExchangeSent, value => working.ExchangeSent = value, working.ClearExchangeSent);
+        ApplyEditedOptionalString(ExchangeReceived, _sourceQso?.ExchangeReceived, value => working.ExchangeReceived = value, working.ClearExchangeReceived);
+        ApplyEditedOptionalString(PropMode, _sourceQso?.PropMode, value => working.PropMode = value, working.ClearPropMode, uppercase: true);
+        ApplyEditedOptionalString(SatName, _sourceQso?.SatName, value => working.SatName = value, working.ClearSatName, uppercase: true);
+        ApplyEditedOptionalString(SatMode, _sourceQso?.SatMode, value => working.SatMode = value, working.ClearSatMode, uppercase: true);
+        ApplyEditedOptionalString(Notes, _sourceQso?.Notes, value => working.Notes = value, working.ClearNotes);
+        ApplyEditedOptionalString(Comment, _sourceQso?.Comment, value => working.Comment = value, working.ClearComment);
+        ApplyEditedOptionalString(CwDecodeTranscript, _sourceQso?.CwDecodeTranscript, value => working.CwDecodeTranscript = value, working.ClearCwDecodeTranscript);
+        if (_sourceQso is not null && StringComparer.Ordinal.Equals(
+            CwDecodeRxWpmText,
+            _sourceQso.HasCwDecodeRxWpm ? _sourceQso.CwDecodeRxWpm.ToString(CultureInfo.InvariantCulture) : string.Empty))
+        {
+            // Keep the original value when the displayed value is unchanged.
+        }
+        else if (string.IsNullOrWhiteSpace(CwDecodeRxWpmText))
+        {
+            working.ClearCwDecodeRxWpm();
+        }
+        else if (uint.TryParse(CwDecodeRxWpmText, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedRxWpm) && parsedRxWpm > 0)
         {
             working.CwDecodeRxWpm = parsedRxWpm;
         }
         else
         {
-            working.ClearCwDecodeRxWpm();
+            qso = new QsoRecord();
+            error = "Invalid CW decode speed. Use a positive whole number.";
+            return false;
         }
 
-        working.QslSentStatus = ParseQslStatus(SelectedQslSentStatus);
-        working.QslReceivedStatus = ParseQslStatus(SelectedQslReceivedStatus);
+        if (_sourceQso is null || !StringComparer.Ordinal.Equals(SelectedQslSentStatus, FormatQslStatus(_sourceQso.QslSentStatus)))
+        {
+            working.QslSentStatus = ParseQslStatus(SelectedQslSentStatus);
+        }
+        if (_sourceQso is null || !StringComparer.Ordinal.Equals(SelectedQslReceivedStatus, FormatQslStatus(_sourceQso.QslReceivedStatus)))
+        {
+            working.QslReceivedStatus = ParseQslStatus(SelectedQslReceivedStatus);
+        }
         ApplyOptionalBool(LotwSent, value => working.LotwSent = value, working.ClearLotwSent);
         ApplyOptionalBool(LotwReceived, value => working.LotwReceived = value, working.ClearLotwReceived);
         ApplyOptionalBool(EqslSent, value => working.EqslSent = value, working.ClearEqslSent);
@@ -1035,6 +1138,10 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private bool TryApplyStationSnapshot(QsoRecord qso, out string? error)
     {
         error = null;
+        if (_sourceQso is not null)
+        {
+            return true;
+        }
         var hasAnySnapshotValue = !string.IsNullOrWhiteSpace(SnapshotProfileName)
             || !string.IsNullOrWhiteSpace(SnapshotStationCallsign)
             || !string.IsNullOrWhiteSpace(SnapshotOperatorCallsign)
@@ -1171,6 +1278,17 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private static string FormatFrequencyMhz(ulong hz)
     {
         return FrequencyFormatter.FormatMhz(hz);
+    }
+
+    private static string FormatSourceFrequency(QsoRecord qso)
+    {
+        if (qso.HasFrequencyHz)
+        {
+            return FormatFrequencyMhz(qso.FrequencyHz);
+        }
+#pragma warning disable CS0612
+        return qso.HasFrequencyKhz ? FormatFrequencyMhz(qso.FrequencyKhz * 1000) : string.Empty;
+#pragma warning restore CS0612
     }
 
     private static bool TryApplyOptionalRst(
@@ -1343,6 +1461,21 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             "IGNORE" => QslStatus.Ignore,
             _ => QslStatus.Unspecified
         };
+
+    private void ApplyEditedOptionalString(
+        string value,
+        string? original,
+        Action<string> setter,
+        Action clearer,
+        bool uppercase = false)
+    {
+        if (_sourceQso is not null && StringComparer.Ordinal.Equals(value, original ?? string.Empty))
+        {
+            return;
+        }
+
+        ApplyOptionalString(value, setter, clearer, uppercase);
+    }
 
     private static void ApplyOptionalString(
         string value,

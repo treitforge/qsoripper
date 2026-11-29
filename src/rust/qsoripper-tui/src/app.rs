@@ -1,5 +1,6 @@
 //! Top-level application state shared across the main event loop and UI renderer.
 
+use std::cell::{Ref, RefCell};
 use std::time::{Duration, Instant};
 
 use qsoripper_core::proto::qsoripper::domain::QsoRecord;
@@ -151,6 +152,16 @@ impl RecentQso {
     }
 }
 
+#[derive(Default)]
+struct FilterCache {
+    query: String,
+    source_len: usize,
+    valid: bool,
+    indices: Vec<usize>,
+    #[cfg(test)]
+    rebuild_count: usize,
+}
+
 /// Current space weather conditions.
 pub(crate) struct SpaceWeatherInfo {
     /// Planetary K-index (0–9).
@@ -195,6 +206,7 @@ pub(crate) struct App {
     pub(crate) lookup_result: Option<CallsignInfo>,
     /// All QSOs loaded from the engine (unfiltered source of truth).
     pub(crate) recent_qsos: Vec<RecentQso>,
+    filtered_qso_cache: RefCell<FilterCache>,
     /// Current space weather snapshot.
     pub(crate) space_weather: Option<SpaceWeatherInfo>,
     /// Current rig control snapshot.
@@ -264,6 +276,7 @@ impl App {
             utc_now: qsoripper_core::utc::format_datetime(now),
             lookup_result: None,
             recent_qsos: Vec::new(),
+            filtered_qso_cache: RefCell::new(FilterCache::default()),
             space_weather: None,
             rig_info: None,
             last_auto_rig_frequency_mhz: None,
@@ -289,6 +302,40 @@ impl App {
             qso_timer_active: false,
             engine_status: EngineStatus::Unknown,
         }
+    }
+
+    /// Cache filtered indices so idle redraws do not scan a large log.
+    pub(crate) fn filtered_qso_indices(&self) -> Ref<'_, [usize]> {
+        {
+            let mut cache = self.filtered_qso_cache.borrow_mut();
+            if !cache.valid
+                || cache.query != self.search_text
+                || cache.source_len != self.recent_qsos.len()
+            {
+                let lower = self.search_text.to_lowercase();
+                cache.indices = self
+                    .recent_qsos
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, qso)| qso.matches_search(&lower).then_some(index))
+                    .collect();
+                cache.query.clone_from(&self.search_text);
+                cache.source_len = self.recent_qsos.len();
+                cache.valid = true;
+                #[cfg(test)]
+                {
+                    cache.rebuild_count += 1;
+                }
+            }
+        }
+        Ref::map(self.filtered_qso_cache.borrow(), |cache| {
+            cache.indices.as_slice()
+        })
+    }
+
+    /// Invalidate after replacing records or enriching a searchable value.
+    pub(crate) fn invalidate_qso_filter(&self) {
+        self.filtered_qso_cache.borrow_mut().valid = false;
     }
 
     /// Returns references to the QSOs that match the current `search_text`.
@@ -444,6 +491,30 @@ mod tests {
         let filtered = app.filtered_qsos();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].callsign, "K7ABC");
+    }
+
+    #[test]
+    fn filtered_indices_cache_reuses_results_and_invalidates_on_changes() {
+        let mut app = App::new("test".to_string());
+        app.recent_qsos.push(make_qso("1", "K7ABC"));
+        app.recent_qsos.push(make_qso("2", "W1XYZ"));
+        app.search_text = "k7".into();
+        assert_eq!(&*app.filtered_qso_indices(), &[0]);
+        assert_eq!(&*app.filtered_qso_indices(), &[0]);
+        assert_eq!(app.filtered_qso_cache.borrow().rebuild_count, 1);
+
+        app.search_text = "w1".into();
+        assert_eq!(&*app.filtered_qso_indices(), &[1]);
+        app.recent_qsos[1].name = Some("Alice".into());
+        app.invalidate_qso_filter();
+        app.search_text = "alice".into();
+        assert_eq!(&*app.filtered_qso_indices(), &[1]);
+        app.recent_qsos[1].name = Some("Bob".into());
+        app.invalidate_qso_filter();
+        assert!(app.filtered_qso_indices().is_empty());
+        app.recent_qsos = vec![make_qso("3", "N0CALL"), make_qso("4", "N1CALL")];
+        app.invalidate_qso_filter();
+        assert!(app.filtered_qso_indices().is_empty());
     }
 
     #[test]

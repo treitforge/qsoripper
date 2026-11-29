@@ -542,7 +542,9 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             qso.WorkedOperatorName = name;
         }
 
-        if (!string.IsNullOrEmpty(rec.GridSquare))
+        if (!qso.WorkedCallsign.Contains('/', StringComparison.Ordinal)
+            && (!qso.HasWorkedGrid || string.IsNullOrWhiteSpace(qso.WorkedGrid))
+            && !string.IsNullOrEmpty(rec.GridSquare))
         {
             qso.WorkedGrid = rec.GridSquare;
         }

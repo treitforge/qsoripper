@@ -11,6 +11,8 @@
 //! ```
 //!
 //! The FFI library owns a tokio runtime internally; C callers see only synchronous functions.
+//! Concurrent calls can share a client handle when their input and output buffers do not alias.
+//! The caller must wait for all calls to finish before disconnecting the handle.
 
 #![allow(unsafe_code, clippy::doc_markdown)]
 
@@ -47,6 +49,9 @@ pub(crate) fn register_qso_list_allocation(items: *mut QsrQsoSummary, len: usize
 
 /// Connect to the QsoRipper engine at the given endpoint.
 ///
+/// Calls may share the handle when their input and output buffers do not alias.
+/// Wait for all calls to finish before disconnecting the handle.
+///
 /// # Parameters
 /// - `endpoint`: Null-terminated UTF-8 string, e.g. `"http://127.0.0.1:50051"`.
 ///
@@ -70,6 +75,7 @@ pub unsafe extern "C" fn qsr_connect(endpoint: *const c_char) -> *mut QsrClient 
 ///
 /// # Safety
 /// `client` must be a pointer returned by `qsr_connect`, or null (no-op).
+/// No other call may use the handle during or after disconnect.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qsr_disconnect(client: *mut QsrClient) {
     if !client.is_null() {
@@ -98,7 +104,7 @@ pub unsafe extern "C" fn qsr_log_qso(
     req: *const QsrLogQsoRequest,
     out: *mut QsrLogQsoResult,
 ) -> i32 {
-    let Some(c) = (unsafe { client.as_mut() }) else {
+    let Some(c) = (unsafe { client.as_ref() }) else {
         return -1;
     };
     let Some(r) = (unsafe { req.as_ref() }) else {
@@ -122,7 +128,7 @@ pub unsafe extern "C" fn qsr_update_qso(
     client: *mut QsrClient,
     req: *const QsrUpdateQsoRequest,
 ) -> i32 {
-    let Some(c) = (unsafe { client.as_mut() }) else {
+    let Some(c) = (unsafe { client.as_ref() }) else {
         return -1;
     };
     let Some(r) = (unsafe { req.as_ref() }) else {
@@ -144,7 +150,7 @@ pub unsafe extern "C" fn qsr_get_qso(
     local_id: *const c_char,
     out: *mut QsrQsoDetail,
 ) -> i32 {
-    let Some(c) = (unsafe { client.as_mut() }) else {
+    let Some(c) = (unsafe { client.as_ref() }) else {
         return -1;
     };
     let id = unsafe { client::cstr_to_str(local_id) };
@@ -163,7 +169,7 @@ pub unsafe extern "C" fn qsr_get_qso(
 /// `client` must be valid. `local_id` must be a null-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qsr_delete_qso(client: *mut QsrClient, local_id: *const c_char) -> i32 {
-    let Some(c) = (unsafe { client.as_mut() }) else {
+    let Some(c) = (unsafe { client.as_ref() }) else {
         return -1;
     };
     let id = unsafe { client::cstr_to_str(local_id) };
@@ -181,7 +187,7 @@ pub unsafe extern "C" fn qsr_delete_qso(client: *mut QsrClient, local_id: *const
 /// `client` and `out` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qsr_list_qsos(client: *mut QsrClient, out: *mut QsrQsoList) -> i32 {
-    let Some(c) = (unsafe { client.as_mut() }) else {
+    let Some(c) = (unsafe { client.as_ref() }) else {
         return -1;
     };
     let Some(o) = (unsafe { out.as_mut() }) else {
@@ -226,7 +232,7 @@ pub unsafe extern "C" fn qsr_lookup(
     callsign: *const c_char,
     out: *mut QsrLookupResult,
 ) -> i32 {
-    let Some(c) = (unsafe { client.as_mut() }) else {
+    let Some(c) = (unsafe { client.as_ref() }) else {
         return -1;
     };
     let call = unsafe { client::cstr_to_str(callsign) };
@@ -245,7 +251,7 @@ pub unsafe extern "C" fn qsr_lookup(
 /// `client` and `out` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qsr_get_rig_status(client: *mut QsrClient, out: *mut QsrRigStatus) -> i32 {
-    let Some(c) = (unsafe { client.as_mut() }) else {
+    let Some(c) = (unsafe { client.as_ref() }) else {
         return -1;
     };
     let Some(o) = (unsafe { out.as_mut() }) else {
@@ -266,7 +272,7 @@ pub unsafe extern "C" fn qsr_get_space_weather(
     client: *mut QsrClient,
     out: *mut QsrSpaceWeather,
 ) -> i32 {
-    let Some(c) = (unsafe { client.as_mut() }) else {
+    let Some(c) = (unsafe { client.as_ref() }) else {
         return -1;
     };
     let Some(o) = (unsafe { out.as_mut() }) else {

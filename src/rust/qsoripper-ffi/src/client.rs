@@ -14,7 +14,6 @@
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::os::raw::c_char;
-use std::sync::Mutex;
 
 use tonic::transport::Channel;
 
@@ -37,35 +36,27 @@ use crate::types::{
     QsrQsoSummary, QsrRigStatus, QsrRstReport, QsrSpaceWeather, QsrUpdateQsoRequest,
 };
 
-/// Thread-local last error message.
-static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+thread_local! {
+    /// Null-terminated error text owned by the calling thread.
+    static LAST_ERROR: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0]);
+}
 
 /// Set the last error message.
 pub(crate) fn set_error(msg: impl Into<String>) {
-    if let Ok(mut guard) = LAST_ERROR.lock() {
-        *guard = msg.into();
-    }
+    let message = msg.into();
+    LAST_ERROR.with(|error| {
+        let mut error = error.borrow_mut();
+        error.clear();
+        error.extend_from_slice(message.as_bytes());
+        error.push(0);
+    });
 }
 
 /// Get the last error message as a C string pointer.
 /// The pointer is valid until the next FFI call.
 /// Returns an empty string if no error.
 pub(crate) fn last_error_cstr() -> *const c_char {
-    // Use a thread-local to hold the null-terminated copy
-    thread_local! {
-        static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    let msg = LAST_ERROR
-        .lock()
-        .map_or_else(|_| String::new(), |g| g.clone());
-    BUF.with(|buf| {
-        let mut b = buf.borrow_mut();
-        b.clear();
-        b.extend_from_slice(msg.as_bytes());
-        b.push(0);
-        b.as_ptr().cast::<c_char>()
-    })
+    LAST_ERROR.with(|error| error.borrow().as_ptr().cast::<c_char>())
 }
 
 /// Read a null-terminated UTF-8 C string, returning an empty string on null/invalid.
@@ -109,7 +100,8 @@ pub struct QsrClient {
 impl QsrClient {
     /// Connect to the engine at the given endpoint (e.g. `"http://127.0.0.1:50051"`).
     pub(crate) fn connect(endpoint: &str) -> Result<Box<Self>, String> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| format!("Failed to create tokio runtime: {e}"))?;
@@ -132,7 +124,7 @@ impl QsrClient {
     }
 
     /// Log a new QSO. Returns 0 on success.
-    pub(crate) fn log_qso(&mut self, req: &QsrLogQsoRequest, out: &mut QsrLogQsoResult) -> i32 {
+    pub(crate) fn log_qso(&self, req: &QsrLogQsoRequest, out: &mut QsrLogQsoResult) -> i32 {
         let qso = match build_qso_record(req) {
             Ok(q) => q,
             Err(e) => {
@@ -141,7 +133,8 @@ impl QsrClient {
             }
         };
 
-        match self.runtime.block_on(self.logbook.log_qso(LogQsoRequest {
+        let mut logbook = self.logbook.clone();
+        match self.runtime.block_on(logbook.log_qso(LogQsoRequest {
             qso: Some(qso),
             sync_to_qrz: false,
             sync_to_lotw: false,
@@ -158,9 +151,10 @@ impl QsrClient {
     }
 
     /// Update an existing QSO. Returns 0 on success.
-    pub(crate) fn update_qso(&mut self, req: &QsrUpdateQsoRequest) -> i32 {
+    pub(crate) fn update_qso(&self, req: &QsrUpdateQsoRequest) -> i32 {
         let local_id = buf_to_str(&req.local_id).to_string();
-        let existing = match self.runtime.block_on(self.logbook.get_qso(GetQsoRequest {
+        let mut logbook = self.logbook.clone();
+        let existing = match self.runtime.block_on(logbook.get_qso(GetQsoRequest {
             local_id: local_id.clone(),
         })) {
             Ok(response) => {
@@ -184,13 +178,11 @@ impl QsrClient {
         };
         qso.local_id = local_id;
 
-        match self
-            .runtime
-            .block_on(self.logbook.update_qso(UpdateQsoRequest {
-                qso: Some(qso),
-                sync_to_qrz: false,
-                sync_to_lotw: false,
-            })) {
+        match self.runtime.block_on(logbook.update_qso(UpdateQsoRequest {
+            qso: Some(qso),
+            sync_to_qrz: false,
+            sync_to_lotw: false,
+        })) {
             Ok(_) => 0,
             Err(e) => {
                 set_error(format!("UpdateQso failed: {}", e.message()));
@@ -200,8 +192,9 @@ impl QsrClient {
     }
 
     /// Get a single QSO by local_id. Returns 0 on success.
-    pub(crate) fn get_qso(&mut self, local_id: &str, out: &mut QsrQsoDetail) -> i32 {
-        match self.runtime.block_on(self.logbook.get_qso(GetQsoRequest {
+    pub(crate) fn get_qso(&self, local_id: &str, out: &mut QsrQsoDetail) -> i32 {
+        let mut logbook = self.logbook.clone();
+        match self.runtime.block_on(logbook.get_qso(GetQsoRequest {
             local_id: local_id.to_string(),
         })) {
             Ok(resp) => {
@@ -221,13 +214,12 @@ impl QsrClient {
     }
 
     /// Delete a QSO by local_id. Returns 0 on success.
-    pub(crate) fn delete_qso(&mut self, local_id: &str) -> i32 {
-        match self
-            .runtime
-            .block_on(self.logbook.delete_qso(DeleteQsoRequest {
-                local_id: local_id.to_string(),
-                delete_from_qrz: false,
-            })) {
+    pub(crate) fn delete_qso(&self, local_id: &str) -> i32 {
+        let mut logbook = self.logbook.clone();
+        match self.runtime.block_on(logbook.delete_qso(DeleteQsoRequest {
+            local_id: local_id.to_string(),
+            delete_from_qrz: false,
+        })) {
             Ok(_) => 0,
             Err(e) => {
                 set_error(format!("DeleteQso failed: {}", e.message()));
@@ -237,13 +229,12 @@ impl QsrClient {
     }
 
     /// List all QSOs. Returns a heap-allocated list.
-    pub(crate) fn list_qsos(&mut self, out: &mut QsrQsoList) -> i32 {
-        let stream_result = self
-            .runtime
-            .block_on(self.logbook.list_qsos(ListQsosRequest {
-                limit: 0,
-                ..Default::default()
-            }));
+    pub(crate) fn list_qsos(&self, out: &mut QsrQsoList) -> i32 {
+        let mut logbook = self.logbook.clone();
+        let stream_result = self.runtime.block_on(logbook.list_qsos(ListQsosRequest {
+            limit: 0,
+            ..Default::default()
+        }));
 
         let mut stream = match stream_result {
             Ok(resp) => resp.into_inner(),
@@ -288,8 +279,9 @@ impl QsrClient {
     }
 
     /// Lookup a callsign. Returns 0 on success.
-    pub(crate) fn lookup(&mut self, callsign: &str, out: &mut QsrLookupResult) -> i32 {
-        match self.runtime.block_on(self.lookup.lookup(LookupRequest {
+    pub(crate) fn lookup(&self, callsign: &str, out: &mut QsrLookupResult) -> i32 {
+        let mut lookup = self.lookup.clone();
+        match self.runtime.block_on(lookup.lookup(LookupRequest {
             callsign: callsign.to_string(),
             skip_cache: false,
         })) {
@@ -308,10 +300,11 @@ impl QsrClient {
     }
 
     /// Get rig snapshot. Returns 0 on success.
-    pub(crate) fn get_rig_snapshot(&mut self, out: &mut QsrRigStatus) -> i32 {
+    pub(crate) fn get_rig_snapshot(&self, out: &mut QsrRigStatus) -> i32 {
+        let mut rig = self.rig.clone();
         match self
             .runtime
-            .block_on(self.rig.get_rig_snapshot(GetRigSnapshotRequest {}))
+            .block_on(rig.get_rig_snapshot(GetRigSnapshotRequest {}))
         {
             Ok(resp) => {
                 if let Some(snapshot) = resp.into_inner().snapshot {
@@ -327,11 +320,12 @@ impl QsrClient {
     }
 
     /// Get current space weather. Returns 0 on success.
-    pub(crate) fn get_space_weather(&mut self, out: &mut QsrSpaceWeather) -> i32 {
-        match self.runtime.block_on(
-            self.weather
-                .get_current_space_weather(GetCurrentSpaceWeatherRequest {}),
-        ) {
+    pub(crate) fn get_space_weather(&self, out: &mut QsrSpaceWeather) -> i32 {
+        let mut weather = self.weather.clone();
+        match self
+            .runtime
+            .block_on(weather.get_current_space_weather(GetCurrentSpaceWeatherRequest {}))
+        {
             Ok(resp) => {
                 if let Some(snapshot) = resp.into_inner().snapshot {
                     out.has_data = 1;
@@ -1447,6 +1441,27 @@ fn populate_rig_status(
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn last_error_is_isolated_between_threads() {
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let other_ready = ready.clone();
+        let thread = std::thread::spawn(move || {
+            super::set_error("first thread error");
+            other_ready.wait();
+            other_ready.wait();
+            unsafe { std::ffi::CStr::from_ptr(super::last_error_cstr()) }
+                .to_string_lossy()
+                .into_owned()
+        });
+        ready.wait();
+        super::set_error("second thread error");
+        ready.wait();
+        assert_eq!(thread.join().unwrap(), "first thread error");
+        let second =
+            unsafe { std::ffi::CStr::from_ptr(super::last_error_cstr()) }.to_string_lossy();
+        assert_eq!(second, "second thread error");
+    }
+
     use super::{
         apply_ffi_edit, buf_to_str, build_qso_record, build_qso_update, format_freq_mhz,
         format_freq_radio_style, parse_datetime, qso_to_summary,

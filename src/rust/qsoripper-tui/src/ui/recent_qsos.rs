@@ -12,7 +12,7 @@ use crate::app::App;
 
 /// Render the recent QSOs panel (with optional embedded search row) into `area`.
 pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
-    let filtered = (!app.search_text.is_empty()).then(|| app.filtered_qsos());
+    let filtered = (!app.search_text.is_empty()).then(|| app.filtered_qso_indices());
     let show_search = app.search_focused || !app.search_text.is_empty();
 
     let border_color = if app.search_focused {
@@ -24,7 +24,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     };
 
     let total = app.recent_qsos.len();
-    let matched = filtered.as_ref().map_or(total, Vec::len);
+    let matched = filtered.as_ref().map_or(total, |indices| indices.len());
     let count_str = if app.search_text.is_empty() {
         format!("{total} QSOs")
     } else {
@@ -68,9 +68,9 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     let visible: Vec<_> = if let Some(filtered) = filtered.as_ref() {
         filtered
             .iter()
-            .copied()
             .skip(start)
             .take(visible_count)
+            .filter_map(|index| app.recent_qsos.get(*index))
             .collect()
     } else {
         app.recent_qsos
@@ -299,6 +299,18 @@ mod tests {
             !text.contains("K00000"),
             "first row was not scrolled away:\n{text}"
         );
+
+        app.search_text = "K199".into();
+        app.qso_selected = Some(99);
+        terminal
+            .draw(|frame| render(&app, frame, frame.area()))
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(
+            text.contains("K19999"),
+            "filtered selected row missing:\n{text}"
+        );
+        assert!(!text.contains("K19899"), "unmatched row visible:\n{text}");
     }
 
     #[test]

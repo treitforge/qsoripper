@@ -8,6 +8,25 @@ namespace QsoRipper.Gui.Tests;
 
 public sealed class QsoLoggerEnrichmentTests
 {
+    [Theory]
+    [InlineData("W1AW/8")]
+    [InlineData("W1AW/P")]
+    [InlineData("DX/W1AW")]
+    public void SlashCallsignDoesNotReceiveLookupGrid(string callsign)
+    {
+        var qso = new QsoRecord { WorkedCallsign = callsign };
+        QsoLoggerViewModel.EnrichFromLookup(qso, new CallsignRecord { Callsign = callsign, GridSquare = "FN31" });
+        Assert.False(qso.HasWorkedGrid);
+    }
+
+    [Fact]
+    public void LookupDoesNotReplaceManuallyEnteredGrid()
+    {
+        var qso = new QsoRecord { WorkedCallsign = "W1AW", WorkedGrid = "CN87" };
+        QsoLoggerViewModel.EnrichFromLookup(qso, new CallsignRecord { Callsign = "W1AW", GridSquare = "FN31" });
+        Assert.Equal("CN87", qso.WorkedGrid);
+    }
+
     [Fact]
     public async Task ChangingCallsignClearsOldLookupBeforeLogging()
     {

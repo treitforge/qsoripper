@@ -160,7 +160,7 @@ internal sealed partial class ManagedEngineState
     private static bool NeedsEnrichment(QsoRecord qso)
     {
         return IsMissing(qso.HasWorkedOperatorName, qso.WorkedOperatorName)
-            || IsMissing(qso.HasWorkedGrid, qso.WorkedGrid)
+            || (!qso.WorkedCallsign.Contains('/', StringComparison.Ordinal) && IsMissing(qso.HasWorkedGrid, qso.WorkedGrid))
             || IsMissing(qso.HasWorkedCountry, qso.WorkedCountry)
             || !qso.HasWorkedDxcc
             || IsMissing(qso.HasWorkedState, qso.WorkedState)
@@ -180,7 +180,10 @@ internal sealed partial class ManagedEngineState
             : $"{record.FirstName} {record.LastName}".Trim();
 
         changed |= FillString(qso.HasWorkedOperatorName, qso.WorkedOperatorName, fullName, value => qso.WorkedOperatorName = value);
-        changed |= FillString(qso.HasWorkedGrid, qso.WorkedGrid, record.GridSquare, value => qso.WorkedGrid = value);
+        if (!qso.WorkedCallsign.Contains('/', StringComparison.Ordinal))
+        {
+            changed |= FillString(qso.HasWorkedGrid, qso.WorkedGrid, record.GridSquare, value => qso.WorkedGrid = value);
+        }
         var country = !string.IsNullOrWhiteSpace(record.DxccCountryName)
             ? record.DxccCountryName
             : record.Country;

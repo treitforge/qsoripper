@@ -334,6 +334,7 @@ fn handle_event_with_channel(
         }
         AppEvent::RecentQsos(qsos) => {
             app.recent_qsos = qsos;
+            app.invalidate_qso_filter();
             // Clamp selection to the new filtered length.
             let max = app.filtered_qsos().len().saturating_sub(1);
             if let Some(sel) = app.qso_selected {
@@ -361,6 +362,7 @@ fn handle_event_with_channel(
         AppEvent::QsoNameEnriched { local_id, name } => {
             if let Some(q) = app.recent_qsos.iter_mut().find(|q| q.local_id == local_id) {
                 q.name = Some(name);
+                app.invalidate_qso_filter();
             }
         }
         AppEvent::EngineHealth(status) => {
@@ -382,6 +384,7 @@ fn pending_save_matches_form(app: &mut App) -> bool {
 fn reset_saved_form(app: &mut App) {
     let band_idx = app.form.band_idx;
     let mode_idx = app.form.mode_idx;
+    let frequency_mhz = std::mem::take(&mut app.form.frequency_mhz);
     app.draft_generation = app.draft_generation.wrapping_add(1);
     app.form = LogForm::new();
     app.last_auto_rig_frequency_mhz = None;
@@ -391,6 +394,7 @@ fn reset_saved_form(app: &mut App) {
     app.form.mode_idx = mode_idx;
     app.form.on_band_change();
     app.form.on_mode_change();
+    app.form.frequency_mhz = frequency_mhz;
     app.lookup_result = None;
     app.lookup_owned_fields.clear();
     app.lookup_manual_fields.clear();
@@ -445,7 +449,9 @@ fn apply_lookup_result(app: &mut App, result: Option<app::CallsignInfo>) {
                 app.lookup_owned_fields.push(Field::WorkedName);
             }
         }
-        if app.form.worked_grid.is_empty() && !app.lookup_manual_fields.contains(&Field::WorkedGrid)
+        if grpc::allow_lookup_grid(&app.form.callsign)
+            && app.form.worked_grid.is_empty()
+            && !app.lookup_manual_fields.contains(&Field::WorkedGrid)
         {
             if let Some(ref grid) = info.grid {
                 app.form.worked_grid.clone_from(grid);
@@ -1671,6 +1677,18 @@ fn format_power_watts(power_watts: f64) -> String {
 )]
 mod tests {
     #[test]
+    fn reset_after_saving_retains_the_operating_frequency() {
+        let mut app = make_app();
+        app.form.frequency_mhz = "14.074.123".into();
+        app.manual_frequency = true;
+
+        reset_saved_form(&mut app);
+
+        assert_eq!(app.form.frequency_mhz, "14.074.123");
+        assert!(!app.manual_frequency);
+    }
+
+    #[test]
     fn reset_after_saving_cw_restores_cw_signal_reports() {
         let mut app = make_app();
         app.form.mode_idx = MODES.iter().position(|mode| *mode == "CW").unwrap();
@@ -1976,6 +1994,61 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     use super::*;
+
+    #[test]
+    fn portable_call_lookup_does_not_fill_grid() {
+        for callsign in ["W1AW/8", "W1AW/P", "W1AW/M", "DX/W1AW"] {
+            let mut app = make_app();
+            app.form.callsign = callsign.into();
+            let info = app::CallsignInfo {
+                callsign: "W1AW".into(),
+                name: None,
+                qth: None,
+                grid: Some("FN31".into()),
+                country: None,
+                cq_zone: None,
+                dxcc: None,
+            };
+            apply_lookup_result(&mut app, Some(info));
+            assert!(app.form.worked_grid.is_empty(), "{callsign}");
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_cache_tracks_refresh_and_background_name_enrichment() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.search_text = "alice".into();
+        app.recent_qsos.push(make_qso("1", "K7ABC"));
+        assert!(app.filtered_qso_indices().is_empty());
+
+        handle_event(
+            &mut app,
+            AppEvent::QsoNameEnriched {
+                local_id: "1".into(),
+                name: "Alice".into(),
+            },
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(&*app.filtered_qso_indices(), &[0]);
+
+        let mut replacement = make_qso("2", "W1XYZ");
+        replacement.name = Some("Bob".into());
+        handle_event(
+            &mut app,
+            AppEvent::RecentQsos(vec![replacement]),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.filtered_qso_indices().is_empty());
+    }
     use crate::app::{App, RecentQso, View};
     use crate::events::AppEvent;
     use crate::form::Field;

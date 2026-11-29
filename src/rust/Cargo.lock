@@ -1782,6 +1782,7 @@ dependencies = [
  "prost-types",
  "qsoripper-core",
  "tokio",
+ "tokio-stream",
  "tonic",
 ]
 

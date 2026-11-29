@@ -12,6 +12,7 @@ typedef int32_t (*fn_qsr_update_qso)(struct QsrClient *, const struct QsrUpdateQ
 typedef int32_t (*fn_qsr_get_qso)(struct QsrClient *, const char *, struct QsrQsoDetail *);
 typedef int32_t (*fn_qsr_delete_qso)(struct QsrClient *, const char *);
 typedef int32_t (*fn_qsr_get_space_weather)(struct QsrClient *, struct QsrSpaceWeather *);
+typedef int32_t (*fn_qsr_lookup)(struct QsrClient *, const char *, struct QsrLookupResult *);
 
 enum Field {
     FIELD_CALLSIGN, FIELD_BAND, FIELD_MODE,
@@ -88,6 +89,15 @@ void qsr_test_invoke_delete_selected_qso(void);
 void qsr_test_invoke_fetch_space_weather(void);
 unsigned qsr_test_get_lookup_generation(void);
 const char *qsr_test_get_last_looked_up(void);
+int qsr_test_lookup_retry_scheduled(void);
+const char *qsr_test_lookup_error(void);
+unsigned qsr_test_lookup_retry_delay(void);
+int qsr_test_lookup_retry_waits_until_deadline(void);
+void qsr_test_set_lookup_in_progress(int active);
+int qsr_test_lookup_in_progress(void);
+int qsr_test_pending_debounce_survives_inflight(void);
+void qsr_test_run_ffi_lookup(struct QsrClient *client, fn_qsr_lookup lookup_fn, const char *callsign);
+void qsr_test_apply_lookup_failure(const char *callsign, unsigned generation);
 void qsr_test_clear_form(void);
 void qsr_test_apply_lookup_result(const char *callsign, unsigned generation, int has_data);
 int qsr_test_qso_duration_seconds(const char *time_on, const char *time_off);
@@ -249,6 +259,92 @@ static int test_lookup_preserves_manual_grid(void)
     qsr_test_clear_lookup();
     if (strcmp(qsr_test_get_worked_grid(), "X") != 0) return fail("callsign edit cleared manual grid");
     return 0;
+}
+
+static int test_failed_lookup_shows_error_and_schedules_retry(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+    qsr_test_apply_lookup_failure("K1ABC", qsr_test_get_lookup_generation());
+    if (qsr_test_get_last_looked_up()[0]) return fail("failed lookup marked callsign complete");
+    if (!qsr_test_lookup_error()[0]) return fail("failed lookup did not show an error");
+    if (!qsr_test_lookup_retry_scheduled()) return fail("failed lookup did not schedule retry");
+    if (qsr_test_lookup_retry_delay() != 2000) return fail("lookup retry did not start with a bounded delay");
+    if (!qsr_test_lookup_retry_waits_until_deadline()) return fail("lookup retry did not honor its deadline");
+    qsr_test_apply_lookup_failure("K1ABC", qsr_test_get_lookup_generation());
+    if (qsr_test_lookup_retry_delay() != 4000) return fail("lookup retry did not back off");
+    qsr_test_apply_lookup_result("K1ABC", qsr_test_get_lookup_generation(), 1);
+    if (qsr_test_lookup_retry_delay() != 0) return fail("successful lookup did not clear retry delay");
+    return 0;
+}
+
+static int32_t failing_lookup(struct QsrClient *client, const char *callsign, struct QsrLookupResult *result)
+{
+    (void)client;
+    (void)callsign;
+    (void)result;
+    return -1;
+}
+
+static int32_t not_found_lookup(struct QsrClient *client, const char *callsign, struct QsrLookupResult *result)
+{
+    (void)client;
+    (void)callsign;
+    result->not_found = 1;
+    return 0;
+}
+
+static int test_ffi_lookup_unavailable_or_failed_retries(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+    qsr_test_run_ffi_lookup(NULL, failing_lookup, "K1ABC");
+    if (!qsr_test_lookup_error()[0] || !qsr_test_lookup_retry_scheduled() || qsr_test_get_last_looked_up()[0])
+        return fail("unavailable FFI lookup was treated as complete");
+
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+    qsr_test_run_ffi_lookup((struct QsrClient *)1, failing_lookup, "K1ABC");
+    if (!qsr_test_lookup_error()[0] || !qsr_test_lookup_retry_scheduled() || qsr_test_get_last_looked_up()[0])
+        return fail("failed FFI lookup was treated as complete");
+
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+    qsr_test_run_ffi_lookup((struct QsrClient *)1, not_found_lookup, "K1ABC");
+    if (qsr_test_lookup_error()[0] || qsr_test_lookup_retry_scheduled() ||
+        strcmp(qsr_test_get_last_looked_up(), "K1ABC") != 0)
+        return fail("not-found lookup did not complete normally");
+    return 0;
+}
+
+static int test_obsolete_lookup_failure_does_not_retry(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1OLD", "2026-01-02", "03:04");
+    unsigned old_generation = qsr_test_get_lookup_generation();
+    qsr_test_set_lookup_in_progress(1);
+    qsr_test_clear_lookup();
+    if (qsr_test_lookup_in_progress()) return fail("new callsign was blocked by obsolete lookup");
+    qsr_test_set_form_basics("K1NEW", NULL, NULL);
+    qsr_test_set_lookup_in_progress(1);
+    qsr_test_apply_lookup_failure("K1OLD", old_generation);
+    if (qsr_test_lookup_error()[0] || qsr_test_lookup_retry_scheduled() || !qsr_test_lookup_in_progress())
+        return fail("obsolete lookup failure changed current lookup state");
+    if (!qsr_test_pending_debounce_survives_inflight())
+        return fail("pending debounce was lost while lookup was in flight");
+    return 0;
+}
+
+static int test_portable_lookup_does_not_fill_grid(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("W1AW/8", "2026-01-02", "03:04");
+    qsr_test_apply_lookup_result("W1AW/8", qsr_test_get_lookup_generation(), 1);
+    if (qsr_test_get_worked_grid()[0]) return fail("portable lookup filled home grid");
+    qsr_test_select_all_field(FIELD_WORKED_GRID);
+    qsr_test_insert_char(FIELD_WORKED_GRID, 'X');
+    qsr_test_apply_lookup_result("W1AW/8", qsr_test_get_lookup_generation(), 1);
+    return strcmp(qsr_test_get_worked_grid(), "X") == 0 ? 0 : fail("portable lookup replaced manual grid");
 }
 
 static int test_invalid_end_time_keeps_draft(void)
@@ -871,6 +967,10 @@ int main(void)
     if (test_issue_199_rig_tuning_updates_freq_field() != 0) failures++;
     if (test_rig_poll_preserves_manual_frequency_and_report() != 0) failures++;
     if (test_lookup_preserves_manual_grid() != 0) failures++;
+    if (test_failed_lookup_shows_error_and_schedules_retry() != 0) failures++;
+    if (test_ffi_lookup_unavailable_or_failed_retries() != 0) failures++;
+    if (test_obsolete_lookup_failure_does_not_retry() != 0) failures++;
+    if (test_portable_lookup_does_not_fill_grid() != 0) failures++;
     if (test_invalid_end_time_keeps_draft() != 0) failures++;
     if (test_invalid_frequency_keeps_draft() != 0) failures++;
     if (test_changed_signed_report_is_rejected() != 0) failures++;

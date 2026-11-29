@@ -40,6 +40,18 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     private Band _rigBandRx;
     private double? _rigTxPowerWatts;
     private CallsignRecord? _lastLookupRecord;
+    private ulong _draftGeneration;
+
+    private readonly record struct DraftSnapshot(
+        string Callsign, int Band, int Mode, string Sent, string Received,
+        string Frequency, string Comment, string Notes, string Contest,
+        string Exchange, bool TimerRunning, DateTimeOffset StartTime,
+        ulong? ReceiveFrequency, Band ReceiveBand, double? Power, ulong Generation);
+
+    private DraftSnapshot CaptureDraft() => new(
+        Callsign, SelectedBandIndex, SelectedModeIndex, RstSent, RstRcvd,
+        FrequencyMhz, Comment, Notes, ContestId, ExchangeSent, _timerRunning,
+        _qsoStartTime, _rigFrequencyRxHz, _rigBandRx, _rigTxPowerWatts, _draftGeneration);
 
     // ── Observable properties ────────────────────────────────────────────
 
@@ -188,6 +200,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
 
     partial void OnCallsignChanged(string value)
     {
+        _draftGeneration++;
         var normalized = NormalizeCallsignInput(value);
         if (!string.Equals(value, normalized, StringComparison.Ordinal))
         {
@@ -393,6 +406,8 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         EnrichFromLookup(qso, _lastLookupRecord);
         EnrichFromCwDecoder(qso, utcStart, utcEnd);
 
+        var submittedDraft = CaptureDraft();
+
         LogStatusText = "Logging\u2026";
         IsLogEnabled = false;
 
@@ -405,19 +420,26 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             // (if attached) can finalize the episode against the actual QSO.
             var boundaryStart = utcStart;
             var boundaryEnd = utcEnd;
-            Clear();
+            if (submittedDraft == CaptureDraft())
+            {
+                Clear();
+                FocusLogger();
+            }
+            else
+            {
+                UpdateLogEnabled();
+            }
             QsoLogged?.Invoke(this, EventArgs.Empty);
             CwEpisodeBoundary?.Invoke(this, new CwEpisodeBoundaryEventArgs(
                 Reason: "logged",
                 Qso: qso,
                 UtcStart: boundaryStart,
                 UtcEnd: boundaryEnd));
-            FocusLogger();
         }
         catch (Grpc.Core.RpcException ex)
         {
             LogStatusText = $"Error: {ex.Status.Detail}";
-            IsLogEnabled = true;
+            UpdateLogEnabled();
         }
     }
 
@@ -564,6 +586,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     [RelayCommand]
     private void Clear()
     {
+        _draftGeneration++;
         // Snapshot the window before we reset state. We only fire the
         // episode boundary if the timer was running (i.e. there was an
         // operator-driven QSO attempt with a meaningful start time);

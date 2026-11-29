@@ -608,10 +608,9 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         _bandManuallySet = false;
         _modeManuallySet = false;
 
-        // Restore defaults — triggers OnSelectedBand/ModeIndexChanged which
-        // will repopulate FrequencyMhz and RST from the default band/mode.
-        SelectedBandIndex = 5;  // 20 m
-        SelectedModeIndex = 0;  // SSB
+        // Keep operating settings for the next QSO. A rig snapshot can update them.
+        RstSent = SelectedMode.DefaultRst;
+        RstRcvd = SelectedMode.DefaultRst;
 
         StopTimer();
         ElapsedTimeText = "---";

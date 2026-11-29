@@ -1063,6 +1063,7 @@ const char *qsr_test_get_last_looked_up(void)
 
 int qsr_test_lookup_retry_scheduled(void) { return g_state.last_callsign_change != 0; }
 const char *qsr_test_lookup_error(void) { return g_state.lookup_error; }
+int qsr_test_lookup_not_found(void) { return g_state.lookup_not_found; }
 unsigned qsr_test_lookup_retry_delay(void) { return g_state.lookup_retry_delay_ms; }
 int qsr_test_lookup_retry_waits_until_deadline(void)
 {
@@ -1526,6 +1527,13 @@ static void ClearForm(void)
     g_state.timestamp_automatic = 1;
 
     g_state.has_lookup = 0;
+    g_state.lookup_not_found = 0;
+    g_state.lookup_error[0] = 0;
+    g_state.lookup_name[0] = 0;
+    g_state.lookup_qth[0] = 0;
+    g_state.lookup_grid[0] = 0;
+    g_state.lookup_country[0] = 0;
+    g_state.lookup_cq_zone = 0;
     g_state.editing_local_id[0] = 0;
     g_state.band_requires_selection = 0;
     g_state.mode_requires_selection = 0;
@@ -1572,6 +1580,15 @@ static void ClearForm(void)
     g_state.worked_state[0] = 0;
     g_state.worked_county[0] = 0;
     g_state.skcc[0] = 0;
+}
+
+static void ClearFormAfterSave(void)
+{
+    char frequency[sizeof(g_state.freq_mhz)];
+    int keep_frequency = !g_state.rig_enabled || !g_state.rig_connected;
+    safe_strcpy(frequency, sizeof(frequency), g_state.freq_mhz);
+    ClearForm();
+    if (keep_frequency) safe_strcpy(g_state.freq_mhz, sizeof(g_state.freq_mhz), frequency);
 }
 
 static void ApplyModeDefaults(void)
@@ -1758,7 +1775,7 @@ static void ApplyLogQsoResult(LogQsoResultMsg *res)
         SetStatus("Failed to log QSO", 1);
     }
     if (res && res->success && FormMatchesSubmitted(&g_submitted_form))
-        ClearForm();
+        ClearFormAfterSave();
 }
 
 #ifdef QSORIPPER_WIN32_TESTING
@@ -2006,7 +2023,7 @@ static void LogQso(void)
         }
     }
 
-    ClearForm();
+    ClearFormAfterSave();
     RefreshQsoList();
 }
 

@@ -12,13 +12,24 @@ use crate::app::{App, EngineStatus};
 
 /// Render the header bar into `area`.
 pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
-    let cols = Layout::horizontal([
-        Constraint::Length(13),
-        Constraint::Fill(1),
-        Constraint::Length(28),
-        Constraint::Length(30),
-        Constraint::Length(26),
-    ])
+    let compact = area.width < 130;
+    let cols = Layout::horizontal(if compact {
+        [
+            Constraint::Length(13),
+            Constraint::Fill(1),
+            Constraint::Length(16),
+            Constraint::Length(14),
+            Constraint::Length(24),
+        ]
+    } else {
+        [
+            Constraint::Length(13),
+            Constraint::Fill(1),
+            Constraint::Length(28),
+            Constraint::Length(30),
+            Constraint::Length(26),
+        ]
+    })
     .split(area);
 
     let title_area = cols.first().copied().unwrap_or(area);
@@ -49,7 +60,16 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     let engine_block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_style(Style::default().fg(Color::Cyan));
-    let engine_line = Line::from(engine_status_spans(app));
+    let engine_line = Line::from(
+        if compact && matches!(app.engine_status, EngineStatus::Unreachable { .. }) {
+            vec![Span::styled(
+                "✖ engine down",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )]
+        } else {
+            engine_status_spans(app)
+        },
+    );
     frame.render_widget(
         Paragraph::new(engine_line)
             .block(engine_block)
@@ -73,7 +93,11 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     let sw_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
-    let sw_line = space_weather_line(app);
+    let sw_line = if compact {
+        compact_space_weather_line(app)
+    } else {
+        space_weather_line(app)
+    };
     frame.render_widget(
         Paragraph::new(sw_line)
             .block(sw_block)
@@ -100,6 +124,33 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
             .alignment(Alignment::Right),
         clock_area,
     );
+}
+
+fn compact_space_weather_line(app: &App) -> Line<'static> {
+    let Some(sw) = &app.space_weather else {
+        return Line::from(Span::styled(" W: --", Style::default().fg(Color::DarkGray)));
+    };
+    let k = sw
+        .k_index
+        .map_or_else(|| "?".to_string(), |value| format!("{value:.0}"));
+    let sfi = sw
+        .solar_flux
+        .map_or_else(|| "?".to_string(), |value| format!("{value:.0}"));
+    let k_color = sw.k_index.map_or(Color::DarkGray, |value| {
+        if value <= 3.0 {
+            Color::Green
+        } else if value <= 5.0 {
+            Color::Yellow
+        } else {
+            Color::Red
+        }
+    });
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(format!("K={k}"), Style::default().fg(k_color)),
+        Span::raw(" "),
+        Span::styled(format!("SFI={sfi}"), Style::default().fg(Color::Cyan)),
+    ])
 }
 
 /// Build the space weather summary line for the header.
@@ -263,11 +314,11 @@ mod tests {
         App::new("http://127.0.0.1:50051".to_string())
     }
 
-    fn header_text(app: &App) -> String {
-        let backend = TestBackend::new(160, 3);
+    fn header_text_width(app: &App, width: u16) -> String {
+        let backend = TestBackend::new(width, 3);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|f| render(app, f, Rect::new(0, 0, 160, 3)))
+            .draw(|f| render(app, f, Rect::new(0, 0, width, 3)))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let mut out = String::new();
@@ -278,6 +329,29 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    fn header_text(app: &App) -> String {
+        header_text_width(app, 160)
+    }
+
+    #[test]
+    fn compact_header_keeps_important_status_visible() {
+        for width in [80, 100] {
+            let mut app = make_app();
+            app.engine_status = EngineStatus::Connected;
+            let text = header_text_width(&app, width);
+            assert!(text.contains("QsoRipper"), "width {width}:\n{text}");
+            assert!(text.contains("engine"), "width {width}:\n{text}");
+            assert!(text.contains("Rig:"), "width {width}:\n{text}");
+            assert!(text.contains("UTC"), "width {width}:\n{text}");
+
+            app.engine_status = EngineStatus::Unreachable {
+                message: "offline".into(),
+            };
+            let text = header_text_width(&app, width);
+            assert!(text.contains("engine down"), "width {width}:\n{text}");
+        }
     }
 
     #[test]

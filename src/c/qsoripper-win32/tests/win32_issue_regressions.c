@@ -93,6 +93,7 @@ unsigned qsr_test_get_lookup_generation(void);
 const char *qsr_test_get_last_looked_up(void);
 int qsr_test_lookup_retry_scheduled(void);
 const char *qsr_test_lookup_error(void);
+int qsr_test_lookup_not_found(void);
 unsigned qsr_test_lookup_retry_delay(void);
 int qsr_test_lookup_retry_waits_until_deadline(void);
 void qsr_test_set_lookup_in_progress(int active);
@@ -319,6 +320,23 @@ static int test_ffi_lookup_unavailable_or_failed_retries(void)
     return 0;
 }
 
+static int test_clear_form_resets_lookup_status(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+    qsr_test_apply_lookup_failure("K1ABC", qsr_test_get_lookup_generation());
+    if (!qsr_test_lookup_error()[0]) return fail("lookup failure was not recorded");
+    qsr_test_clear_form();
+    if (qsr_test_lookup_error()[0]) return fail("clear form retained lookup failure");
+
+    qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+    qsr_test_run_ffi_lookup((struct QsrClient *)1, not_found_lookup, "K1ABC");
+    if (!qsr_test_lookup_not_found()) return fail("lookup not-found was not recorded");
+    qsr_test_clear_form();
+    if (qsr_test_lookup_not_found()) return fail("clear form retained lookup not-found");
+    return 0;
+}
+
 static int test_obsolete_lookup_failure_does_not_retry(void)
 {
     qsr_test_reset_state();
@@ -528,6 +546,20 @@ static int test_completed_save_clears_unchanged_form(void)
     qsr_test_capture_submitted_form();
     qsr_test_complete_log(1);
     return qsr_test_get_callsign()[0] == 0 ? 0 : fail("successful save did not clear the saved draft");
+}
+
+static int test_completed_save_keeps_manual_frequency_without_rig(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_rig_enabled(0);
+    qsr_test_set_form_basics("K1FIRST", "2026-01-02", "03:04");
+    qsr_test_set_freq_field("14.074.123");
+    qsr_test_capture_submitted_form();
+    qsr_test_complete_log(1);
+    if (qsr_test_get_callsign()[0]) return fail("successful save retained callsign");
+    if (strcmp(qsr_test_get_freq_field(), "14.074.123") != 0) return fail("successful save reset manual frequency");
+    qsr_test_clear_form();
+    return strcmp(qsr_test_get_freq_field(), "14.225.000") == 0 ? 0 : fail("explicit clear did not reset frequency");
 }
 
 static int test_lookup_during_save_does_not_keep_saved_form(void)
@@ -996,6 +1028,7 @@ int main(void)
     if (test_failed_save_preserves_form() != 0) failures++;
     if (test_completed_save_preserves_new_draft() != 0) failures++;
     if (test_completed_save_clears_unchanged_form() != 0) failures++;
+    if (test_completed_save_keeps_manual_frequency_without_rig() != 0) failures++;
     if (test_lookup_during_save_does_not_keep_saved_form() != 0) failures++;
     if (test_lookup_during_save_preserves_a_new_draft() != 0) failures++;
     if (test_issue_262_utf8_conversion() != 0) failures++;
@@ -1005,6 +1038,7 @@ int main(void)
     if (test_failed_lookup_shows_error_and_schedules_retry() != 0) failures++;
     if (test_ffi_lookup_unavailable_or_failed_retries() != 0) failures++;
     if (test_obsolete_lookup_failure_does_not_retry() != 0) failures++;
+    if (test_clear_form_resets_lookup_status() != 0) failures++;
     if (test_portable_lookup_does_not_fill_grid() != 0) failures++;
     if (test_invalid_end_time_keeps_draft() != 0) failures++;
     if (test_invalid_frequency_keeps_draft() != 0) failures++;

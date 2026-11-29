@@ -314,6 +314,64 @@ public sealed class QsoLoggerEnrichmentTests
     }
 
     [Fact]
+    public async Task ManualLoggingKeepsBandModeAndFrequencyForNextQso()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine);
+        logger.SelectedBandIndex = OperatorOptions.FindBandIndex(Band._40M);
+        logger.SelectedModeIndex = OperatorOptions.FindModeIndex(Mode.Cw, null);
+        logger.FrequencyMhz = "7.031.250";
+        logger.NotifyFrequencyManuallySet();
+        logger.RstSent = "579";
+        logger.NotifyRstManuallySet();
+        logger.Callsign = "W1AW";
+        logger.Comment = "first contact";
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.Equal(Band._40M, logger.SelectedBand.ProtoBand);
+        Assert.Equal(Mode.Cw, logger.SelectedMode.ProtoMode);
+        Assert.Equal("7.031.250", logger.FrequencyMhz);
+        Assert.Equal("599", logger.RstSent);
+        Assert.Empty(logger.Comment);
+        Assert.Empty(logger.Callsign);
+
+        logger.Callsign = "K1ABC";
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.Equal(Band._40M, engine.LastLoggedQso.Band);
+        Assert.Equal(Mode.Cw, engine.LastLoggedQso.Mode);
+        Assert.Equal(7_031_250ul, engine.LastLoggedQso.FrequencyHz);
+    }
+
+    [Fact]
+    public async Task RigSnapshotCanUpdateOperatingSettingsAfterLogging()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine);
+        logger.SelectedBandIndex = OperatorOptions.FindBandIndex(Band._40M);
+        logger.SelectedModeIndex = OperatorOptions.FindModeIndex(Mode.Cw, null);
+        logger.FrequencyMhz = "7.031.250";
+        logger.NotifyFrequencyManuallySet();
+        logger.Callsign = "W1AW";
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            FrequencyHz = 14_250_000,
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        });
+
+        Assert.Equal(Band._20M, logger.SelectedBand.ProtoBand);
+        Assert.Equal(Mode.Ssb, logger.SelectedMode.ProtoMode);
+        Assert.Equal("14.250.000", logger.FrequencyMhz);
+        Assert.Equal("59", logger.RstSent);
+    }
+
+    [Fact]
     public async Task LogQsoAsyncIncludesNotesAndContestFields()
     {
         var engine = new CapturingEngineClient();

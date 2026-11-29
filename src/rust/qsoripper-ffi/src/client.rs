@@ -159,13 +159,6 @@ impl QsrClient {
 
     /// Update an existing QSO. Returns 0 on success.
     pub(crate) fn update_qso(&mut self, req: &QsrUpdateQsoRequest) -> i32 {
-        let edited = match build_qso_record(&req.qso) {
-            Ok(q) => q,
-            Err(e) => {
-                set_error(e);
-                return -1;
-            }
-        };
         let local_id = buf_to_str(&req.local_id).to_string();
         let existing = match self.runtime.block_on(self.logbook.get_qso(GetQsoRequest {
             local_id: local_id.clone(),
@@ -182,7 +175,13 @@ impl QsrClient {
                 return -1;
             }
         };
-        let mut qso = apply_ffi_edit(existing, edited);
+        let mut qso = match build_qso_update(&req.qso, existing) {
+            Ok(qso) => qso,
+            Err(error) => {
+                set_error(error);
+                return -1;
+            }
+        };
         qso.local_id = local_id;
 
         match self
@@ -355,6 +354,115 @@ impl QsrClient {
 
 // ── Conversion helpers ──────────────────────────────────────────────────
 
+fn build_qso_update(req: &QsrLogQsoRequest, existing: QsoRecord) -> Result<QsoRecord, String> {
+    let mut detail = QsrQsoDetail::default();
+    populate_qso_detail(&existing, &mut detail);
+    let preserve_extra = buf_to_str(&req.extra_fields) == buf_to_str(&detail.extra_fields);
+    let edited = build_qso_record_inner(req, preserve_extra)?;
+    let mut merged = apply_ffi_edit(existing.clone(), edited);
+    macro_rules! preserve_unchanged {
+        ($request:ident, $display:ident, $field:ident) => {
+            if buf_to_str(&req.$request) == buf_to_str(&detail.$display) {
+                merged.$field = existing.$field;
+            }
+        };
+    }
+    preserve_unchanged!(callsign, callsign, worked_callsign);
+    preserve_unchanged!(station_callsign, station_callsign, station_callsign);
+    preserve_unchanged!(comment, comment, comment);
+    preserve_unchanged!(notes, notes, notes);
+    preserve_unchanged!(
+        worked_operator_callsign,
+        worked_operator_callsign,
+        worked_operator_callsign
+    );
+    preserve_unchanged!(worked_name, worked_name, worked_operator_name);
+    preserve_unchanged!(worked_grid, worked_grid, worked_grid);
+    preserve_unchanged!(worked_country, worked_country, worked_country);
+    preserve_unchanged!(worked_dxcc, worked_dxcc, worked_dxcc);
+    preserve_unchanged!(worked_cq_zone, worked_cq_zone, worked_cq_zone);
+    preserve_unchanged!(worked_itu_zone, worked_itu_zone, worked_itu_zone);
+    preserve_unchanged!(worked_continent, worked_continent, worked_continent);
+    preserve_unchanged!(tx_power, tx_power, tx_power);
+    preserve_unchanged!(submode, submode, submode);
+    preserve_unchanged!(contest_id, contest_id, contest_id);
+    preserve_unchanged!(serial_sent, serial_sent, serial_sent);
+    preserve_unchanged!(serial_rcvd, serial_rcvd, serial_received);
+    preserve_unchanged!(exchange_sent, exchange_sent, exchange_sent);
+    preserve_unchanged!(exchange_rcvd, exchange_rcvd, exchange_received);
+    preserve_unchanged!(prop_mode, prop_mode, prop_mode);
+    preserve_unchanged!(sat_name, sat_name, sat_name);
+    preserve_unchanged!(sat_mode, sat_mode, sat_mode);
+    preserve_unchanged!(iota, iota, worked_iota);
+    preserve_unchanged!(arrl_section, arrl_section, worked_arrl_section);
+    preserve_unchanged!(worked_state, worked_state, worked_state);
+    preserve_unchanged!(worked_county, worked_county, worked_county);
+    preserve_unchanged!(skcc, skcc, skcc);
+    preserve_unchanged!(qsl_sent_status, qsl_sent_status, qsl_sent_status);
+    preserve_unchanged!(qsl_rcvd_status, qsl_rcvd_status, qsl_received_status);
+    preserve_unchanged!(qsl_sent_date, qsl_sent_date, qsl_sent_date);
+    preserve_unchanged!(qsl_rcvd_date, qsl_rcvd_date, qsl_received_date);
+    preserve_unchanged!(lotw_sent, lotw_sent, lotw_sent);
+    preserve_unchanged!(lotw_rcvd, lotw_rcvd, lotw_received);
+    preserve_unchanged!(eqsl_sent, eqsl_sent, eqsl_sent);
+    preserve_unchanged!(eqsl_rcvd, eqsl_rcvd, eqsl_received);
+    preserve_unchanged!(qrz_log_id, qrz_log_id, qrz_logid);
+    preserve_unchanged!(qrz_book_id, qrz_book_id, qrz_bookid);
+    preserve_unchanged!(cw_rx_wpm, cw_rx_wpm, cw_decode_rx_wpm);
+    preserve_unchanged!(cw_transcript, cw_transcript, cw_decode_transcript);
+    if buf_to_str(&req.datetime)
+        == format!("{} {}", buf_to_str(&detail.date), buf_to_str(&detail.time))
+    {
+        merged.utc_timestamp = existing.utc_timestamp;
+    }
+    let displayed_end = if buf_to_str(&detail.time_off).is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} {}",
+            buf_to_str(&detail.date),
+            buf_to_str(&detail.time_off)
+        )
+    };
+    if buf_to_str(&req.time_off) == displayed_end {
+        merged.utc_end_timestamp = existing.utc_end_timestamp;
+    }
+    #[allow(deprecated)]
+    let old_frequency = existing
+        .frequency_hz
+        .or(existing.frequency_khz.map(|khz| khz.saturating_mul(1000)));
+    if old_frequency.is_some_and(|hz| hz.saturating_add(500) / 1000 == req.freq_khz) {
+        merged.frequency_hz = existing.frequency_hz;
+        #[allow(deprecated)]
+        {
+            merged.frequency_khz = existing.frequency_khz;
+        }
+    }
+    if preserve_extra {
+        merged.extra_fields = existing.extra_fields;
+    }
+    if rst_matches_display(&req.rst_sent, &detail.rst_sent) {
+        merged.rst_sent = existing.rst_sent;
+    }
+    if rst_matches_display(&req.rst_rcvd, &detail.rst_rcvd) {
+        merged.rst_received = existing.rst_received;
+    }
+    Ok(merged)
+}
+
+fn rst_matches_display(report: &QsrRstReport, display: &[u8]) -> bool {
+    let bytes = buf_to_str(display).as_bytes();
+    let digit = |index: usize| {
+        bytes
+            .get(index)
+            .map_or(0, |c| i32::from(*c) - i32::from(b'0'))
+    };
+    if bytes.len() < 2 {
+        return report.readability == 0 && report.strength == 0 && report.tone == 0;
+    }
+    report.readability == digit(0) && report.strength == digit(1) && report.tone == digit(2)
+}
+
 #[allow(deprecated)]
 fn apply_ffi_edit(mut existing: QsoRecord, edited: QsoRecord) -> QsoRecord {
     existing.qrz_logid = edited.qrz_logid;
@@ -411,6 +519,10 @@ fn apply_ffi_edit(mut existing: QsoRecord, edited: QsoRecord) -> QsoRecord {
 
 /// Build a `QsoRecord` proto from the FFI request struct.
 fn build_qso_record(req: &QsrLogQsoRequest) -> Result<QsoRecord, String> {
+    build_qso_record_inner(req, false)
+}
+
+fn build_qso_record_inner(req: &QsrLogQsoRequest, skip_extra: bool) -> Result<QsoRecord, String> {
     let callsign = buf_to_str(&req.callsign);
     let station_callsign = buf_to_str(&req.station_callsign);
     let band_str = buf_to_str(&req.band);
@@ -508,13 +620,11 @@ fn build_qso_record(req: &QsrLogQsoRequest) -> Result<QsoRecord, String> {
     });
     populate_qsl_fields(req, &mut qso)?;
     populate_station_snapshot(req, &mut qso)?;
-    populate_transcript_and_extra_fields(req, &mut qso)?;
+    populate_transcript_and_extra_fields(req, &mut qso, skip_extra)?;
 
     let time_off = buf_to_str(&req.time_off);
     if !time_off.is_empty() {
-        if let Ok(ts) = parse_datetime(time_off) {
-            qso.utc_end_timestamp = Some(ts);
-        }
+        qso.utc_end_timestamp = Some(parse_datetime(time_off)?);
     }
 
     Ok(qso)
@@ -683,6 +793,7 @@ fn populate_station_snapshot(req: &QsrLogQsoRequest, qso: &mut QsoRecord) -> Res
 fn populate_transcript_and_extra_fields(
     req: &QsrLogQsoRequest,
     qso: &mut QsoRecord,
+    skip_extra: bool,
 ) -> Result<(), String> {
     set_optional_u32(&req.cw_rx_wpm, "CW RX WPM", |v| {
         qso.cw_decode_rx_wpm = Some(v);
@@ -690,7 +801,11 @@ fn populate_transcript_and_extra_fields(
     set_optional_str(&req.cw_transcript, |s| {
         qso.cw_decode_transcript = Some(s.to_string());
     });
-    let extra = buf_to_str(&req.extra_fields);
+    let extra = if skip_extra {
+        ""
+    } else {
+        buf_to_str(&req.extra_fields)
+    };
     for line in extra.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let Some((key, value)) = line.split_once('=') else {
             return Err(format!("Invalid extra ADIF field: {line}"));
@@ -902,6 +1017,9 @@ fn qso_to_summary(qso: &QsoRecord) -> QsrQsoSummary {
 
 /// Format an RST report as a string like "59" or "599".
 fn format_rst(rst: &RstReport) -> String {
+    if !rst.raw.is_empty() {
+        return rst.raw.clone();
+    }
     let r = rst.readability.unwrap_or(0);
     let s = rst.strength.unwrap_or(0);
     match rst.tone {
@@ -1330,8 +1448,8 @@ fn populate_rig_status(
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::{
-        apply_ffi_edit, buf_to_str, build_qso_record, format_freq_mhz, format_freq_radio_style,
-        parse_datetime, qso_to_summary,
+        apply_ffi_edit, buf_to_str, build_qso_record, build_qso_update, format_freq_mhz,
+        format_freq_radio_style, parse_datetime, qso_to_summary,
     };
     use crate::types::{str_to_buf, QsrLogQsoRequest, QsrRstReport};
     use qsoripper_core::proto::qsoripper::domain::{
@@ -1390,6 +1508,172 @@ mod tests {
             tone: 0,
         };
         req
+    }
+
+    #[test]
+    fn unchanged_ffi_edit_preserves_original_precision_and_end_date() {
+        let mut req = baseline_request();
+        str_to_buf("2025-01-15 23:59", &mut req.datetime);
+        str_to_buf("2025-01-15 00:01", &mut req.time_off);
+        req.freq_khz = 14_225;
+        let mut start = parse_datetime("2025-01-15 23:59").unwrap();
+        start.seconds += 37;
+        start.nanos = 123_000_000;
+        let mut end = parse_datetime("2025-01-16 00:01").unwrap();
+        end.seconds += 42;
+        let existing = QsoRecord {
+            utc_timestamp: Some(start),
+            utc_end_timestamp: Some(end),
+            frequency_hz: Some(14_225_150),
+            ..Default::default()
+        };
+        let updated = build_qso_update(&req, existing).unwrap();
+        assert_eq!(updated.utc_timestamp, Some(start));
+        assert_eq!(updated.utc_end_timestamp, Some(end));
+        assert_eq!(updated.frequency_hz, Some(14_225_150));
+    }
+
+    #[test]
+    fn unchanged_multiline_extra_fields_survive_ffi_edit() {
+        let mut req = baseline_request();
+        str_to_buf("APP_TEST=  hello\nworld  \n", &mut req.extra_fields);
+        let mut existing = QsoRecord::default();
+        existing
+            .extra_fields
+            .insert("APP_TEST".into(), "  hello\nworld  ".into());
+        let updated = build_qso_update(&req, existing).unwrap();
+        assert_eq!(
+            updated.extra_fields.get("APP_TEST").unwrap(),
+            "  hello\nworld  "
+        );
+    }
+
+    #[test]
+    fn unchanged_ffi_edit_keeps_original_signal_report() {
+        let mut req = baseline_request();
+        req.rst_sent = QsrRstReport {
+            readability: -3,
+            strength: 1,
+            tone: 0,
+        };
+        let original = qsoripper_core::proto::qsoripper::domain::RstReport {
+            raw: "-10".into(),
+            ..Default::default()
+        };
+        let existing = QsoRecord {
+            rst_sent: Some(original.clone()),
+            ..Default::default()
+        };
+        let updated = build_qso_update(&req, existing).unwrap();
+        assert_eq!(updated.rst_sent, Some(original));
+    }
+
+    #[test]
+    fn explicit_end_date_change_is_applied() {
+        let mut req = baseline_request();
+        str_to_buf("2025-01-17 00:01", &mut req.time_off);
+        let existing = QsoRecord {
+            utc_timestamp: Some(parse_datetime("2025-01-15 23:59").unwrap()),
+            utc_end_timestamp: Some(parse_datetime("2025-01-16 00:01").unwrap()),
+            ..Default::default()
+        };
+        let updated = build_qso_update(&req, existing).unwrap();
+        assert_eq!(
+            updated.utc_end_timestamp,
+            Some(parse_datetime("2025-01-17 00:01").unwrap())
+        );
+    }
+
+    #[test]
+    fn malformed_end_time_is_rejected() {
+        let mut req = baseline_request();
+        str_to_buf("2025-01-15 25:60", &mut req.time_off);
+        assert!(build_qso_record(&req).is_err());
+    }
+
+    #[test]
+    fn digital_report_display_uses_raw_value() {
+        let report = qsoripper_core::proto::qsoripper::domain::RstReport {
+            raw: "-10".into(),
+            ..Default::default()
+        };
+        assert_eq!(super::format_rst(&report), "-10");
+        let qso = QsoRecord {
+            rst_sent: Some(report),
+            ..Default::default()
+        };
+        let mut detail = crate::types::QsrQsoDetail::default();
+        super::populate_qso_detail(&qso, &mut detail);
+        assert_eq!(buf_to_str(&detail.rst_sent), "-10");
+        assert_eq!(buf_to_str(&qso_to_summary(&qso).rst_sent), "-10");
+    }
+
+    #[test]
+    fn unchanged_truncated_text_and_qsl_dates_are_preserved() {
+        let long_text = format!("{}é and the remainder", "x".repeat(254));
+        let mut qsl_time = parse_datetime("2025-01-15 14:30").unwrap();
+        qsl_time.seconds += 37;
+        qsl_time.nanos = 123_000_000;
+        let existing = QsoRecord {
+            notes: Some(long_text.clone()),
+            cw_decode_transcript: Some(long_text.clone()),
+            qsl_sent_date: Some(qsl_time),
+            qsl_received_date: Some(qsl_time),
+            ..Default::default()
+        };
+        let mut detail = crate::types::QsrQsoDetail::default();
+        super::populate_qso_detail(&existing, &mut detail);
+        assert_eq!(buf_to_str(&detail.notes), "x".repeat(254));
+        let mut req = baseline_request();
+        req.notes = detail.notes;
+        req.cw_transcript = detail.cw_transcript;
+        req.qsl_sent_date = detail.qsl_sent_date;
+        req.qsl_rcvd_date = detail.qsl_rcvd_date;
+        let updated = build_qso_update(&req, existing).unwrap();
+        assert_eq!(updated.notes.as_deref(), Some(long_text.as_str()));
+        assert_eq!(
+            updated.cw_decode_transcript.as_deref(),
+            Some(long_text.as_str())
+        );
+        assert_eq!(updated.qsl_sent_date, Some(qsl_time));
+        assert_eq!(updated.qsl_received_date, Some(qsl_time));
+    }
+
+    #[test]
+    fn edited_truncated_text_and_qsl_date_are_applied() {
+        let mut req = baseline_request();
+        str_to_buf("updated", &mut req.notes);
+        str_to_buf("new transcript", &mut req.cw_transcript);
+        str_to_buf("2025-01-16", &mut req.qsl_sent_date);
+        let existing = QsoRecord {
+            notes: Some("x".repeat(300)),
+            cw_decode_transcript: Some("x".repeat(300)),
+            qsl_sent_date: Some(parse_datetime("2025-01-15 14:30").unwrap()),
+            ..Default::default()
+        };
+        let updated = build_qso_update(&req, existing).unwrap();
+        assert_eq!(updated.notes.as_deref(), Some("updated"));
+        assert_eq!(
+            updated.cw_decode_transcript.as_deref(),
+            Some("new transcript")
+        );
+        assert_eq!(
+            updated.qsl_sent_date,
+            Some(parse_datetime("2025-01-16 00:00").unwrap())
+        );
+    }
+
+    #[test]
+    fn unchanged_unknown_qsl_statuses_are_preserved() {
+        let req = baseline_request();
+        let existing = QsoRecord {
+            qsl_sent_status: 777,
+            qsl_received_status: 778,
+            ..Default::default()
+        };
+        let updated = build_qso_update(&req, existing).unwrap();
+        assert_eq!(updated.qsl_sent_status, 777);
+        assert_eq!(updated.qsl_received_status, 778);
     }
 
     #[test]

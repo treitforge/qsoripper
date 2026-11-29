@@ -444,6 +444,12 @@ typedef struct {
 
     /* Editing existing QSO */
     char editing_local_id[64];
+    char unsupported_band[32];
+    char unsupported_mode[32];
+    int band_requires_selection;
+    int mode_requires_selection;
+    char original_rst_sent[8];
+    char original_rst_rcvd[8];
     int qso_detail_loading;
     int qso_delete_in_progress;
 
@@ -530,6 +536,7 @@ static void ClearForm(void);
 static void ApplyLookupResult(LookupResultMsg *res);
 static void ClearLookupDisplay(void);
 static int FieldIsEngineManaged(enum Field f);
+static int FfiReportsSupported(void);
 static void SetStatus(const char *msg, int is_error);
 static void LogQso(void);
 static void RefreshQsoList(void);
@@ -973,6 +980,34 @@ const char *qsr_test_get_freq_field(void)
 const char *qsr_test_get_rst_sent(void) { return g_state.rst_sent; }
 const char *qsr_test_get_worked_grid(void) { return g_state.worked_grid; }
 void qsr_test_clear_lookup(void) { ClearLookupDisplay(); }
+void qsr_test_load_report(const char *report)
+{
+    QsrQsoDetail detail;
+    ZeroMemory(&detail, sizeof(detail));
+    safe_strcpy((char *)detail.callsign, sizeof(detail.callsign), "K1ABC");
+    safe_strcpy((char *)detail.band, sizeof(detail.band), "20M");
+    safe_strcpy((char *)detail.mode, sizeof(detail.mode), "SSB");
+    safe_strcpy((char *)detail.rst_sent, sizeof(detail.rst_sent), report);
+    ApplyLoadedQsoDetail("test-id", &detail);
+}
+void qsr_test_load_signed_report(void) { qsr_test_load_report("-10"); }
+void qsr_test_load_detail_values(const char *band, const char *mode)
+{
+    QsrQsoDetail detail;
+    ZeroMemory(&detail, sizeof(detail));
+    safe_strcpy((char *)detail.callsign, sizeof(detail.callsign), "K1ABC");
+    safe_strcpy((char *)detail.band, sizeof(detail.band), band);
+    safe_strcpy((char *)detail.mode, sizeof(detail.mode), mode);
+    ApplyLoadedQsoDetail("test-id", &detail);
+}
+const char *qsr_test_get_rst_rcvd(void) { return g_state.rst_rcvd; }
+int qsr_test_needs_band_or_mode_selection(void) { return g_state.band_requires_selection || g_state.mode_requires_selection; }
+void qsr_test_select_next_value(enum Field field)
+{
+    g_state.focused_field = field;
+    OnKeyDown(NULL, VK_RIGHT, 0);
+}
+int qsr_test_ffi_reports_supported(void) { return FfiReportsSupported(); }
 void qsr_test_set_time_off(const char *value) { safe_strcpy(g_state.time_off, sizeof(g_state.time_off), value); }
 const char *qsr_test_get_status(void) { return g_state.status_text; }
 
@@ -1442,6 +1477,10 @@ static void ClearForm(void)
 
     g_state.has_lookup = 0;
     g_state.editing_local_id[0] = 0;
+    g_state.band_requires_selection = 0;
+    g_state.mode_requires_selection = 0;
+    g_state.original_rst_sent[0] = 0;
+    g_state.original_rst_rcvd[0] = 0;
     g_state.qso_timer_active = 0;
     g_state.qso_started_at = 0;
     g_state.last_looked_up[0] = 0;
@@ -1716,6 +1755,24 @@ static unsigned __stdcall LogQsoThread(void *param)
     return 0;
 }
 
+static int FfiReportSupported(const char *report, const char *original)
+{
+    if (g_state.editing_local_id[0] && strcmp(report, original) == 0) return 1;
+    size_t len = strlen(report);
+    if (len == 0) return 1;
+    if (len != 2 && len != 3) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (report[i] < '0' || report[i] > '9') return 0;
+    }
+    return 1;
+}
+
+static int FfiReportsSupported(void)
+{
+    return FfiReportSupported(g_state.rst_sent, g_state.original_rst_sent) &&
+           FfiReportSupported(g_state.rst_rcvd, g_state.original_rst_rcvd);
+}
+
 static void LogQso(void)
 {
     if (g_state.callsign[0] == 0) {
@@ -1723,8 +1780,18 @@ static void LogQso(void)
         return;
     }
 
+    if (g_state.band_requires_selection || g_state.mode_requires_selection) {
+        SetStatus("unsupported band or mode: select a supported value", 1);
+        return;
+    }
+
     if (!frequency_is_valid(g_state.freq_mhz)) {
         SetStatus("Invalid frequency", 1);
+        return;
+    }
+
+    if (g_backend.mode == BACKEND_FFI && !FfiReportsSupported()) {
+        SetStatus("Use a 2- or 3-digit report, or leave it blank", 1);
         return;
     }
 
@@ -2315,16 +2382,20 @@ static void ApplyLoadedQsoDetail(const char *local_id, const QsrQsoDetail *detai
     /* Match band to index */
     {
         const char *b = (const char *)detail->band;
+        g_state.band_requires_selection = 1;
+        safe_strcpy(g_state.unsupported_band, sizeof(g_state.unsupported_band), b);
         for (int i = 0; i < NUM_BANDS; i++) {
-            if (_stricmp(BANDS[i], b) == 0) { g_state.band_idx = i; break; }
+            if (_stricmp(BANDS[i], b) == 0) { g_state.band_idx = i; g_state.band_requires_selection = 0; break; }
         }
     }
 
     /* Match mode to index */
     {
         const char *m = (const char *)detail->mode;
+        g_state.mode_requires_selection = 1;
+        safe_strcpy(g_state.unsupported_mode, sizeof(g_state.unsupported_mode), m);
         for (int i = 0; i < NUM_MODES; i++) {
-            if (_stricmp(MODES[i], m) == 0) { g_state.mode_idx = i; break; }
+            if (_stricmp(MODES[i], m) == 0) { g_state.mode_idx = i; g_state.mode_requires_selection = 0; break; }
         }
     }
 
@@ -2334,18 +2405,15 @@ static void ApplyLoadedQsoDetail(const char *local_id, const QsrQsoDetail *detai
 
     if (detail->freq_mhz[0])
         freq_to_radio_style((const char *)detail->freq_mhz, g_state.freq_mhz, sizeof(g_state.freq_mhz));
-    else
-        { char _tmp[32]; snprintf(_tmp, sizeof(_tmp), "%.6f", BAND_DEFAULT_FREQS[g_state.band_idx]); freq_to_radio_style(_tmp, g_state.freq_mhz, sizeof(g_state.freq_mhz)); }
+    else g_state.freq_mhz[0] = 0;
 
     if (detail->rst_sent[0])
         safe_strcpy(g_state.rst_sent, sizeof(g_state.rst_sent), (const char *)detail->rst_sent);
-    else
-        safe_strcpy(g_state.rst_sent, sizeof(g_state.rst_sent), "59");
+    else g_state.rst_sent[0] = 0;
 
     if (detail->rst_rcvd[0])
         safe_strcpy(g_state.rst_rcvd, sizeof(g_state.rst_rcvd), (const char *)detail->rst_rcvd);
-    else
-        safe_strcpy(g_state.rst_rcvd, sizeof(g_state.rst_rcvd), "59");
+    else g_state.rst_rcvd[0] = 0;
 
     if (detail->time_off[0])
         safe_strcpy(g_state.time_off, sizeof(g_state.time_off), (const char *)detail->time_off);
@@ -2408,6 +2476,8 @@ static void ApplyLoadedQsoDetail(const char *local_id, const QsrQsoDetail *detai
     safe_strcpy(g_state.extra_fields, sizeof(g_state.extra_fields), (const char *)detail->extra_fields);
 
     safe_strcpy(g_state.editing_local_id, sizeof(g_state.editing_local_id), local_id);
+    safe_strcpy(g_state.original_rst_sent, sizeof(g_state.original_rst_sent), g_state.rst_sent);
+    safe_strcpy(g_state.original_rst_rcvd, sizeof(g_state.original_rst_rcvd), g_state.rst_rcvd);
     g_state.frequency_manual = 1;
     g_state.rst_sent_manual = 1;
     g_state.rst_rcvd_manual = 1;
@@ -2753,14 +2823,14 @@ static int PaintLogForm(HDC hdc, int y_start, int w)
         DrawLabelWithHotkey(hdc, bx, y + 3, CLR_LABEL, "Band", FieldHotkey(FIELD_BAND), cw, ch);
         int bfw = 8 * cw + 6;
         DrawCycleField(hdc, bx + 5 * cw, y, 8,
-                       BANDS[g_state.band_idx],
+                       g_state.band_requires_selection ? g_state.unsupported_band : BANDS[g_state.band_idx],
                        focused_form && g_state.focused_field == FIELD_BAND, cw, ch);
         SetRect(&g_state.field_rects[FIELD_BAND], bx + 5 * cw, y, bx + 5 * cw + bfw, y + fh);
 
         int mx = bx + 5 * cw + 8 * cw + 16;
         DrawLabelWithHotkey(hdc, mx, y + 3, CLR_LABEL, "Mode", FieldHotkey(FIELD_MODE), cw, ch);
         DrawCycleField(hdc, mx + 5 * cw, y, 8,
-                       MODES[g_state.mode_idx],
+                       g_state.mode_requires_selection ? g_state.unsupported_mode : MODES[g_state.mode_idx],
                        focused_form && g_state.focused_field == FIELD_MODE, cw, ch);
         SetRect(&g_state.field_rects[FIELD_MODE], mx + 5 * cw, y, mx + 5 * cw + bfw, y + fh);
     }
@@ -3132,10 +3202,10 @@ static void DrawAdvancedEditorField(HDC hdc, enum Field f, int x, int y,
     DrawLabelWithHotkey(hdc, x, y + 3, FieldIsEngineManaged(f) ? CLR_GRAY : CLR_LABEL, AdvancedFieldLabel(f),
                         FieldHotkey(f), cw, ch);
     if (f == FIELD_BAND) {
-        DrawCycleField(hdc, field_x, y, field_chars, BANDS[g_state.band_idx],
+        DrawCycleField(hdc, field_x, y, field_chars, g_state.band_requires_selection ? g_state.unsupported_band : BANDS[g_state.band_idx],
                        focused_form && g_state.focused_field == f, cw, ch);
     } else if (f == FIELD_MODE) {
-        DrawCycleField(hdc, field_x, y, field_chars, MODES[g_state.mode_idx],
+        DrawCycleField(hdc, field_x, y, field_chars, g_state.mode_requires_selection ? g_state.unsupported_mode : MODES[g_state.mode_idx],
                        focused_form && g_state.focused_field == f, cw, ch);
     } else {
         char *buf = FieldBuffer(f);
@@ -3767,6 +3837,7 @@ static void TypeSelectBand(char c)
         int idx = (g_state.band_idx + 1 + attempt) % NUM_BANDS;
         if (toupper((unsigned char)BANDS[idx][0]) == c) {
             g_state.band_idx = idx;
+            g_state.band_requires_selection = 0;
             { char _tmp[32]; snprintf(_tmp, sizeof(_tmp), "%.6f", BAND_DEFAULT_FREQS[idx]); freq_to_radio_style(_tmp, g_state.freq_mhz, sizeof(g_state.freq_mhz)); }
             g_state.cursor_pos[FIELD_FREQ] = (int)strlen(g_state.freq_mhz);
             return;
@@ -3781,6 +3852,7 @@ static void TypeSelectMode(char c)
         int idx = (g_state.mode_idx + 1 + attempt) % NUM_MODES;
         if (toupper((unsigned char)MODES[idx][0]) == c) {
             g_state.mode_idx = idx;
+            g_state.mode_requires_selection = 0;
             ApplyModeDefaults();
             return;
         }
@@ -4123,10 +4195,12 @@ static void OnKeyDown(HWND hwnd, WPARAM vk, LPARAM lp)
     if (vk == VK_LEFT) {
         if (g_state.focused_field == FIELD_BAND) {
             g_state.band_idx = (g_state.band_idx + NUM_BANDS - 1) % NUM_BANDS;
+            g_state.band_requires_selection = 0;
             { char _tmp[32]; snprintf(_tmp, sizeof(_tmp), "%.6f", BAND_DEFAULT_FREQS[g_state.band_idx]); freq_to_radio_style(_tmp, g_state.freq_mhz, sizeof(g_state.freq_mhz)); }
             g_state.cursor_pos[FIELD_FREQ] = (int)strlen(g_state.freq_mhz);
         } else if (g_state.focused_field == FIELD_MODE) {
             g_state.mode_idx = (g_state.mode_idx + NUM_MODES - 1) % NUM_MODES;
+            g_state.mode_requires_selection = 0;
             ApplyModeDefaults();
         } else {
             enum Field f = g_state.focused_field;
@@ -4143,10 +4217,12 @@ static void OnKeyDown(HWND hwnd, WPARAM vk, LPARAM lp)
     if (vk == VK_RIGHT) {
         if (g_state.focused_field == FIELD_BAND) {
             g_state.band_idx = (g_state.band_idx + 1) % NUM_BANDS;
+            g_state.band_requires_selection = 0;
             { char _tmp[32]; snprintf(_tmp, sizeof(_tmp), "%.6f", BAND_DEFAULT_FREQS[g_state.band_idx]); freq_to_radio_style(_tmp, g_state.freq_mhz, sizeof(g_state.freq_mhz)); }
             g_state.cursor_pos[FIELD_FREQ] = (int)strlen(g_state.freq_mhz);
         } else if (g_state.focused_field == FIELD_MODE) {
             g_state.mode_idx = (g_state.mode_idx + 1) % NUM_MODES;
+            g_state.mode_requires_selection = 0;
             ApplyModeDefaults();
         } else {
             enum Field f = g_state.focused_field;

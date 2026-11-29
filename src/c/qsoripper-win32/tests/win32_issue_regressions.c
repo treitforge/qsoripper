@@ -70,6 +70,13 @@ const char *qsr_test_get_freq_field(void);
 const char *qsr_test_get_rst_sent(void);
 const char *qsr_test_get_worked_grid(void);
 void qsr_test_clear_lookup(void);
+void qsr_test_load_signed_report(void);
+void qsr_test_load_report(const char *report);
+int qsr_test_ffi_reports_supported(void);
+void qsr_test_load_detail_values(const char *band, const char *mode);
+const char *qsr_test_get_rst_rcvd(void);
+int qsr_test_needs_band_or_mode_selection(void);
+void qsr_test_select_next_value(enum Field field);
 void qsr_test_set_time_off(const char *value);
 const char *qsr_test_get_status(void);
 int qsr_test_freq_field_width_chars(void);
@@ -267,6 +274,65 @@ static int test_invalid_frequency_keeps_draft(void)
         if (strcmp(qsr_test_get_callsign(), "K1ABC") != 0)
             return fail("invalid frequency cleared the draft");
     }
+    return 0;
+}
+
+static int test_changed_signed_report_is_rejected(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_backend_ffi((struct QsrClient *)0x1, stub_log_qso, stub_update_qso);
+    qsr_test_load_signed_report();
+    if (!qsr_test_ffi_reports_supported()) return fail("unchanged signed report was rejected");
+    qsr_test_select_all_field(FIELD_RST_SENT);
+    qsr_test_insert_char(FIELD_RST_SENT, '-');
+    qsr_test_insert_char(FIELD_RST_SENT, '1');
+    qsr_test_insert_char(FIELD_RST_SENT, '1');
+    qsr_test_invoke_log_qso();
+    if (strstr(qsr_test_get_status(), "report") == NULL)
+        return fail("changed signed report was not rejected");
+    return 0;
+}
+
+static int test_changed_raw_report_is_rejected(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_backend_ffi((struct QsrClient *)0x1, stub_log_qso, stub_update_qso);
+    qsr_test_load_report("599A");
+    if (!qsr_test_ffi_reports_supported()) return fail("unchanged raw report was rejected");
+    qsr_test_select_all_field(FIELD_RST_SENT);
+    qsr_test_insert_char(FIELD_RST_SENT, '5');
+    qsr_test_insert_char(FIELD_RST_SENT, '9');
+    qsr_test_insert_char(FIELD_RST_SENT, '9');
+    qsr_test_insert_char(FIELD_RST_SENT, 'B');
+    qsr_test_invoke_log_qso();
+    if (strstr(qsr_test_get_status(), "report") == NULL)
+        return fail("changed raw report was not rejected");
+    return 0;
+}
+
+static int test_unsupported_band_or_mode_blocks_save(void)
+{
+    const char *bands[] = {"UNKNOWN", "20M"};
+    const char *modes[] = {"SSB", "UNKNOWN"};
+    for (int i = 0; i < 2; i++) {
+        qsr_test_reset_state();
+        qsr_test_load_detail_values(bands[i], modes[i]);
+        qsr_test_invoke_log_qso();
+        if (strstr(qsr_test_get_status(), "unsupported") == NULL)
+            return fail("unsupported band or mode did not block save");
+        qsr_test_select_next_value(i == 0 ? FIELD_BAND : FIELD_MODE);
+        if (qsr_test_needs_band_or_mode_selection())
+            return fail("explicit selection did not enable save");
+    }
+    return 0;
+}
+
+static int test_missing_frequency_and_reports_remain_empty(void)
+{
+    qsr_test_reset_state();
+    qsr_test_load_detail_values("20M", "SSB");
+    if (qsr_test_get_freq_field()[0] || qsr_test_get_rst_sent()[0] || qsr_test_get_rst_rcvd()[0])
+        return fail("loading a QSO added missing frequency or reports");
     return 0;
 }
 
@@ -807,6 +873,10 @@ int main(void)
     if (test_lookup_preserves_manual_grid() != 0) failures++;
     if (test_invalid_end_time_keeps_draft() != 0) failures++;
     if (test_invalid_frequency_keeps_draft() != 0) failures++;
+    if (test_changed_signed_report_is_rejected() != 0) failures++;
+    if (test_changed_raw_report_is_rejected() != 0) failures++;
+    if (test_unsupported_band_or_mode_blocks_save() != 0) failures++;
+    if (test_missing_frequency_and_reports_remain_empty() != 0) failures++;
     if (test_valid_frequency_forms_are_accepted() != 0) failures++;
     if (test_engine_managed_field_rejects_edits() != 0) failures++;
     if (test_freq_field_fits_vhf_radio_style_frequency() != 0) failures++;

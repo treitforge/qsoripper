@@ -389,8 +389,14 @@ pub struct QsrSpaceWeather {
 
 /// Copy a Rust string into a fixed-size C buffer, null-terminating.
 pub(crate) fn str_to_buf(s: &str, buf: &mut [u8]) {
+    if buf.is_empty() {
+        return;
+    }
     let bytes = s.as_bytes();
-    let len = bytes.len().min(buf.len().saturating_sub(1));
+    let mut len = bytes.len().min(buf.len() - 1);
+    while !s.is_char_boundary(len) {
+        len -= 1;
+    }
     buf[..len].copy_from_slice(&bytes[..len]);
     buf[len] = 0;
     // Zero remaining bytes for clean C reads

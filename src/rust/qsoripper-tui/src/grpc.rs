@@ -41,7 +41,19 @@ pub(crate) async fn log_qso(
     lookup: LookupEnrichment,
 ) -> anyhow::Result<String> {
     let mut client = LogbookServiceClient::new(channel);
+    let qso = build_new_qso(form, lookup)?;
 
+    let request = LogQsoRequest {
+        qso: Some(qso),
+        sync_to_qrz: false,
+        sync_to_lotw: false,
+    };
+
+    let response = client.log_qso(request).await?.into_inner();
+    Ok(response.local_id)
+}
+
+fn build_new_qso(form: &LogForm, lookup: LookupEnrichment) -> anyhow::Result<QsoRecord> {
     let band: Band = BANDS
         .get(form.band_idx)
         .and_then(|s| band_from_adif(s))
@@ -50,14 +62,14 @@ pub(crate) async fn log_qso(
     let mode_str = MODES.get(form.mode_idx).copied().unwrap_or("SSB");
     let (mode, submode) = resolve_mode(mode_str);
 
-    let utc_timestamp = parse_timestamp(&form.date, &form.time).ok();
-    let utc_end_timestamp = if form.time_off.is_empty() {
+    let utc_timestamp = Some(parse_timestamp(&form.date, &form.time)?);
+    let utc_end_timestamp = if form.time_off.trim().is_empty() {
         None
     } else {
-        parse_timestamp(&form.date, &form.time_off).ok()
+        Some(parse_timestamp(&form.date, &form.time_off).context("invalid end time")?)
     };
 
-    let frequency_hz = parse_frequency_mhz(&form.frequency_mhz);
+    let frequency_hz = parse_optional_frequency(&form.frequency_mhz)?;
 
     let (lookup_grid, lookup_country, lookup_cq_zone, lookup_dxcc) =
         lookup.unwrap_or((None, None, None, None));
@@ -104,9 +116,9 @@ pub(crate) async fn log_qso(
         exchange_received: opt_string(&form.exchange_rcvd),
         worked_grid: opt_string(&form.worked_grid).or(lookup_grid),
         worked_country: opt_string(&form.worked_country).or(lookup_country),
-        worked_cq_zone: opt_u32(&form.worked_cq_zone).or(lookup_cq_zone),
-        worked_dxcc: opt_u32(&form.worked_dxcc).or(lookup_dxcc),
-        worked_itu_zone: opt_u32(&form.worked_itu_zone),
+        worked_cq_zone: parse_optional_u32(&form.worked_cq_zone, "CQ zone")?.or(lookup_cq_zone),
+        worked_dxcc: parse_optional_u32(&form.worked_dxcc, "DXCC")?.or(lookup_dxcc),
+        worked_itu_zone: parse_optional_u32(&form.worked_itu_zone, "ITU zone")?,
         worked_continent: opt_string(&form.worked_continent),
         worked_operator_callsign: opt_string(&form.worked_operator_callsign.to_uppercase()),
         worked_operator_name: opt_string(&form.worked_name),
@@ -120,19 +132,12 @@ pub(crate) async fn log_qso(
         sat_mode: opt_string(&form.sat_mode),
         station_snapshot: station_snapshot_from_form(form)?,
         extra_fields: parse_extra_fields(&form.extra_fields)?,
-        cw_decode_rx_wpm: opt_u32(&form.cw_decode_rx_wpm),
+        cw_decode_rx_wpm: parse_optional_u32(&form.cw_decode_rx_wpm, "CW speed")?,
         cw_decode_transcript: opt_string(&form.cw_decode_transcript),
         ..Default::default()
     };
 
-    let request = LogQsoRequest {
-        qso: Some(qso),
-        sync_to_qrz: false,
-        sync_to_lotw: false,
-    };
-
-    let response = client.log_qso(request).await?.into_inner();
-    Ok(response.local_id)
+    Ok(qso)
 }
 
 /// Fetch the most recent `limit` QSOs from the logbook service.
@@ -415,15 +420,7 @@ fn build_updated_qso(
         };
     }
     if changed!(frequency_mhz) {
-        qso.frequency_hz = if form.frequency_mhz.trim().is_empty() {
-            None
-        } else {
-            Some(
-                parse_frequency_mhz(&form.frequency_mhz)
-                    .filter(|hz| *hz > 0)
-                    .context("invalid frequency")?,
-            )
-        };
+        qso.frequency_hz = parse_optional_frequency(&form.frequency_mhz)?;
     }
     if changed!(rig_frequency_rx_hz) {
         qso.frequency_rx_hz = form.rig_frequency_rx_hz;
@@ -514,15 +511,15 @@ fn build_updated_qso(
             .or_else(|| initial_form.is_none().then_some(lookup_country).flatten());
     }
     if changed!(worked_cq_zone) {
-        qso.worked_cq_zone = opt_u32(&form.worked_cq_zone)
+        qso.worked_cq_zone = parse_optional_u32(&form.worked_cq_zone, "CQ zone")?
             .or_else(|| initial_form.is_none().then_some(lookup_cq_zone).flatten());
     }
     if changed!(worked_dxcc) {
-        qso.worked_dxcc = opt_u32(&form.worked_dxcc)
+        qso.worked_dxcc = parse_optional_u32(&form.worked_dxcc, "DXCC")?
             .or_else(|| initial_form.is_none().then_some(lookup_dxcc).flatten());
     }
     if changed!(worked_itu_zone) {
-        qso.worked_itu_zone = opt_u32(&form.worked_itu_zone);
+        qso.worked_itu_zone = parse_optional_u32(&form.worked_itu_zone, "ITU zone")?;
     }
     if changed!(worked_continent) {
         qso.worked_continent = opt_string(&form.worked_continent);
@@ -576,7 +573,7 @@ fn build_updated_qso(
     }
     apply_extra_fields(&mut qso, &form.extra_fields)?;
     if changed!(cw_decode_rx_wpm) {
-        qso.cw_decode_rx_wpm = opt_u32(&form.cw_decode_rx_wpm);
+        qso.cw_decode_rx_wpm = parse_optional_u32(&form.cw_decode_rx_wpm, "CW speed")?;
     }
     if changed!(cw_decode_transcript) {
         qso.cw_decode_transcript = opt_string(&form.cw_decode_transcript);
@@ -638,7 +635,22 @@ fn parse_frequency_mhz(value: &str) -> Option<u64> {
         return Some(hz);
     }
 
-    trimmed.parse::<f64>().ok().map(mhz_to_hz)
+    let mhz = trimmed.parse::<f64>().ok()?;
+    let hz = mhz * 1_000_000.0;
+    if !(0.5..18_446_744_073_709_551_616.0).contains(&hz) {
+        return None;
+    }
+    Some(mhz_to_hz(mhz))
+}
+
+fn parse_optional_frequency(value: &str) -> anyhow::Result<Option<u64>> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_frequency_mhz(value)
+        .filter(|hz| *hz > 0)
+        .map(Some)
+        .context("invalid frequency")
 }
 
 fn parse_radio_style_frequency(value: &str) -> Option<u64> {
@@ -675,6 +687,17 @@ fn opt_string(s: &str) -> Option<String> {
 
 fn opt_u32(s: &str) -> Option<u32> {
     s.trim().parse().ok()
+}
+
+fn parse_optional_u32(value: &str, field: &str) -> anyhow::Result<Option<u32>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .map(Some)
+        .with_context(|| format!("invalid {field}"))
 }
 
 fn opt_f64(s: &str) -> anyhow::Result<Option<f64>> {
@@ -841,7 +864,11 @@ fn parse_rst(s: &str) -> Option<RstReport> {
     if s.is_empty() {
         return None;
     }
-    let digits: Vec<u32> = s.chars().filter_map(|c| c.to_digit(10)).collect();
+    let digits: Vec<u32> = if s.chars().all(|c| c.is_ascii_digit()) {
+        s.chars().filter_map(|c| c.to_digit(10)).collect()
+    } else {
+        Vec::new()
+    };
     let raw = s.to_string();
     let report = match digits.as_slice() {
         [r, st] => RstReport {
@@ -879,6 +906,69 @@ fn resolve_mode(mode_str: &str) -> (Mode, Option<&'static str>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_qso_rejects_invalid_optional_fields() {
+        type InvalidField = (&'static str, fn(&mut LogForm));
+        let invalid: [InvalidField; 9] = [
+            ("frequency", |f| f.frequency_mhz = "not a frequency".into()),
+            ("frequency", |f| f.frequency_mhz = "NaN".into()),
+            ("frequency", |f| f.frequency_mhz = "inf".into()),
+            ("frequency", |f| f.frequency_mhz = "-1".into()),
+            ("end time", |f| f.time_off = "25:90".into()),
+            ("CQ zone", |f| f.worked_cq_zone = "abc".into()),
+            ("ITU zone", |f| f.worked_itu_zone = "-1".into()),
+            ("DXCC", |f| f.worked_dxcc = "abc".into()),
+            ("CW speed", |f| f.cw_decode_rx_wpm = "abc".into()),
+        ];
+        for (field, set) in invalid {
+            let mut form = LogForm::new();
+            set(&mut form);
+            let error = build_new_qso(&form, None).unwrap_err();
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn edit_rejects_invalid_changed_numeric_fields() {
+        let initial = LogForm::new();
+        let mut edited = initial.clone();
+        edited.worked_cq_zone = "abc".into();
+        let error = build_updated_qso(
+            "id",
+            &edited,
+            None,
+            Some(QsoRecord::default()),
+            Some(&initial),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("CQ zone"));
+    }
+
+    #[test]
+    fn new_qso_accepts_blank_optional_fields_and_valid_numbers() {
+        let mut form = LogForm::new();
+        form.frequency_mhz.clear();
+        let qso = build_new_qso(&form, None).unwrap();
+        assert_eq!(qso.frequency_hz, None);
+        assert_eq!(qso.utc_end_timestamp, None);
+        assert_eq!(qso.worked_cq_zone, None);
+        form.frequency_mhz = "7.031.250".into();
+        form.worked_cq_zone = "5".into();
+        form.cw_decode_rx_wpm = "25".into();
+        let qso = build_new_qso(&form, None).unwrap();
+        assert_eq!(qso.frequency_hz, Some(7_031_250));
+        assert_eq!(qso.worked_cq_zone, Some(5));
+        assert_eq!(qso.cw_decode_rx_wpm, Some(25));
+    }
+
+    #[test]
+    fn signed_digital_report_is_not_interpreted_as_rst_digits() {
+        let report = parse_rst("-10").unwrap();
+        assert_eq!(report.raw, "-10");
+        assert_eq!(report.readability, None);
+        assert_eq!(report.strength, None);
+    }
 
     #[test]
     fn unrelated_edit_preserves_timestamp_precision_and_structured_reports() {

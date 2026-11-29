@@ -179,6 +179,14 @@ pub(crate) struct StatusMessage {
 pub(crate) struct App {
     /// Active view / screen.
     pub(crate) view: View,
+    /// First help line displayed in the overlay.
+    pub(crate) help_scroll: u16,
+    /// Whether help was opened from the advanced card.
+    pub(crate) help_return_advanced: bool,
+    /// Prevent commands while the terminal cannot display the interface.
+    pub(crate) terminal_too_small: bool,
+    /// Current terminal height, used to keep scrolling within the viewport.
+    pub(crate) terminal_height: u16,
     /// QSO entry form state.
     pub(crate) form: LogForm,
     /// Current UTC date+time string for the clock display (`YYYY-MM-DD HH:MM:SS`).
@@ -196,12 +204,15 @@ pub(crate) struct App {
     /// If the form still contains this value, later rig snapshots may keep it in sync even
     /// after the operator starts typing a callsign. A manual frequency edit breaks that match.
     pub(crate) last_auto_rig_frequency_mhz: Option<String>,
+    pub(crate) manual_frequency: bool,
     /// Last transmitter power value written into the form from rig control.
     pub(crate) last_auto_rig_tx_power: Option<String>,
     /// Whether rig control polling is enabled (default: `true`).
     pub(crate) rig_control_enabled: bool,
     /// Transient status bar message.
     pub(crate) status_message: Option<StatusMessage>,
+    pub(crate) lookup_owned_fields: Vec<crate::form::Field>,
+    pub(crate) lookup_manual_fields: Vec<crate::form::Field>,
     /// Whether keyboard focus is on the recent QSOs list panel.
     pub(crate) qso_list_focused: bool,
     /// Selected row index within the currently filtered QSO list (when list is focused).
@@ -245,6 +256,10 @@ impl App {
         let now = time::OffsetDateTime::now_utc();
         Self {
             view: View::LogEntry,
+            help_scroll: 0,
+            help_return_advanced: false,
+            terminal_too_small: false,
+            terminal_height: 24,
             form: LogForm::new(),
             utc_now: qsoripper_core::utc::format_datetime(now),
             lookup_result: None,
@@ -252,9 +267,12 @@ impl App {
             space_weather: None,
             rig_info: None,
             last_auto_rig_frequency_mhz: None,
+            manual_frequency: false,
             last_auto_rig_tx_power: None,
             rig_control_enabled: true,
             status_message: None,
+            lookup_owned_fields: Vec::new(),
+            lookup_manual_fields: Vec::new(),
             qso_list_focused: false,
             qso_selected: None,
             editing_local_id: None,

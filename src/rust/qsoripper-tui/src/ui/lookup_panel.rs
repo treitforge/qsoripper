@@ -12,6 +12,26 @@ use crate::app::App;
 
 /// Render the lookup result panel into `area`.
 pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
+    if area.height == 1 {
+        let summary = app.lookup_result.as_ref().map_or_else(
+            || " Lookup".to_string(),
+            |info| {
+                format!(
+                    " Lookup: {}  {}  {}  {}  {}",
+                    info.callsign,
+                    info.name.as_deref().unwrap_or(""),
+                    info.qth.as_deref().unwrap_or(""),
+                    info.grid.as_deref().unwrap_or(""),
+                    info.country.as_deref().unwrap_or("")
+                )
+            },
+        );
+        frame.render_widget(
+            Paragraph::new(summary).style(Style::default().fg(Color::Cyan)),
+            area,
+        );
+        return;
+    }
     let title = if let Some(info) = &app.lookup_result {
         format!(" Lookup: {} ", info.callsign)
     } else {

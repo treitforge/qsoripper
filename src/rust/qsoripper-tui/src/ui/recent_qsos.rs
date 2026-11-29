@@ -12,7 +12,7 @@ use crate::app::App;
 
 /// Render the recent QSOs panel (with optional embedded search row) into `area`.
 pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
-    let filtered = app.filtered_qsos();
+    let filtered = (!app.search_text.is_empty()).then(|| app.filtered_qsos());
     let show_search = app.search_focused || !app.search_text.is_empty();
 
     let border_color = if app.search_focused {
@@ -24,7 +24,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     };
 
     let total = app.recent_qsos.len();
-    let matched = filtered.len();
+    let matched = filtered.as_ref().map_or(total, Vec::len);
     let count_str = if app.search_text.is_empty() {
         format!("{total} QSOs")
     } else {
@@ -62,7 +62,30 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
         render_search_row(app, frame, sa);
     }
 
-    render_table(app, &filtered, frame, table_area);
+    let selected = app.qso_list_focused.then_some(app.qso_selected).flatten();
+    let visible_count = usize::from(table_area.height.saturating_sub(1));
+    let start = visible_start(selected, visible_count);
+    let visible: Vec<_> = if let Some(filtered) = filtered.as_ref() {
+        filtered
+            .iter()
+            .copied()
+            .skip(start)
+            .take(visible_count)
+            .collect()
+    } else {
+        app.recent_qsos
+            .iter()
+            .skip(start)
+            .take(visible_count)
+            .collect()
+    };
+    render_table(app, &visible, start, frame, table_area);
+}
+
+fn visible_start(selected: Option<usize>, visible_count: usize) -> usize {
+    selected
+        .unwrap_or_default()
+        .saturating_sub(visible_count.saturating_sub(1))
 }
 
 fn render_search_row(app: &App, frame: &mut Frame, area: Rect) {
@@ -93,7 +116,13 @@ fn render_search_row(app: &App, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_table(app: &App, filtered: &[&crate::app::RecentQso], frame: &mut Frame, area: Rect) {
+fn render_table(
+    app: &App,
+    filtered: &[&crate::app::RecentQso],
+    start: usize,
+    frame: &mut Frame,
+    area: Rect,
+) {
     let header_cells = [
         "Date",
         "UTC",
@@ -118,7 +147,7 @@ fn render_table(app: &App, filtered: &[&crate::app::RecentQso], frame: &mut Fram
     let header = Row::new(header_cells).height(1);
 
     let rows = filtered.iter().enumerate().map(|(i, qso)| {
-        let row_style = if i % 2 == 0 {
+        let row_style = if (i + start) % 2 == 0 {
             Style::default().fg(Color::White)
         } else {
             Style::default().fg(Color::Gray)
@@ -172,6 +201,7 @@ fn render_table(app: &App, filtered: &[&crate::app::RecentQso], frame: &mut Fram
     let mut state = TableState::default();
     state.select(if app.qso_list_focused {
         app.qso_selected
+            .and_then(|selected| selected.checked_sub(start))
     } else {
         None
     });
@@ -233,5 +263,48 @@ mod tests {
             text.contains("2026-07-08"),
             "expected QSO date, got:\n{text}"
         );
+    }
+
+    #[test]
+    fn large_list_shows_the_selected_qso_and_previous_rows() {
+        let backend = TestBackend::new(120, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new("http://localhost:50051".to_string());
+        for i in 0..20_000 {
+            app.recent_qsos.push(RecentQso {
+                local_id: i.to_string(),
+                date: "2026-07-08".to_string(),
+                utc: "14:32".to_string(),
+                callsign: format!("K{i:05}"),
+                band: "20M".to_string(),
+                mode: "SSB".to_string(),
+                rst_sent: "59".to_string(),
+                rst_rcvd: "59".to_string(),
+                country: None,
+                grid: None,
+                name: None,
+                source_record: QsoRecord::default(),
+            });
+        }
+        app.qso_list_focused = true;
+        app.qso_selected = Some(19_999);
+
+        terminal
+            .draw(|frame| render(&app, frame, frame.area()))
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("K19999"), "selected row missing:\n{text}");
+        assert!(text.contains("K19998"), "previous row missing:\n{text}");
+        assert!(
+            !text.contains("K00000"),
+            "first row was not scrolled away:\n{text}"
+        );
+    }
+
+    #[test]
+    fn visible_window_is_bounded_by_the_table_height() {
+        assert_eq!(super::visible_start(Some(19_999), 5), 19_995);
+        assert_eq!(super::visible_start(Some(2), 5), 0);
+        assert_eq!(super::visible_start(None, 5), 0);
     }
 }

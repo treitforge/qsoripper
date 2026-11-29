@@ -57,6 +57,25 @@ impl<F: FnMut()> Drop for PanicCleanupGuard<F> {
 /// Application entry point.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args
+        .iter()
+        .skip(1)
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
+        println!("QsoRipper TUI\n\nUsage: qsoripper-tui [--engine <ENGINE>] [--endpoint <URL>]\n\nEngines: rust, rust-tonic, local-rust, dotnet, dotnet-aspnet, local-dotnet, managed\nAn explicit endpoint overrides the selected engine's default endpoint.\n\nOptions:\n  -h, --help     Show this help\n  -V, --version  Show version");
+        return Ok(());
+    }
+    if args
+        .iter()
+        .skip(1)
+        .any(|arg| matches!(arg.as_str(), "--version" | "-V"))
+    {
+        println!("qsoripper-tui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    validate_arguments(&args, std::env::var(ENGINE_ENV_VAR).ok().as_deref())
+        .map_err(anyhow::Error::msg)?;
     let endpoint = parse_endpoint_arg();
 
     enable_raw_mode()?;
@@ -83,6 +102,46 @@ async fn main() -> anyhow::Result<()> {
 /// Parse `--engine <id>` / `--endpoint <url>` from `argv`, using env overrides first.
 fn parse_endpoint_arg() -> String {
     resolve_endpoint_from_args_and_env(std::env::args(), |key| std::env::var(key).ok())
+}
+
+fn validate_arguments(args: &[String], engine_env: Option<&str>) -> Result<(), String> {
+    let mut engine = engine_env.unwrap_or("rust");
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--engine" | "--endpoint" => {
+                let value = iter
+                    .next()
+                    .filter(|v| !v.starts_with('-'))
+                    .ok_or_else(|| format!("{arg} requires a value"))?;
+                if arg == "--engine" {
+                    engine = value;
+                }
+            }
+            _ => return Err(format!("Unknown argument: {arg}. Use --help for usage.")),
+        }
+    }
+    if default_endpoint_for_engine(engine).is_none() {
+        return Err(format!(
+            "Unknown engine: {engine}. Use --help for supported engines."
+        ));
+    }
+    Ok(())
+}
+
+fn clear_lookup_owned_fields(app: &mut App) {
+    for field in app.lookup_owned_fields.drain(..) {
+        match field {
+            Field::Qth => app.form.qth.clear(),
+            Field::WorkedName => app.form.worked_name.clear(),
+            Field::WorkedGrid => app.form.worked_grid.clear(),
+            Field::WorkedCountry => app.form.worked_country.clear(),
+            Field::WorkedCqZone => app.form.worked_cq_zone.clear(),
+            Field::WorkedDxcc => app.form.worked_dxcc.clear(),
+            _ => {}
+        }
+    }
+    app.lookup_result = None;
 }
 
 fn resolve_endpoint_from_args_and_env<I, F>(args: I, env_lookup: F) -> String
@@ -154,20 +213,15 @@ async fn run<B: ratatui::backend::Backend>(
     spawn_engine_health_task(channel.clone(), event_tx.clone());
 
     // Prefetch recent QSOs on startup.
-    {
-        let tx = event_tx.clone();
-        let channel = channel.clone();
-        tokio::spawn(async move {
-            if let Ok(qsos) = grpc::list_recent_qsos(channel, 0).await {
-                let _ = tx.send(AppEvent::RecentQsos(qsos));
-            }
-        });
-    }
+    refresh_recent_qsos(&event_tx, &channel);
 
     terminal.draw(|f| ui::render_ui(&app, f))?;
 
     while app.running {
         if let Some(event) = event_rx.recv().await {
+            let size = terminal.size()?;
+            app.terminal_too_small = size.width < 80 || size.height < 24;
+            app.terminal_height = size.height;
             handle_event_with_channel(
                 &mut app,
                 event,
@@ -185,6 +239,7 @@ async fn run<B: ratatui::backend::Backend>(
 }
 
 /// Dispatch a single [`AppEvent`] to the appropriate handler.
+#[expect(clippy::too_many_lines, reason = "event routing is kept together")]
 fn handle_event_with_channel(
     app: &mut App,
     event: AppEvent,
@@ -200,7 +255,29 @@ fn handle_event_with_channel(
         AppEvent::Tick => {
             app.utc_now = qsoripper_core::utc::format_datetime(time::OffsetDateTime::now_utc());
         }
-        AppEvent::LookupResult(result) => apply_lookup_result(app, result),
+        AppEvent::LookupResult { callsign, result } => {
+            if app
+                .form
+                .callsign
+                .trim()
+                .eq_ignore_ascii_case(callsign.trim())
+            {
+                match result {
+                    Ok(Some(info)) => apply_lookup_result(app, Some(info)),
+                    Ok(None) => {
+                        clear_lookup_owned_fields(app);
+                        if callsign.trim().len() >= 3 {
+                            app.set_status("Callsign not found");
+                        }
+                    }
+                    Err(error) => {
+                        clear_lookup_owned_fields(app);
+                        app.set_error(error);
+                    }
+                }
+            }
+        }
+        AppEvent::RecentQsosFailed(error) => app.set_error(format!("Unable to load QSOs: {error}")),
         AppEvent::SpaceWeather(sw) => {
             if sw.is_some() {
                 app.space_weather = sw;
@@ -308,11 +385,15 @@ fn reset_saved_form(app: &mut App) {
     app.draft_generation = app.draft_generation.wrapping_add(1);
     app.form = LogForm::new();
     app.last_auto_rig_frequency_mhz = None;
+    app.manual_frequency = false;
     app.last_auto_rig_tx_power = None;
     app.form.band_idx = band_idx;
     app.form.mode_idx = mode_idx;
     app.form.on_band_change();
+    app.form.on_mode_change();
     app.lookup_result = None;
+    app.lookup_owned_fields.clear();
+    app.lookup_manual_fields.clear();
     app.editing_local_id = None;
     app.editing_initial_form = None;
     app.editing_source_record = None;
@@ -345,48 +426,53 @@ fn handle_event(
 /// was in-flight, the returned callsign will no longer match the current input and the
 /// result is silently dropped.
 fn apply_lookup_result(app: &mut App, result: Option<app::CallsignInfo>) {
-    let current_call = app.form.callsign.trim().to_uppercase();
-    let result_matches = result.as_ref().map_or(current_call.is_empty(), |info| {
-        info.callsign.trim().eq_ignore_ascii_case(&current_call)
-    });
-    if !result_matches {
-        return;
-    }
-
     if app.editing_local_id.is_some() {
         app.lookup_result = result;
         return;
     }
 
     if let Some(ref info) = result {
-        if app.form.qth.is_empty() {
+        if app.form.qth.is_empty() && !app.lookup_manual_fields.contains(&Field::Qth) {
             if let Some(ref qth) = info.qth {
                 app.form.qth.clone_from(qth);
+                app.lookup_owned_fields.push(Field::Qth);
             }
         }
-        if app.form.worked_name.is_empty() {
+        if app.form.worked_name.is_empty() && !app.lookup_manual_fields.contains(&Field::WorkedName)
+        {
             if let Some(ref name) = info.name {
                 app.form.worked_name.clone_from(name);
+                app.lookup_owned_fields.push(Field::WorkedName);
             }
         }
-        if app.form.worked_grid.is_empty() {
+        if app.form.worked_grid.is_empty() && !app.lookup_manual_fields.contains(&Field::WorkedGrid)
+        {
             if let Some(ref grid) = info.grid {
                 app.form.worked_grid.clone_from(grid);
+                app.lookup_owned_fields.push(Field::WorkedGrid);
             }
         }
-        if app.form.worked_country.is_empty() {
+        if app.form.worked_country.is_empty()
+            && !app.lookup_manual_fields.contains(&Field::WorkedCountry)
+        {
             if let Some(ref country) = info.country {
                 app.form.worked_country.clone_from(country);
+                app.lookup_owned_fields.push(Field::WorkedCountry);
             }
         }
-        if app.form.worked_cq_zone.is_empty() {
+        if app.form.worked_cq_zone.is_empty()
+            && !app.lookup_manual_fields.contains(&Field::WorkedCqZone)
+        {
             if let Some(cq_zone) = info.cq_zone {
                 app.form.worked_cq_zone = cq_zone.to_string();
+                app.lookup_owned_fields.push(Field::WorkedCqZone);
             }
         }
-        if app.form.worked_dxcc.is_empty() {
+        if app.form.worked_dxcc.is_empty() && !app.lookup_manual_fields.contains(&Field::WorkedDxcc)
+        {
             if let Some(dxcc) = info.dxcc {
                 app.form.worked_dxcc = dxcc.to_string();
+                app.lookup_owned_fields.push(Field::WorkedDxcc);
             }
         }
     }
@@ -402,6 +488,25 @@ fn handle_key_with_channel(
     lookup_tx: &watch::Sender<String>,
     rig_enabled_tx: &watch::Sender<bool>,
 ) {
+    let field = app.form.focused;
+    let manual_edit = matches!(app.view, app::View::LogEntry | app::View::Advanced)
+        && !app.terminal_too_small
+        && (matches!(
+            key.code,
+            crossterm::event::KeyCode::Backspace | crossterm::event::KeyCode::Delete
+        ) || matches!(key.code, crossterm::event::KeyCode::Char('h' | 'H'))
+            && key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL)
+            || matches!(key.code, crossterm::event::KeyCode::Char(_))
+                && !key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL))
+        && !key.modifiers.contains(crossterm::event::KeyModifiers::ALT)
+        && !app.qso_list_focused
+        && !app.search_focused;
+    let old_callsign = app.form.callsign.clone();
+    let old_editing_id = app.editing_local_id.clone();
     let before = app.pending_save.as_ref().map(|_| {
         (
             app.form.clone(),
@@ -411,6 +516,31 @@ fn handle_key_with_channel(
         )
     });
     handle_key_inner(app, key, channel, event_tx, lookup_tx, rig_enabled_tx);
+    if manual_edit && field == Field::FrequencyMhz {
+        app.manual_frequency = true;
+    }
+    if manual_edit
+        && matches!(
+            field,
+            Field::Qth
+                | Field::WorkedName
+                | Field::WorkedGrid
+                | Field::WorkedCountry
+                | Field::WorkedCqZone
+                | Field::WorkedDxcc
+        )
+    {
+        app.lookup_owned_fields.retain(|owned| *owned != field);
+        if !app.lookup_manual_fields.contains(&field) {
+            app.lookup_manual_fields.push(field);
+        }
+    }
+    if !app.form.callsign.eq_ignore_ascii_case(&old_callsign)
+        && app.editing_local_id == old_editing_id
+    {
+        clear_lookup_owned_fields(app);
+        app.lookup_manual_fields.clear();
+    }
     if let Some((form, editing_id, timer_active, started_at)) = before {
         if !app.form.has_same_values(&form)
             || app.editing_local_id != editing_id
@@ -443,6 +573,10 @@ fn handle_key_inner(
         return;
     }
 
+    if app.terminal_too_small {
+        return;
+    }
+
     // F8 toggles rig control from any state.
     if matches!(key.code, KeyCode::F(8)) {
         app.toggle_rig_control();
@@ -456,7 +590,30 @@ fn handle_key_inner(
     }
 
     if matches!(app.view, app::View::Help) {
-        app.view = app::View::LogEntry;
+        match key.code {
+            KeyCode::Up => app.help_scroll = app.help_scroll.saturating_sub(1),
+            KeyCode::Down => {
+                app.help_scroll = app
+                    .help_scroll
+                    .saturating_add(1)
+                    .min(ui::help_max_scroll(app.terminal_height));
+            }
+            KeyCode::PageUp => app.help_scroll = app.help_scroll.saturating_sub(10),
+            KeyCode::PageDown => {
+                app.help_scroll = app
+                    .help_scroll
+                    .saturating_add(10)
+                    .min(ui::help_max_scroll(app.terminal_height));
+            }
+            KeyCode::Esc | KeyCode::F(1) => {
+                app.view = if app.help_return_advanced {
+                    app::View::Advanced
+                } else {
+                    app::View::LogEntry
+                };
+            }
+            _ => {}
+        }
         return;
     }
 
@@ -475,8 +632,22 @@ fn handle_key_inner(
         return;
     }
 
+    if app.qso_list_focused && matches!(key.code, KeyCode::F(1 | 4)) {
+        app.qso_list_focused = false;
+        app.qso_selected = None;
+    }
+
     if app.qso_list_focused {
         handle_qso_list_key(app, key, lookup_tx);
+        return;
+    }
+
+    if matches!(app.view, app::View::Advanced)
+        && is_engine_owned_field(app.form.focused)
+        && (matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
+            || matches!(key.code, KeyCode::Char(_)) && !key.modifiers.contains(KeyModifiers::ALT))
+    {
+        app.set_error("This field is managed by the engine");
         return;
     }
 
@@ -501,7 +672,11 @@ fn handle_key_inner(
             app::View::Advanced => app.form.prev_advanced_field(),
             _ => app.form.prev_field(),
         },
-        KeyCode::F(1) => app.view = app::View::Help,
+        KeyCode::F(1) => {
+            app.help_return_advanced = matches!(app.view, app::View::Advanced);
+            app.help_scroll = 0;
+            app.view = app::View::Help;
+        }
         KeyCode::F(2) => match app.view {
             app::View::Advanced => {
                 app.view = app::View::LogEntry;
@@ -516,13 +691,16 @@ fn handle_key_inner(
             }
             app::View::Help | app::View::ConfirmDeleteQso | app::View::ConfirmPurge => {}
         },
-        KeyCode::F(3) => {
-            if !app.filtered_qsos().is_empty() {
+        KeyCode::F(3) if matches!(app.view, app::View::LogEntry) => {
+            if app.filtered_qsos().is_empty() {
+                app.set_status("Refreshing QSOs");
+                refresh_recent_qsos(event_tx, channel);
+            } else {
                 app.qso_list_focused = true;
                 app.qso_selected = Some(0);
             }
         }
-        KeyCode::F(4) => {
+        KeyCode::F(4) if matches!(app.view, app::View::LogEntry) => {
             app.search_focused = true;
             app.qso_list_focused = false;
         }
@@ -540,6 +718,12 @@ fn handle_key_inner(
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
             spawn_log_qso(app, event_tx, channel);
         }
+        KeyCode::Enter
+            if matches!(app.view, app::View::Advanced)
+                && app.form.focused == Field::ExtraFields =>
+        {
+            app.form.insert_char_at_cursor('\n');
+        }
         KeyCode::Home => app.form.move_cursor_home(),
         KeyCode::End => app.form.move_cursor_end(),
         KeyCode::Esc => match app.view {
@@ -552,8 +736,11 @@ fn handle_key_inner(
                 app.draft_generation = app.draft_generation.wrapping_add(1);
                 app.form = LogForm::new();
                 app.last_auto_rig_frequency_mhz = None;
+                app.manual_frequency = false;
                 app.last_auto_rig_tx_power = None;
                 app.lookup_result = None;
+                app.lookup_owned_fields.clear();
+                app.lookup_manual_fields.clear();
                 app.editing_local_id = None;
                 app.editing_initial_form = None;
                 app.editing_source_record = None;
@@ -561,7 +748,9 @@ fn handle_key_inner(
             }
             app::View::Help | app::View::ConfirmDeleteQso | app::View::ConfirmPurge => {}
         },
-        KeyCode::Backspace | KeyCode::Delete if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('h' | 'H')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
             clear_focused_field(app, lookup_tx);
         }
         KeyCode::Left if app.form.is_cycle_field() => cycle_left(app),
@@ -584,6 +773,7 @@ fn handle_key_inner(
                 let _ = lookup_tx.send(callsign);
             }
         }
+        KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {}
         KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => {
             jump_to_field(app, c);
         }
@@ -592,12 +782,36 @@ fn handle_key_inner(
     }
 }
 
+fn is_engine_owned_field(field: Field) -> bool {
+    matches!(
+        field,
+        Field::StationCallsign
+            | Field::LotwSent
+            | Field::LotwReceived
+            | Field::QrzLogId
+            | Field::QrzBookId
+            | Field::SnapshotProfileName
+            | Field::SnapshotStationCallsign
+            | Field::SnapshotOperatorCallsign
+            | Field::SnapshotOperatorName
+            | Field::SnapshotGrid
+            | Field::SnapshotCountry
+            | Field::SnapshotState
+            | Field::SnapshotCounty
+            | Field::SnapshotArrlSection
+            | Field::SnapshotDxcc
+            | Field::SnapshotCqZone
+            | Field::SnapshotItuZone
+            | Field::SnapshotLatitude
+            | Field::SnapshotLongitude
+    )
+}
+
 fn clear_focused_field(app: &mut App, lookup_tx: &watch::Sender<String>) {
     let focused = app.form.focused;
     app.form.clear_focused_text_field();
     if focused == Field::Callsign {
         let _ = lookup_tx.send(app.form.callsign.clone());
-        app.lookup_result = None;
     }
 }
 
@@ -1189,6 +1403,9 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
     app.qso_list_focused = false;
     app.qso_selected = None;
     app.editing_local_id = Some(local_id.to_string());
+    app.lookup_owned_fields.clear();
+    app.lookup_manual_fields.clear();
+    app.lookup_result = None;
     app.editing_initial_form = Some(app.form.clone());
     app.editing_source_record = Some(qso.source_record.clone());
     if matches!(app.view, app::View::Advanced) {
@@ -1225,14 +1442,7 @@ fn spawn_log_qso(
     if editing_id.is_none() && app.qso_timer_active {
         form_snap.time_off = qsoripper_core::utc::format_minutes(time::OffsetDateTime::now_utc());
     }
-    let lookup_snap = app.lookup_result.as_ref().map(|info| {
-        (
-            info.grid.clone(),
-            info.country.clone(),
-            info.cq_zone,
-            info.dxcc,
-        )
-    });
+    let lookup_snap = None;
 
     // Capture the original QsoRecord for lossless round-trip during edits.
     let base_record = app.editing_source_record.clone();
@@ -1343,9 +1553,11 @@ fn refresh_recent_qsos(
     let tx = event_tx.clone();
     let channel = channel.clone();
     tokio::spawn(async move {
-        if let Ok(qsos) = grpc::list_recent_qsos(channel, 0).await {
-            let _ = tx.send(AppEvent::RecentQsos(qsos));
-        }
+        let event = match grpc::list_recent_qsos(channel, 0).await {
+            Ok(qsos) => AppEvent::RecentQsos(qsos),
+            Err(error) => AppEvent::RecentQsosFailed(error.to_string()),
+        };
+        let _ = tx.send(event);
     });
 }
 
@@ -1383,7 +1595,17 @@ fn apply_rig_snapshot(app: &mut App, rig: Option<app::RigInfo>) {
         if let Some(ref rig_mode) = info.mode {
             if app.form.callsign.is_empty() {
                 if let Some(idx) = MODES.iter().position(|&m| m == rig_mode.as_str()) {
-                    app.form.mode_idx = idx;
+                    if idx != app.form.mode_idx {
+                        let old_default = form::default_rst_for_mode(app.form.mode_idx);
+                        let new_default = form::default_rst_for_mode(idx);
+                        if app.form.rst_sent == old_default {
+                            app.form.rst_sent = new_default.into();
+                        }
+                        if app.form.rst_rcvd == old_default {
+                            app.form.rst_rcvd = new_default.into();
+                        }
+                        app.form.mode_idx = idx;
+                    }
                 }
             }
         }
@@ -1396,18 +1618,17 @@ fn apply_rig_snapshot(app: &mut App, rig: Option<app::RigInfo>) {
                 .last_auto_rig_frequency_mhz
                 .as_deref()
                 .is_some_and(|last| last == app.form.frequency_mhz);
-            if app.form.callsign.is_empty()
-                || app.form.frequency_mhz.is_empty()
-                || frequency_still_auto
+            if !app.manual_frequency
+                && (app.form.callsign.is_empty()
+                    || app.form.frequency_mhz.is_empty()
+                    || frequency_still_auto)
             {
                 app.form.frequency_mhz.clone_from(&new_freq);
                 app.last_auto_rig_frequency_mhz = Some(new_freq);
             }
         }
 
-        // Update RST defaults based on mode when callsign is empty.
         if app.form.callsign.is_empty() {
-            app.form.on_mode_change();
             app.form.rig_frequency_rx_hz = info.frequency_rx_hz;
             app.form.rig_band_rx.clone_from(&info.band_rx);
             let power_still_auto = app
@@ -1449,6 +1670,303 @@ fn format_power_watts(power_watts: f64) -> String {
     clippy::items_after_statements
 )]
 mod tests {
+    #[test]
+    fn reset_after_saving_cw_restores_cw_signal_reports() {
+        let mut app = make_app();
+        app.form.mode_idx = MODES.iter().position(|mode| *mode == "CW").unwrap();
+        app.form.rst_sent = "579".into();
+        app.form.rst_rcvd = "559".into();
+        reset_saved_form(&mut app);
+        assert_eq!(MODES[app.form.mode_idx], "CW");
+        assert_eq!(app.form.rst_sent, "599");
+        assert_eq!(app.form.rst_rcvd, "599");
+    }
+    #[tokio::test]
+    async fn extra_fields_accept_newline_and_help_returns_to_advanced() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.view = View::Advanced;
+        app.form.focused = Field::ExtraFields;
+        app.form.extra_fields = "A=1".into();
+        app.form.field_cursor = 3;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.form.extra_fields, "A=1\n");
+        handle_key(
+            &mut app,
+            make_key(KeyCode::F(1)),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Esc),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(matches!(app.view, View::Advanced));
+        assert_eq!(app.form.focused, Field::ExtraFields);
+    }
+
+    #[tokio::test]
+    async fn too_small_terminal_blocks_form_input_but_allows_quit() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.terminal_too_small = true;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('K')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.form.callsign.is_empty());
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(!app.running);
+    }
+    #[tokio::test]
+    async fn rig_poll_keeps_frequency_manually_entered_before_callsign() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.focused = Field::FrequencyMhz;
+        app.form.field_selected = true;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('7')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        apply_rig_snapshot(
+            &mut app,
+            Some(app::RigInfo {
+                frequency_display: "14.225.000".into(),
+                frequency_hz: 14_225_000,
+                band: None,
+                mode: None,
+                submode: None,
+                frequency_rx_hz: None,
+                band_rx: None,
+                tx_power_watts: None,
+                status: app::RigStatus::Connected,
+                error_message: None,
+            }),
+        );
+        assert_eq!(app.form.frequency_mhz, "7");
+    }
+    #[tokio::test]
+    async fn help_and_ignored_control_keys_do_not_claim_lookup_fields() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.worked_grid = "FN31".into();
+        app.lookup_owned_fields.push(Field::WorkedGrid);
+        app.form.focused = Field::WorkedGrid;
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        app.view = View::Help;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('x')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        clear_lookup_owned_fields(&mut app);
+        assert!(app.form.worked_grid.is_empty());
+    }
+    #[test]
+    fn loading_an_edit_discards_previous_lookup_ownership() {
+        let (lookup_tx, _rx) = make_watch();
+        let mut app = make_app();
+        app.lookup_owned_fields.push(Field::WorkedGrid);
+        app.lookup_manual_fields.push(Field::WorkedName);
+        let mut qso = make_qso("1", "K7ABC");
+        qso.source_record.worked_grid = Some("FN31".into());
+        app.recent_qsos.push(qso);
+        load_qso_into_form(&mut app, "1", &lookup_tx);
+        clear_lookup_owned_fields(&mut app);
+        assert_eq!(app.form.worked_grid, "FN31");
+        assert!(app.lookup_manual_fields.is_empty());
+    }
+    #[tokio::test]
+    async fn engine_owned_fields_are_not_editable() {
+        for field in [
+            Field::StationCallsign,
+            Field::SnapshotGrid,
+            Field::QrzLogId,
+            Field::LotwReceived,
+        ] {
+            let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+            let (lookup_tx, _lookup_rx) = make_watch();
+            let (rig_tx, _rig_rx) = make_rig_watch();
+            let mut app = make_app();
+            app.view = app::View::Advanced;
+            app.form.focused = field;
+            handle_key(
+                &mut app,
+                make_key(KeyCode::Char('X')),
+                &tx,
+                &lookup_tx,
+                &rig_tx,
+                "",
+            );
+            assert!(app
+                .status_message
+                .as_ref()
+                .is_some_and(|s| s.text.contains("managed by the engine")));
+        }
+    }
+    #[test]
+    fn changing_band_keeps_entered_signal_reports() {
+        let mut form = LogForm::new();
+        form.rst_sent = "57".into();
+        form.rst_rcvd = "55".into();
+        form.band_idx = 1;
+        form.on_band_change();
+        assert_eq!(form.rst_sent, "57");
+        assert_eq!(form.rst_rcvd, "55");
+    }
+
+    #[tokio::test]
+    async fn lookup_accepts_canonical_callsign_for_requested_alias() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.callsign = "K1ABC/P".into();
+        let info = app::CallsignInfo {
+            callsign: "K1ABC".into(),
+            name: Some("Operator".into()),
+            qth: None,
+            grid: None,
+            country: None,
+            cq_zone: None,
+            dxcc: None,
+        };
+        handle_event(
+            &mut app,
+            AppEvent::LookupResult {
+                callsign: "K1ABC/P".into(),
+                result: Ok(Some(info)),
+            },
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.form.worked_name, "Operator");
+    }
+
+    #[tokio::test]
+    async fn list_failure_displays_error_without_clearing_existing_list() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        handle_event(
+            &mut app,
+            AppEvent::RecentQsosFailed("disconnected".into()),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app
+            .status_message
+            .as_ref()
+            .is_some_and(|s| s.text.contains("disconnected")));
+    }
+    #[tokio::test]
+    async fn changing_callsign_discards_only_values_owned_by_old_lookup() {
+        let mut app = make_app();
+        app.form.callsign = "W1AAA".into();
+        let info = app::CallsignInfo {
+            callsign: "W1AAA".into(),
+            name: Some("Old Name".into()),
+            qth: None,
+            grid: Some("FN31".into()),
+            country: None,
+            cq_zone: None,
+            dxcc: None,
+        };
+        apply_lookup_result(&mut app, Some(info));
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        app.form.focused = Field::WorkedName;
+        app.form.field_selected = true;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('M')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        clear_lookup_owned_fields(&mut app);
+        assert_eq!(app.form.worked_name, "M");
+        assert!(app.form.worked_grid.is_empty());
+        assert!(app.lookup_result.is_none());
+    }
+    #[test]
+    fn rejects_unknown_engine_even_with_endpoint_override() {
+        let args = [
+            "qsoripper-tui",
+            "--engine",
+            "dotent",
+            "--endpoint",
+            "http://localhost:1234",
+        ]
+        .map(str::to_string);
+        assert!(super::validate_arguments(&args, None).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_engine_or_endpoint_value() {
+        for option in ["--engine", "--endpoint"] {
+            let args = ["qsoripper-tui".to_string(), option.to_string()];
+            assert!(super::validate_arguments(&args, None).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_engine_from_environment() {
+        assert!(super::validate_arguments(&["qsoripper-tui".into()], Some("dotent")).is_err());
+    }
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -2337,7 +2855,10 @@ mod tests {
         };
         handle_event(
             &mut app,
-            AppEvent::LookupResult(Some(info)),
+            AppEvent::LookupResult {
+                callsign: "K7ABC".into(),
+                result: Ok(Some(info)),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2367,7 +2888,10 @@ mod tests {
         };
         handle_event(
             &mut app,
-            AppEvent::LookupResult(Some(info)),
+            AppEvent::LookupResult {
+                callsign: "K7ABC".into(),
+                result: Ok(Some(info)),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2396,7 +2920,10 @@ mod tests {
         };
         handle_event(
             &mut app,
-            AppEvent::LookupResult(Some(stale_info)),
+            AppEvent::LookupResult {
+                callsign: "K7ABC".into(),
+                result: Ok(Some(stale_info)),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2428,7 +2955,10 @@ mod tests {
         };
         handle_event(
             &mut app,
-            AppEvent::LookupResult(Some(info)),
+            AppEvent::LookupResult {
+                callsign: "K7ABC".into(),
+                result: Ok(Some(info)),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2446,7 +2976,10 @@ mod tests {
         let mut app = make_app();
         handle_event(
             &mut app,
-            AppEvent::LookupResult(None),
+            AppEvent::LookupResult {
+                callsign: String::new(),
+                result: Ok(None),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2801,7 +3334,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_key_any_in_help_returns_to_log_entry() {
+    async fn handle_key_escape_in_help_returns_to_log_entry() {
         let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
         let (lookup_tx, _lookup_rx) = make_watch();
         let (rig_tx, _rig_rx) = make_rig_watch();
@@ -2809,7 +3342,7 @@ mod tests {
         app.view = View::Help;
         handle_key(
             &mut app,
-            make_key(KeyCode::Char('x')),
+            make_key(KeyCode::Esc),
             &tx,
             &lookup_tx,
             &rig_tx,

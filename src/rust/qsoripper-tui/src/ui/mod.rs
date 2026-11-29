@@ -19,17 +19,34 @@ use ratatui::{
 
 use crate::app::{App, View};
 
+pub(crate) const MIN_TERMINAL_WIDTH: u16 = 80;
+pub(crate) const MIN_TERMINAL_HEIGHT: u16 = 24;
+
+pub(crate) fn help_max_scroll(terminal_height: u16) -> u16 {
+    help::max_scroll(terminal_height)
+}
+
 /// Render the full TUI layout into the given frame.
 pub(crate) fn render_ui(app: &App, frame: &mut Frame) {
     let area = frame.area();
+    if area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT {
+        frame.render_widget(
+            Paragraph::new(
+                "Terminal too small. Resize to at least 80 columns and 24 rows. Ctrl+Q quits.",
+            )
+            .wrap(ratatui::widgets::Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
 
     let chunks = Layout::vertical([
-        Constraint::Length(3),  // header (title + space weather + clock)
-        Constraint::Length(3),  // status bar
-        Constraint::Length(12), // log form
-        Constraint::Length(5),  // lookup panel
-        Constraint::Fill(1),    // recent QSOs (with embedded search)
-        Constraint::Length(1),  // footer
+        Constraint::Length(3), // header (title + space weather + clock)
+        Constraint::Length(3), // status bar
+        Constraint::Length(if area.height >= 29 { 12 } else { 11 }), // log form
+        Constraint::Length(if area.height >= 29 { 5 } else { 1 }), // lookup panel
+        Constraint::Fill(1),   // recent QSOs (with embedded search)
+        Constraint::Length(1), // footer
     ])
     .split(area);
 
@@ -58,7 +75,7 @@ pub(crate) fn render_ui(app: &App, frame: &mut Frame) {
     footer::render(frame, footer_area);
 
     if matches!(app.view, View::Help) {
-        help::render(frame, area);
+        help::render(frame, area, app.help_scroll);
     }
 
     if matches!(app.view, View::ConfirmDeleteQso) {
@@ -113,6 +130,73 @@ mod tests {
 
     fn make_app() -> App {
         App::new("http://localhost:50051".to_string())
+    }
+
+    fn screen_text(terminal: &Terminal<TestBackend>) -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect()
+    }
+
+    #[test]
+    fn standard_terminal_shows_recent_qsos() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = make_app();
+        app.recent_qsos.push(make_qso("id", "K7ABC"));
+        app.lookup_result = Some(CallsignInfo {
+            callsign: "W1AW".into(),
+            name: Some("Hiram".into()),
+            qth: None,
+            grid: Some("FN31".into()),
+            country: None,
+            cq_zone: None,
+            dxcc: None,
+        });
+        terminal
+            .draw(|frame| super::render_ui(&app, frame))
+            .unwrap();
+        assert!(screen_text(&terminal).contains("K7ABC"));
+        assert!(screen_text(&terminal).contains("Hiram"));
+    }
+
+    #[test]
+    fn small_terminal_shows_resize_warning() {
+        let mut terminal = Terminal::new(TestBackend::new(79, 23)).unwrap();
+        let app = make_app();
+        terminal
+            .draw(|frame| super::render_ui(&app, frame))
+            .unwrap();
+        assert!(screen_text(&terminal).contains("Terminal too small"));
+    }
+
+    #[test]
+    fn help_scroll_reaches_last_section_at_standard_size() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = make_app();
+        app.view = View::Help;
+        app.help_scroll = u16::MAX;
+        terminal
+            .draw(|frame| super::render_ui(&app, frame))
+            .unwrap();
+        assert!(screen_text(&terminal).contains("Purge all trashed QSOs"));
+    }
+
+    #[test]
+    fn advanced_card_scrolls_to_focused_field() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = make_app();
+        app.view = View::Advanced;
+        app.form.advanced_tab = AdvancedTab::Core;
+        app.form.focused = crate::form::Field::Notes;
+        app.form.notes = "visible-note".to_string();
+        terminal
+            .draw(|frame| super::render_ui(&app, frame))
+            .unwrap();
+        assert!(screen_text(&terminal).contains("visible-note"));
     }
 
     fn make_qso(id: &str, callsign: &str) -> RecentQso {

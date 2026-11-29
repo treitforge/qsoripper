@@ -255,8 +255,6 @@ const FIELD_ORDER: &[Field] = &[
     Field::FrequencyMhz,
     Field::Date,
     Field::Time,
-    Field::TimeOff,
-    Field::Qth,
 ];
 
 /// Fields for the Advanced "Core" tab — identity and time/frequency basics.
@@ -604,6 +602,7 @@ impl LogForm {
             extra_fields: String::new(),
         };
         form.on_band_change();
+        form.on_mode_change();
         form
     }
 
@@ -727,14 +726,13 @@ impl LogForm {
         self.field_cursor = self.focused_text_len();
     }
 
-    /// Update frequency and RST defaults after the band changes.
+    /// Update the default frequency after the band changes.
     pub(crate) fn on_band_change(&mut self) {
         let freq = BAND_DEFAULT_FREQS
             .get(self.band_idx)
             .copied()
             .unwrap_or(14.225);
         self.frequency_mhz = format_default_frequency_mhz(freq);
-        self.on_mode_change();
     }
 
     /// Update RST defaults to match the currently selected mode.
@@ -1102,7 +1100,7 @@ fn format_default_frequency_mhz(freq: f64) -> String {
 }
 
 /// Return the default RST string for the given mode index.
-fn default_rst_for_mode(mode_idx: usize) -> &'static str {
+pub(crate) fn default_rst_for_mode(mode_idx: usize) -> &'static str {
     match MODES.get(mode_idx).copied().unwrap_or("SSB") {
         "SSB" | "AM" | "FM" => "59",
         _ => "599",

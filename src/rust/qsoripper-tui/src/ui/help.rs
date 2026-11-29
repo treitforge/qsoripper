@@ -9,16 +9,40 @@ use ratatui::{
 };
 
 /// Render the help overlay centered over `area`.
-pub(super) fn render(frame: &mut Frame, area: Rect) {
-    let popup = centered_rect(65, 90, area);
+pub(super) fn render(frame: &mut Frame, area: Rect, scroll: u16) {
+    let popup = centered_rect(95, 95, area);
     frame.render_widget(Clear, popup);
 
-    let block = Block::bordered().title(" Help ").border_style(
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    );
+    let block = Block::bordered()
+        .title(" Help - Up/Down scroll, Esc closes ")
+        .border_style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
 
+    let lines = help_lines();
+    let max_scroll = lines
+        .len()
+        .saturating_sub(usize::from(popup.height.saturating_sub(2)));
+    let bounded_scroll = scroll.min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((bounded_scroll, 0)),
+        popup,
+    );
+}
+
+pub(super) fn max_scroll(terminal_height: u16) -> u16 {
+    let popup = centered_rect(95, 95, Rect::new(0, 0, 80, terminal_height));
+    let max = help_lines()
+        .len()
+        .saturating_sub(usize::from(popup.height.saturating_sub(2)));
+    u16::try_from(max).unwrap_or(u16::MAX)
+}
+
+fn help_lines() -> Vec<Line<'static>> {
     let key_style = Style::default()
         .fg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
@@ -95,13 +119,13 @@ pub(super) fn render(frame: &mut Frame, area: Rect) {
     lines.push(Line::raw(""));
 
     lines.push(Line::from(Span::styled(
-        "       Press any key to close",
+        "       Up/Down scroll, Esc or F1 closes",
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::ITALIC),
     )));
 
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
+    lines
 }
 
 /// Compute a centered [`Rect`] that is `percent_x`% wide and `percent_y`% tall within `r`.

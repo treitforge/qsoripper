@@ -634,9 +634,15 @@ fn render_group(
         return;
     }
 
-    let constraints: Vec<Constraint> = fields.iter().map(|_| Constraint::Length(1)).collect();
+    let capacity = usize::from(inner.height);
+    let start = fields
+        .iter()
+        .position(|spec| spec.field == form.focused)
+        .map_or(0, |index| index.saturating_add(1).saturating_sub(capacity));
+    let visible = fields.iter().skip(start).take(capacity);
+    let constraints: Vec<Constraint> = visible.clone().map(|_| Constraint::Length(1)).collect();
     let rows = Layout::vertical(constraints).split(inner);
-    for (idx, spec) in fields.iter().enumerate() {
+    for (idx, spec) in visible.enumerate() {
         if let Some(row) = rows.get(idx).copied() {
             render_field(frame, row, form, spec);
         }
@@ -660,7 +666,11 @@ fn render_field(frame: &mut Frame, area: Rect, form: &LogForm, spec: &FieldSpec)
     };
 
     let mut spans = Vec::new();
-    spans.extend(shortcut_label(spec.key, spec.label));
+    spans.extend(shortcut_label(
+        spec.key,
+        spec.label,
+        has_shortcut(spec.field, spec.key),
+    ));
     spans.push(Span::raw(" "));
     if matches!(spec.field, Field::Band | Field::Mode) {
         spans.push(styled_cycle(value, focused));
@@ -795,12 +805,52 @@ fn text_with_cursor(text: &str, cursor: usize) -> String {
     result
 }
 
-fn shortcut_label(key: char, label: &'static str) -> [Span<'static>; 3] {
+fn has_shortcut(field: Field, key: char) -> bool {
+    matches!(
+        (field, key.to_ascii_lowercase()),
+        (Field::Callsign, 'c')
+            | (Field::Band, 'b')
+            | (Field::Mode, 'm')
+            | (Field::RstSent, 's')
+            | (Field::RstRcvd, 'r')
+            | (Field::Comment | Field::ExchangeSent, 'o')
+            | (Field::Notes | Field::ExchangeRcvd, 'n')
+            | (Field::FrequencyMhz, 'f')
+            | (Field::Date, 'd')
+            | (Field::Time, 't')
+            | (Field::TimeOff, 'e')
+            | (Field::Qth, 'q')
+            | (Field::WorkedName, 'a')
+            | (Field::Skcc, 'k')
+            | (Field::TxPower, 'w')
+            | (Field::PropMode, 'p')
+            | (Field::Submode, 'u')
+            | (Field::WorkedGrid, 'l')
+            | (Field::WorkedContinent, 'v')
+            | (Field::Iota, 'i')
+            | (Field::WorkedState, 'h')
+            | (Field::WorkedCounty, 'y')
+            | (Field::ArrlSection, 'x')
+            | (Field::ContestId, 'g')
+            | (Field::SerialSent, 'j')
+            | (Field::SerialRcvd, 'z')
+    )
+}
+
+fn shortcut_label(key: char, label: &'static str, has_shortcut: bool) -> [Span<'static>; 3] {
     let label_style = Style::default().fg(Color::Cyan);
     [
         Span::styled(
-            key.to_ascii_uppercase().to_string(),
-            label_style.add_modifier(Modifier::UNDERLINED),
+            if has_shortcut {
+                key.to_ascii_uppercase().to_string()
+            } else {
+                " ".to_string()
+            },
+            if has_shortcut {
+                label_style.add_modifier(Modifier::UNDERLINED)
+            } else {
+                label_style
+            },
         ),
         Span::styled(" ", label_style),
         Span::styled(
@@ -859,4 +909,18 @@ fn render_footer(frame: &mut Frame, area: Rect) {
         ])),
         area,
     );
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn labels_hide_shortcuts_that_target_another_field() {
+        assert!(has_shortcut(Field::WorkedName, 'A'));
+        assert!(!has_shortcut(Field::WorkedCountry, 'C'));
+        assert!(!has_shortcut(Field::CwDecodeRxWpm, 'Y'));
+        assert!(!has_shortcut(Field::SnapshotGrid, 'G'));
+        assert_eq!(shortcut_label('C', "Country", false)[0].content, " ");
+    }
 }

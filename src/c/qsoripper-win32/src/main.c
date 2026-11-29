@@ -878,6 +878,8 @@ void qsr_test_set_backend_ffi(struct QsrClient *client,
     backend_ffi_gate_init(&g_backend.ffi_gate, client);
 }
 
+void qsr_test_set_log_in_progress(int active) { g_state.log_in_progress = active; }
+
 void qsr_test_set_backend_ffi_get_delete_weather(struct QsrClient *client,
                                                  fn_qsr_get_qso get_qso_fn,
                                                  fn_qsr_delete_qso delete_qso_fn,
@@ -1823,6 +1825,25 @@ static int FfiReportsSupported(void)
            FfiReportSupported(g_state.rst_rcvd, g_state.original_rst_rcvd);
 }
 
+static int OptionalU32IsValid(const char *text)
+{
+    uint32_t value = 0;
+    if (!*text) return 1;
+    if (*text == '+') text++;
+    if (!*text) return 0;
+    for (; *text; text++) {
+        if (*text < '0' || *text > '9') return 0;
+        uint32_t digit = (uint32_t)(*text - '0');
+        if (value > (UINT32_MAX - digit) / 10) return 0;
+        value = value * 10 + digit;
+    }
+    return 1;
+}
+
+#ifdef QSORIPPER_WIN32_TESTING
+int qsr_test_optional_u32_is_valid(const char *text) { return OptionalU32IsValid(text); }
+#endif
+
 static void LogQso(void)
 {
     if (g_state.callsign[0] == 0) {
@@ -1837,6 +1858,23 @@ static void LogQso(void)
 
     if (!frequency_is_valid(g_state.freq_mhz)) {
         SetStatus("Invalid frequency", 1);
+        return;
+    }
+
+    if (!OptionalU32IsValid(g_state.worked_dxcc)) {
+        SetStatus("Invalid worked DXCC", 1);
+        return;
+    }
+    if (!OptionalU32IsValid(g_state.worked_cq_zone)) {
+        SetStatus("Invalid worked CQ zone", 1);
+        return;
+    }
+    if (!OptionalU32IsValid(g_state.worked_itu_zone)) {
+        SetStatus("Invalid worked ITU zone", 1);
+        return;
+    }
+    if (!OptionalU32IsValid(g_state.cw_rx_wpm)) {
+        SetStatus("Invalid CW RX WPM", 1);
         return;
     }
 

@@ -51,6 +51,7 @@ int qsr_test_ui_text_to_wide(const char *text, wchar_t *wbuf, int wbuf_len);
 UINT qsr_test_ui_text_codepage(void);
 void qsr_test_reset_state(void);
 void qsr_test_set_backend_ffi(struct QsrClient *client, fn_qsr_log_qso log_qso_fn, fn_qsr_update_qso update_qso_fn);
+void qsr_test_set_log_in_progress(int active);
 void qsr_test_set_backend_ffi_get_delete_weather(struct QsrClient *client, fn_qsr_get_qso get_qso_fn, fn_qsr_delete_qso delete_qso_fn, fn_qsr_get_space_weather get_space_weather_fn);
 void qsr_test_set_form_basics(const char *callsign, const char *date, const char *time_str);
 void qsr_test_capture_submitted_form(void);
@@ -83,6 +84,7 @@ const char *qsr_test_get_status(void);
 int qsr_test_freq_field_width_chars(void);
 unsigned long long qsr_test_parse_freq_hz(const char *freq);
 int qsr_test_frequency_is_valid(const char *freq);
+int qsr_test_optional_u32_is_valid(const char *text);
 void qsr_test_invoke_log_qso(void);
 void qsr_test_invoke_load_selected_qso(void);
 void qsr_test_invoke_delete_selected_qso(void);
@@ -370,6 +372,39 @@ static int test_invalid_frequency_keeps_draft(void)
         if (strcmp(qsr_test_get_callsign(), "K1ABC") != 0)
             return fail("invalid frequency cleared the draft");
     }
+    return 0;
+}
+
+static int test_invalid_numeric_fields_report_the_field_and_keep_draft(void)
+{
+    const struct { enum Field field; const char *value; const char *label; } cases[] = {
+        {FIELD_WORKED_DXCC, "4294967296", "DXCC"},
+        {FIELD_WORKED_CQ_ZONE, "-1", "CQ zone"},
+        {FIELD_WORKED_ITU_ZONE, "1x", "ITU zone"},
+        {FIELD_CW_RX_WPM, "abc", "CW"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        qsr_test_reset_state();
+        qsr_test_set_backend_ffi((struct QsrClient *)0x1, stub_log_qso, stub_update_qso);
+        qsr_test_set_log_in_progress(1);
+        qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+        qsr_test_select_all_field(cases[i].field);
+        for (const char *p = cases[i].value; *p; p++) qsr_test_insert_char(cases[i].field, *p);
+        qsr_test_invoke_log_qso();
+        if (!strstr(qsr_test_get_status(), cases[i].label)) return fail("invalid numeric field was not identified");
+        if (strcmp(qsr_test_get_callsign(), "K1ABC") != 0) return fail("invalid numeric field cleared the draft");
+    }
+    return 0;
+}
+
+static int test_optional_uint_validation_matches_ffi(void)
+{
+    const char *valid[] = {"", "0", "00", "+0", "+3", "4294967295", "+4294967295"};
+    const char *invalid[] = {"+", "-0", "-1", " 1", "1 ", "1x", "++1", "4294967296"};
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++)
+        if (!qsr_test_optional_u32_is_valid(valid[i])) return fail("valid optional integer rejected");
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+        if (qsr_test_optional_u32_is_valid(invalid[i])) return fail("invalid optional integer accepted");
     return 0;
 }
 
@@ -973,6 +1008,8 @@ int main(void)
     if (test_portable_lookup_does_not_fill_grid() != 0) failures++;
     if (test_invalid_end_time_keeps_draft() != 0) failures++;
     if (test_invalid_frequency_keeps_draft() != 0) failures++;
+    if (test_invalid_numeric_fields_report_the_field_and_keep_draft() != 0) failures++;
+    if (test_optional_uint_validation_matches_ffi() != 0) failures++;
     if (test_changed_signed_report_is_rejected() != 0) failures++;
     if (test_changed_raw_report_is_rejected() != 0) failures++;
     if (test_unsupported_band_or_mode_blocks_save() != 0) failures++;

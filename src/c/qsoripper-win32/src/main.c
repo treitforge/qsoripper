@@ -468,6 +468,8 @@ typedef struct {
 } AppState;
 
 static AppState g_state;
+static AppState g_submitted_form;
+static int FormMatchesSubmitted(AppState *submitted);
 
 /* ── Backend mode ──────────────────────────────────────────────────────── */
 
@@ -1051,76 +1053,82 @@ static void AppendArg(char *cmd, size_t cmd_sz, const char *flag, const char *va
 
 /* ── Field buffer accessor ─────────────────────────────────────────────── */
 
-static char *FieldBuffer(enum Field f)
+static char *FieldBufferForState(AppState *state, enum Field f)
 {
     switch (f) {
-    case FIELD_CALLSIGN:      return g_state.callsign;
-    case FIELD_STATION_CALLSIGN:return g_state.station_callsign;
-    case FIELD_RST_SENT:      return g_state.rst_sent;
-    case FIELD_RST_RCVD:      return g_state.rst_rcvd;
-    case FIELD_COMMENT:       return g_state.comment;
-    case FIELD_NOTES:         return g_state.notes;
-    case FIELD_FREQ:          return g_state.freq_mhz;
-    case FIELD_DATE:          return g_state.date;
-    case FIELD_TIME:          return g_state.time_str;
-    case FIELD_TIME_OFF:      return g_state.time_off;
-    case FIELD_QTH:           return g_state.qth;
-    case FIELD_WORKED_OPERATOR_CALLSIGN:return g_state.worked_operator_callsign;
-    case FIELD_WORKED_NAME:   return g_state.worked_name;
-    case FIELD_WORKED_GRID:   return g_state.worked_grid;
-    case FIELD_WORKED_COUNTRY:return g_state.worked_country;
-    case FIELD_WORKED_DXCC:   return g_state.worked_dxcc;
-    case FIELD_WORKED_CQ_ZONE:return g_state.worked_cq_zone;
-    case FIELD_WORKED_ITU_ZONE:return g_state.worked_itu_zone;
-    case FIELD_WORKED_CONTINENT:return g_state.worked_continent;
-    case FIELD_TX_POWER:      return g_state.tx_power;
-    case FIELD_SUBMODE:       return g_state.submode;
-    case FIELD_CONTEST_ID:    return g_state.contest_id;
-    case FIELD_SERIAL_SENT:   return g_state.serial_sent;
-    case FIELD_SERIAL_RCVD:   return g_state.serial_rcvd;
-    case FIELD_EXCHANGE_SENT: return g_state.exchange_sent;
-    case FIELD_EXCHANGE_RCVD: return g_state.exchange_rcvd;
-    case FIELD_PROP_MODE:     return g_state.prop_mode;
-    case FIELD_SAT_NAME:      return g_state.sat_name;
-    case FIELD_SAT_MODE:      return g_state.sat_mode;
-    case FIELD_IOTA:          return g_state.iota;
-    case FIELD_ARRL_SECTION:  return g_state.arrl_section;
-    case FIELD_WORKED_STATE:  return g_state.worked_state;
-    case FIELD_WORKED_COUNTY: return g_state.worked_county;
-    case FIELD_SKCC:          return g_state.skcc;
-    case FIELD_QSL_SENT_STATUS:return g_state.qsl_sent_status;
-    case FIELD_QSL_SENT_DATE: return g_state.qsl_sent_date;
-    case FIELD_QSL_RCVD_STATUS:return g_state.qsl_rcvd_status;
-    case FIELD_QSL_RCVD_DATE: return g_state.qsl_rcvd_date;
-    case FIELD_LOTW_SENT:     return g_state.lotw_sent;
-    case FIELD_LOTW_RCVD:     return g_state.lotw_rcvd;
-    case FIELD_EQSL_SENT:     return g_state.eqsl_sent;
-    case FIELD_EQSL_RCVD:     return g_state.eqsl_rcvd;
-    case FIELD_QRZ_LOG_ID:    return g_state.qrz_log_id;
-    case FIELD_QRZ_BOOK_ID:   return g_state.qrz_book_id;
-    case FIELD_SNAPSHOT_STATION_CALLSIGN:return g_state.snapshot_station_callsign;
-    case FIELD_SNAPSHOT_OPERATOR_CALLSIGN:return g_state.snapshot_operator_callsign;
-    case FIELD_SNAPSHOT_PROFILE:return g_state.snapshot_profile;
-    case FIELD_SNAPSHOT_OPERATOR_NAME:return g_state.snapshot_operator_name;
-    case FIELD_SNAPSHOT_GRID:return g_state.snapshot_grid;
-    case FIELD_SNAPSHOT_COUNTRY:return g_state.snapshot_country;
-    case FIELD_SNAPSHOT_STATE:return g_state.snapshot_state;
-    case FIELD_SNAPSHOT_COUNTY:return g_state.snapshot_county;
-    case FIELD_SNAPSHOT_ARRL_SECTION:return g_state.snapshot_arrl_section;
-    case FIELD_SNAPSHOT_DXCC:return g_state.snapshot_dxcc;
-    case FIELD_SNAPSHOT_CQ_ZONE:return g_state.snapshot_cq_zone;
-    case FIELD_SNAPSHOT_ITU_ZONE:return g_state.snapshot_itu_zone;
-    case FIELD_SNAPSHOT_LATITUDE:return g_state.snapshot_latitude;
-    case FIELD_SNAPSHOT_LONGITUDE:return g_state.snapshot_longitude;
-    case FIELD_CW_RX_WPM:     return g_state.cw_rx_wpm;
-    case FIELD_CW_TRANSCRIPT: return g_state.cw_transcript;
-    case FIELD_LOCAL_ID:      return g_state.metadata_local_id;
-    case FIELD_SYNC_STATUS:   return g_state.sync_status;
-    case FIELD_CREATED_AT:    return g_state.created_at;
-    case FIELD_UPDATED_AT:    return g_state.updated_at;
-    case FIELD_EXTRA_FIELDS:  return g_state.extra_fields;
+    case FIELD_CALLSIGN:      return state->callsign;
+    case FIELD_STATION_CALLSIGN:return state->station_callsign;
+    case FIELD_RST_SENT:      return state->rst_sent;
+    case FIELD_RST_RCVD:      return state->rst_rcvd;
+    case FIELD_COMMENT:       return state->comment;
+    case FIELD_NOTES:         return state->notes;
+    case FIELD_FREQ:          return state->freq_mhz;
+    case FIELD_DATE:          return state->date;
+    case FIELD_TIME:          return state->time_str;
+    case FIELD_TIME_OFF:      return state->time_off;
+    case FIELD_QTH:           return state->qth;
+    case FIELD_WORKED_OPERATOR_CALLSIGN:return state->worked_operator_callsign;
+    case FIELD_WORKED_NAME:   return state->worked_name;
+    case FIELD_WORKED_GRID:   return state->worked_grid;
+    case FIELD_WORKED_COUNTRY:return state->worked_country;
+    case FIELD_WORKED_DXCC:   return state->worked_dxcc;
+    case FIELD_WORKED_CQ_ZONE:return state->worked_cq_zone;
+    case FIELD_WORKED_ITU_ZONE:return state->worked_itu_zone;
+    case FIELD_WORKED_CONTINENT:return state->worked_continent;
+    case FIELD_TX_POWER:      return state->tx_power;
+    case FIELD_SUBMODE:       return state->submode;
+    case FIELD_CONTEST_ID:    return state->contest_id;
+    case FIELD_SERIAL_SENT:   return state->serial_sent;
+    case FIELD_SERIAL_RCVD:   return state->serial_rcvd;
+    case FIELD_EXCHANGE_SENT: return state->exchange_sent;
+    case FIELD_EXCHANGE_RCVD: return state->exchange_rcvd;
+    case FIELD_PROP_MODE:     return state->prop_mode;
+    case FIELD_SAT_NAME:      return state->sat_name;
+    case FIELD_SAT_MODE:      return state->sat_mode;
+    case FIELD_IOTA:          return state->iota;
+    case FIELD_ARRL_SECTION:  return state->arrl_section;
+    case FIELD_WORKED_STATE:  return state->worked_state;
+    case FIELD_WORKED_COUNTY: return state->worked_county;
+    case FIELD_SKCC:          return state->skcc;
+    case FIELD_QSL_SENT_STATUS:return state->qsl_sent_status;
+    case FIELD_QSL_SENT_DATE: return state->qsl_sent_date;
+    case FIELD_QSL_RCVD_STATUS:return state->qsl_rcvd_status;
+    case FIELD_QSL_RCVD_DATE: return state->qsl_rcvd_date;
+    case FIELD_LOTW_SENT:     return state->lotw_sent;
+    case FIELD_LOTW_RCVD:     return state->lotw_rcvd;
+    case FIELD_EQSL_SENT:     return state->eqsl_sent;
+    case FIELD_EQSL_RCVD:     return state->eqsl_rcvd;
+    case FIELD_QRZ_LOG_ID:    return state->qrz_log_id;
+    case FIELD_QRZ_BOOK_ID:   return state->qrz_book_id;
+    case FIELD_SNAPSHOT_STATION_CALLSIGN:return state->snapshot_station_callsign;
+    case FIELD_SNAPSHOT_OPERATOR_CALLSIGN:return state->snapshot_operator_callsign;
+    case FIELD_SNAPSHOT_PROFILE:return state->snapshot_profile;
+    case FIELD_SNAPSHOT_OPERATOR_NAME:return state->snapshot_operator_name;
+    case FIELD_SNAPSHOT_GRID:return state->snapshot_grid;
+    case FIELD_SNAPSHOT_COUNTRY:return state->snapshot_country;
+    case FIELD_SNAPSHOT_STATE:return state->snapshot_state;
+    case FIELD_SNAPSHOT_COUNTY:return state->snapshot_county;
+    case FIELD_SNAPSHOT_ARRL_SECTION:return state->snapshot_arrl_section;
+    case FIELD_SNAPSHOT_DXCC:return state->snapshot_dxcc;
+    case FIELD_SNAPSHOT_CQ_ZONE:return state->snapshot_cq_zone;
+    case FIELD_SNAPSHOT_ITU_ZONE:return state->snapshot_itu_zone;
+    case FIELD_SNAPSHOT_LATITUDE:return state->snapshot_latitude;
+    case FIELD_SNAPSHOT_LONGITUDE:return state->snapshot_longitude;
+    case FIELD_CW_RX_WPM:     return state->cw_rx_wpm;
+    case FIELD_CW_TRANSCRIPT: return state->cw_transcript;
+    case FIELD_LOCAL_ID:      return state->metadata_local_id;
+    case FIELD_SYNC_STATUS:   return state->sync_status;
+    case FIELD_CREATED_AT:    return state->created_at;
+    case FIELD_UPDATED_AT:    return state->updated_at;
+    case FIELD_EXTRA_FIELDS:  return state->extra_fields;
     default: return NULL; /* band/mode are cycle selectors, FIELD_COUNT sentinel */
     }
+}
+
+
+static char *FieldBuffer(enum Field f)
+{
+    return FieldBufferForState(&g_state, f);
 }
 
 static int FieldMaxLen(enum Field f)
@@ -1571,6 +1579,60 @@ typedef struct {
     int mode_idx;
 } LogQsoResultMsg;
 
+static int FormMatchesSubmitted(AppState *submitted)
+{
+    if (g_state.band_idx != submitted->band_idx ||
+        g_state.mode_idx != submitted->mode_idx ||
+        g_state.qso_timer_active != submitted->qso_timer_active ||
+        g_state.qso_started_at != submitted->qso_started_at ||
+        g_state.lookup_generation != submitted->lookup_generation ||
+        strcmp(g_state.editing_local_id, submitted->editing_local_id) != 0)
+        return 0;
+
+    for (int i = 0; i < FIELD_COUNT; i++) {
+        const char *current = FieldBufferForState(&g_state, (enum Field)i);
+        const char *original = FieldBufferForState(submitted, (enum Field)i);
+        if (current && original && strcmp(current, original) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+static void ApplyLogQsoResult(LogQsoResultMsg *res)
+{
+    if (res) {
+        if (res->success) {
+            if (res->is_update) {
+                SetStatus("QSO updated", 0);
+            } else {
+                char status_msg[128];
+                snprintf(status_msg, sizeof(status_msg), "Logged %s on %s %s",
+                         res->callsign, BANDS[res->band_idx], MODES[res->mode_idx]);
+                SetStatus(status_msg, 0);
+            }
+        } else {
+            SetStatus(res->is_update ? "Failed to update QSO" : "Failed to log QSO", 1);
+        }
+    } else {
+        SetStatus("Failed to log QSO", 1);
+    }
+    if (res && res->success && FormMatchesSubmitted(&g_submitted_form))
+        ClearForm();
+}
+
+#ifdef QSORIPPER_WIN32_TESTING
+void qsr_test_capture_submitted_form(void) { g_submitted_form = g_state; g_state.log_in_progress = 1; }
+const char *qsr_test_get_callsign(void) { return g_state.callsign; }
+void qsr_test_complete_log(int success)
+{
+    LogQsoResultMsg result;
+    memset(&result, 0, sizeof(result));
+    result.success = success;
+    ApplyLogQsoResult(&result);
+    g_state.log_in_progress = 0;
+}
+#endif
+
 static unsigned __stdcall LogQsoThread(void *param)
 {
     LogQsoThreadArg *arg = (LogQsoThreadArg *)param;
@@ -1633,6 +1695,7 @@ static void LogQso(void)
 
         arg->hwnd = g_state.hwnd;
         arg->is_update = is_update;
+        g_submitted_form = g_state;
         arg->band_idx = g_state.band_idx;
         arg->mode_idx = g_state.mode_idx;
         safe_strcpy(arg->callsign, sizeof(arg->callsign), g_state.callsign);
@@ -1645,6 +1708,7 @@ static void LogQso(void)
         }
 
         g_state.log_in_progress = 1;
+        SetStatus("Saving QSO...", 0);
         HANDLE h = (HANDLE)_beginthreadex(NULL, 0, LogQsoThread, arg, 0, NULL);
         if (h) {
             CloseHandle(h);
@@ -1723,6 +1787,7 @@ static void LogQso(void)
             free(out);
         } else {
             SetStatus(is_update ? "Failed to update QSO" : "Failed to log QSO", 1);
+            return;
         }
     }
 
@@ -1894,6 +1959,7 @@ static void ApplyLookupResult(LookupResultMsg *res)
         free(res);
         return;
     }
+    int submitted_unchanged = g_state.log_in_progress && FormMatchesSubmitted(&g_submitted_form);
     if (_stricmp(res->callsign, g_state.callsign) == 0) {
         if (res->has_data) {
             safe_strcpy(g_state.lookup_name, sizeof(g_state.lookup_name), res->name);
@@ -1927,6 +1993,7 @@ static void ApplyLookupResult(LookupResultMsg *res)
         safe_strcpy(g_state.last_looked_up, sizeof(g_state.last_looked_up), res->callsign);
     }
     g_state.lookup_in_progress = 0;
+    if (submitted_unchanged) g_submitted_form = g_state;
     free(res);
 }
 
@@ -2055,6 +2122,7 @@ static unsigned __stdcall RigPollThread(void *param)
 static void ApplyRigPollResult(const RigPollResult *res)
 {
     if (!res) return;
+    int submitted_unchanged = g_state.log_in_progress && FormMatchesSubmitted(&g_submitted_form);
     if (g_state.rig_enabled) {
         g_state.rig_connected = res->connected;
         if (res->connected) {
@@ -2082,6 +2150,7 @@ static void ApplyRigPollResult(const RigPollResult *res)
                 safe_strcpy(g_state.freq_mhz, sizeof(g_state.freq_mhz), res->freq_display);
         }
     }
+    if (submitted_unchanged) g_submitted_form = g_state;
 }
 
 /* ── FFI integration: Fetch space weather ──────────────────────────────── */
@@ -4332,24 +4401,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     {
         LogQsoResultMsg *res = (LogQsoResultMsg *)lParam;
         g_state.log_in_progress = 0;
-        if (res) {
-            if (res->success) {
-                if (res->is_update) {
-                    SetStatus("QSO updated", 0);
-                } else {
-                    char status_msg[128];
-                    snprintf(status_msg, sizeof(status_msg), "Logged %s on %s %s",
-                             res->callsign, BANDS[res->band_idx], MODES[res->mode_idx]);
-                    SetStatus(status_msg, 0);
-                }
-            } else {
-                SetStatus(res->is_update ? "Failed to update QSO" : "Failed to log QSO", 1);
-            }
-            free(res);
-        } else {
-            SetStatus("Failed to log QSO", 1);
-        }
-        ClearForm();
+        ApplyLogQsoResult(res);
+        free(res);
         RefreshQsoList();
         InvalidateRect(hwnd, NULL, FALSE);
         break;

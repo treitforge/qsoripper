@@ -350,91 +350,10 @@ pub(crate) async fn update_qso(
     form: &LogForm,
     lookup: LookupEnrichment,
     base: Option<QsoRecord>,
+    initial_form: Option<&LogForm>,
 ) -> anyhow::Result<()> {
     let mut client = LogbookServiceClient::new(channel);
-
-    let band: Band = BANDS
-        .get(form.band_idx)
-        .and_then(|s| band_from_adif(s))
-        .unwrap_or(Band::Unspecified);
-
-    let mode_str = MODES.get(form.mode_idx).copied().unwrap_or("SSB");
-    let (mode, submode) = resolve_mode(mode_str);
-
-    let utc_timestamp = parse_timestamp(&form.date, &form.time).ok();
-    let utc_end_timestamp = if form.time_off.is_empty() {
-        None
-    } else {
-        parse_timestamp(&form.date, &form.time_off).ok()
-    };
-    let frequency_hz = parse_frequency_mhz(&form.frequency_mhz);
-
-    let (lookup_grid, lookup_country, lookup_cq_zone, lookup_dxcc) =
-        lookup.unwrap_or((None, None, None, None));
-
-    // Start from the original record to preserve non-form fields, then overlay
-    // every field that the edit form controls.
-    let mut qso = base.unwrap_or_default();
-    qso.local_id = local_id.to_string();
-    qso.worked_callsign = form.callsign.to_uppercase();
-    qso.station_callsign = form.station_callsign.to_uppercase();
-    qso.band = i32::from(band);
-    qso.mode = i32::from(mode);
-    qso.utc_timestamp = utc_timestamp;
-    qso.utc_end_timestamp = utc_end_timestamp;
-    qso.frequency_hz = frequency_hz;
-    qso.frequency_rx_hz = form.rig_frequency_rx_hz;
-    qso.band_rx = form
-        .rig_band_rx
-        .as_deref()
-        .and_then(band_from_adif)
-        .map(i32::from)
-        .unwrap_or_default();
-    qso.submode = if form.submode_override.is_empty() {
-        submode.map(str::to_string)
-    } else {
-        Some(form.submode_override.clone())
-    };
-    qso.rst_sent = parse_rst(&form.rst_sent);
-    qso.rst_received = parse_rst(&form.rst_rcvd);
-    qso.comment = opt_string(&form.comment);
-    qso.notes = opt_string(&form.notes);
-    qso.tx_power = opt_string(&form.tx_power);
-    qso.qsl_sent_status = i32::from(parse_qsl_status(&form.qsl_sent_status)?);
-    qso.qsl_received_status = i32::from(parse_qsl_status(&form.qsl_received_status)?);
-    qso.lotw_sent = parse_optional_bool(&form.lotw_sent)?;
-    qso.lotw_received = parse_optional_bool(&form.lotw_received)?;
-    qso.eqsl_sent = parse_optional_bool(&form.eqsl_sent)?;
-    qso.eqsl_received = parse_optional_bool(&form.eqsl_received)?;
-    qso.qsl_sent_date = parse_optional_date(&form.qsl_sent_date)?;
-    qso.qsl_received_date = parse_optional_date(&form.qsl_received_date)?;
-    qso.qrz_logid = opt_string(&form.qrz_log_id);
-    qso.qrz_bookid = opt_string(&form.qrz_book_id);
-    qso.contest_id = opt_string(&form.contest_id);
-    qso.serial_sent = opt_string(&form.serial_sent);
-    qso.serial_received = opt_string(&form.serial_rcvd);
-    qso.exchange_sent = opt_string(&form.exchange_sent);
-    qso.exchange_received = opt_string(&form.exchange_rcvd);
-    qso.worked_grid = opt_string(&form.worked_grid).or(lookup_grid);
-    qso.worked_country = opt_string(&form.worked_country).or(lookup_country);
-    qso.worked_cq_zone = opt_u32(&form.worked_cq_zone).or(lookup_cq_zone);
-    qso.worked_dxcc = opt_u32(&form.worked_dxcc).or(lookup_dxcc);
-    qso.worked_itu_zone = opt_u32(&form.worked_itu_zone);
-    qso.worked_continent = opt_string(&form.worked_continent);
-    qso.worked_operator_callsign = opt_string(&form.worked_operator_callsign.to_uppercase());
-    qso.worked_operator_name = opt_string(&form.worked_name);
-    qso.worked_iota = opt_string(&form.iota);
-    qso.worked_arrl_section = opt_string(&form.arrl_section);
-    qso.worked_state = opt_string(&form.worked_state);
-    qso.worked_county = opt_string(&form.worked_county);
-    qso.skcc = opt_string(&form.skcc);
-    qso.prop_mode = opt_string(&form.prop_mode);
-    qso.sat_name = opt_string(&form.sat_name);
-    qso.sat_mode = opt_string(&form.sat_mode);
-    qso.station_snapshot = station_snapshot_from_form(form)?;
-    qso.extra_fields = parse_extra_fields(&form.extra_fields)?;
-    qso.cw_decode_rx_wpm = opt_u32(&form.cw_decode_rx_wpm);
-    qso.cw_decode_transcript = opt_string(&form.cw_decode_transcript);
+    let qso = build_updated_qso(local_id, form, lookup, base, initial_form)?;
 
     client
         .update_qso(UpdateQsoRequest {
@@ -446,6 +365,225 @@ pub(crate) async fn update_qso(
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "the field mapping belongs together")]
+fn build_updated_qso(
+    local_id: &str,
+    form: &LogForm,
+    lookup: LookupEnrichment,
+    base: Option<QsoRecord>,
+    initial_form: Option<&LogForm>,
+) -> anyhow::Result<QsoRecord> {
+    macro_rules! changed {
+        ($field:ident) => {
+            initial_form.is_none_or(|initial| initial.$field != form.$field)
+        };
+    }
+    let band: Band = BANDS
+        .get(form.band_idx)
+        .and_then(|s| band_from_adif(s))
+        .unwrap_or(Band::Unspecified);
+
+    let mode_str = MODES.get(form.mode_idx).copied().unwrap_or("SSB");
+    let (mode, submode) = resolve_mode(mode_str);
+
+    let (lookup_grid, lookup_country, lookup_cq_zone, lookup_dxcc) =
+        lookup.unwrap_or((None, None, None, None));
+
+    // Preserve fields that the operator did not change.
+    let mut qso = base.unwrap_or_default();
+    qso.local_id = local_id.to_string();
+    if changed!(callsign) {
+        qso.worked_callsign = form.callsign.to_uppercase();
+    }
+    if changed!(station_callsign) {
+        qso.station_callsign = form.station_callsign.to_uppercase();
+    }
+    if changed!(band_idx) {
+        qso.band = i32::from(band);
+    }
+    if changed!(mode_idx) {
+        qso.mode = i32::from(mode);
+    }
+    if changed!(date) || changed!(time) {
+        qso.utc_timestamp = Some(parse_timestamp(&form.date, &form.time)?);
+    }
+    if changed!(time_off) {
+        qso.utc_end_timestamp = if form.time_off.trim().is_empty() {
+            None
+        } else {
+            Some(parse_timestamp(&form.date, &form.time_off).context("invalid end time")?)
+        };
+    }
+    if changed!(frequency_mhz) {
+        qso.frequency_hz = if form.frequency_mhz.trim().is_empty() {
+            None
+        } else {
+            Some(
+                parse_frequency_mhz(&form.frequency_mhz)
+                    .filter(|hz| *hz > 0)
+                    .context("invalid frequency")?,
+            )
+        };
+    }
+    if changed!(rig_frequency_rx_hz) {
+        qso.frequency_rx_hz = form.rig_frequency_rx_hz;
+    }
+    if changed!(rig_band_rx) {
+        qso.band_rx = form
+            .rig_band_rx
+            .as_deref()
+            .and_then(band_from_adif)
+            .map(i32::from)
+            .unwrap_or_default();
+    }
+    if changed!(mode_idx) || changed!(submode_override) {
+        qso.submode = if form.submode_override.is_empty()
+            || (changed!(mode_idx) && !changed!(submode_override))
+        {
+            submode.map(str::to_string)
+        } else {
+            Some(form.submode_override.clone())
+        };
+    }
+    if changed!(rst_sent) {
+        qso.rst_sent = parse_rst(&form.rst_sent);
+    }
+    if changed!(rst_rcvd) {
+        qso.rst_received = parse_rst(&form.rst_rcvd);
+    }
+    if changed!(comment) {
+        qso.comment = opt_string(&form.comment);
+    }
+    if changed!(notes) {
+        qso.notes = opt_string(&form.notes);
+    }
+    if changed!(tx_power) {
+        qso.tx_power = opt_string(&form.tx_power);
+    }
+    if changed!(qsl_sent_status) {
+        qso.qsl_sent_status = i32::from(parse_qsl_status(&form.qsl_sent_status)?);
+    }
+    if changed!(qsl_received_status) {
+        qso.qsl_received_status = i32::from(parse_qsl_status(&form.qsl_received_status)?);
+    }
+    if changed!(lotw_sent) {
+        qso.lotw_sent = parse_optional_bool(&form.lotw_sent)?;
+    }
+    if changed!(lotw_received) {
+        qso.lotw_received = parse_optional_bool(&form.lotw_received)?;
+    }
+    if changed!(eqsl_sent) {
+        qso.eqsl_sent = parse_optional_bool(&form.eqsl_sent)?;
+    }
+    if changed!(eqsl_received) {
+        qso.eqsl_received = parse_optional_bool(&form.eqsl_received)?;
+    }
+    if changed!(qsl_sent_date) {
+        qso.qsl_sent_date = parse_optional_date(&form.qsl_sent_date)?;
+    }
+    if changed!(qsl_received_date) {
+        qso.qsl_received_date = parse_optional_date(&form.qsl_received_date)?;
+    }
+    if changed!(qrz_log_id) {
+        qso.qrz_logid = opt_string(&form.qrz_log_id);
+    }
+    if changed!(qrz_book_id) {
+        qso.qrz_bookid = opt_string(&form.qrz_book_id);
+    }
+    if changed!(contest_id) {
+        qso.contest_id = opt_string(&form.contest_id);
+    }
+    if changed!(serial_sent) {
+        qso.serial_sent = opt_string(&form.serial_sent);
+    }
+    if changed!(serial_rcvd) {
+        qso.serial_received = opt_string(&form.serial_rcvd);
+    }
+    if changed!(exchange_sent) {
+        qso.exchange_sent = opt_string(&form.exchange_sent);
+    }
+    if changed!(exchange_rcvd) {
+        qso.exchange_received = opt_string(&form.exchange_rcvd);
+    }
+    if changed!(worked_grid) {
+        qso.worked_grid = opt_string(&form.worked_grid)
+            .or_else(|| initial_form.is_none().then_some(lookup_grid).flatten());
+    }
+    if changed!(worked_country) {
+        qso.worked_country = opt_string(&form.worked_country)
+            .or_else(|| initial_form.is_none().then_some(lookup_country).flatten());
+    }
+    if changed!(worked_cq_zone) {
+        qso.worked_cq_zone = opt_u32(&form.worked_cq_zone)
+            .or_else(|| initial_form.is_none().then_some(lookup_cq_zone).flatten());
+    }
+    if changed!(worked_dxcc) {
+        qso.worked_dxcc = opt_u32(&form.worked_dxcc)
+            .or_else(|| initial_form.is_none().then_some(lookup_dxcc).flatten());
+    }
+    if changed!(worked_itu_zone) {
+        qso.worked_itu_zone = opt_u32(&form.worked_itu_zone);
+    }
+    if changed!(worked_continent) {
+        qso.worked_continent = opt_string(&form.worked_continent);
+    }
+    if changed!(worked_operator_callsign) {
+        qso.worked_operator_callsign = opt_string(&form.worked_operator_callsign.to_uppercase());
+    }
+    if changed!(worked_name) {
+        qso.worked_operator_name = opt_string(&form.worked_name);
+    }
+    if changed!(iota) {
+        qso.worked_iota = opt_string(&form.iota);
+    }
+    if changed!(arrl_section) {
+        qso.worked_arrl_section = opt_string(&form.arrl_section);
+    }
+    if changed!(worked_state) {
+        qso.worked_state = opt_string(&form.worked_state);
+    }
+    if changed!(worked_county) {
+        qso.worked_county = opt_string(&form.worked_county);
+    }
+    if changed!(skcc) {
+        qso.skcc = opt_string(&form.skcc);
+    }
+    if changed!(prop_mode) {
+        qso.prop_mode = opt_string(&form.prop_mode);
+    }
+    if changed!(sat_name) {
+        qso.sat_name = opt_string(&form.sat_name);
+    }
+    if changed!(sat_mode) {
+        qso.sat_mode = opt_string(&form.sat_mode);
+    }
+    if changed!(snapshot_profile_name)
+        || changed!(snapshot_station_callsign)
+        || changed!(snapshot_operator_callsign)
+        || changed!(snapshot_operator_name)
+        || changed!(snapshot_grid)
+        || changed!(snapshot_country)
+        || changed!(snapshot_state)
+        || changed!(snapshot_county)
+        || changed!(snapshot_arrl_section)
+        || changed!(snapshot_dxcc)
+        || changed!(snapshot_cq_zone)
+        || changed!(snapshot_itu_zone)
+        || changed!(snapshot_latitude)
+        || changed!(snapshot_longitude)
+    {
+        qso.station_snapshot = station_snapshot_from_form(form)?;
+    }
+    apply_extra_fields(&mut qso, &form.extra_fields)?;
+    if changed!(cw_decode_rx_wpm) {
+        qso.cw_decode_rx_wpm = opt_u32(&form.cw_decode_rx_wpm);
+    }
+    if changed!(cw_decode_transcript) {
+        qso.cw_decode_transcript = opt_string(&form.cw_decode_transcript);
+    }
+
+    Ok(qso)
+}
 /// Delete a QSO by its local ID.
 pub(crate) async fn delete_qso(channel: Channel, local_id: &str) -> anyhow::Result<()> {
     let mut client = LogbookServiceClient::new(channel);
@@ -640,6 +778,13 @@ fn parse_extra_fields(text: &str) -> anyhow::Result<HashMap<String, String>> {
     Ok(fields)
 }
 
+fn apply_extra_fields(qso: &mut QsoRecord, text: &str) -> anyhow::Result<()> {
+    if text != format_extra_fields(&qso.extra_fields) {
+        qso.extra_fields = parse_extra_fields(text)?;
+    }
+    Ok(())
+}
+
 fn station_snapshot_from_form(form: &LogForm) -> anyhow::Result<Option<StationSnapshot>> {
     let has_snapshot = [
         form.snapshot_profile_name.as_str(),
@@ -734,6 +879,122 @@ fn resolve_mode(mode_str: &str) -> (Mode, Option<&'static str>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_edit_preserves_timestamp_precision_and_structured_reports() {
+        let mut start = parse_timestamp("2026-11-28", "23:59").unwrap();
+        start.seconds += 37;
+        let mut end = parse_timestamp("2026-11-29", "00:02").unwrap();
+        end.seconds += 49;
+        let base = QsoRecord {
+            utc_timestamp: Some(start),
+            utc_end_timestamp: Some(end),
+            rst_sent: Some(RstReport {
+                readability: Some(5),
+                strength: Some(9),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut form = LogForm::new();
+        form.date = "2026-11-28".into();
+        form.time = "23:59".into();
+        form.time_off = "00:02".into();
+        form.rst_sent.clear();
+        form.comment = "updated".into();
+
+        let result = build_updated_qso("id", &form, None, Some(base.clone()), Some(&form)).unwrap();
+
+        assert_eq!(result.utc_timestamp, Some(start));
+        assert_eq!(result.utc_end_timestamp, Some(end));
+        assert_eq!(result.rst_sent, base.rst_sent);
+    }
+
+    #[test]
+    fn unchanged_unsupported_band_and_mode_are_not_replaced() {
+        let base = QsoRecord {
+            band: Band::Band23cm.into(),
+            mode: Mode::Mfsk.into(),
+            submode: Some("FT4".into()),
+            ..Default::default()
+        };
+        let mut initial = LogForm::new();
+        initial.submode_override = "FT4".into();
+        let mut edited = initial.clone();
+        edited.comment = "updated".into();
+
+        let result = build_updated_qso("id", &edited, None, Some(base), Some(&initial)).unwrap();
+
+        assert_eq!(result.band, i32::from(Band::Band23cm));
+        assert_eq!(result.mode, i32::from(Mode::Mfsk));
+        assert_eq!(result.submode.as_deref(), Some("FT4"));
+        assert_eq!(result.comment.as_deref(), Some("updated"));
+    }
+
+    #[test]
+    fn changed_mode_replaces_the_old_submode() {
+        let base = QsoRecord {
+            mode: Mode::Mfsk.into(),
+            submode: Some("FT4".into()),
+            ..Default::default()
+        };
+        let mut initial = LogForm::new();
+        initial.submode_override = "FT4".into();
+        let mut edited = initial.clone();
+        edited.mode_idx = MODES.iter().position(|mode| *mode == "CW").unwrap();
+
+        let result = build_updated_qso("id", &edited, None, Some(base), Some(&initial)).unwrap();
+
+        assert_eq!(result.mode, i32::from(Mode::Cw));
+        assert_eq!(result.submode, None);
+    }
+
+    #[test]
+    fn invalid_changed_end_time_does_not_clear_the_original() {
+        let mut initial = LogForm::new();
+        initial.time_off = "12:30".into();
+        let mut edited = initial.clone();
+        edited.time_off = "invalid".into();
+
+        assert!(build_updated_qso(
+            "id",
+            &edited,
+            None,
+            Some(QsoRecord::default()),
+            Some(&initial)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn invalid_changed_frequency_does_not_clear_the_original() {
+        let initial = LogForm::new();
+        let mut edited = initial.clone();
+        edited.frequency_mhz = "invalid".into();
+
+        assert!(build_updated_qso(
+            "id",
+            &edited,
+            None,
+            Some(QsoRecord::default()),
+            Some(&initial)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unchanged_extra_fields_preserve_original_values() {
+        for value in ["  hello  ", "hello\nworld", "hello\nOTHER=value"] {
+            let mut qso = QsoRecord::default();
+            qso.extra_fields.insert("APP_TEST".into(), value.into());
+            let text = format_extra_fields(&qso.extra_fields);
+
+            apply_extra_fields(&mut qso, &text).unwrap();
+
+            assert_eq!(qso.extra_fields.len(), 1);
+            assert_eq!(qso.extra_fields.get("APP_TEST").unwrap(), value);
+        }
+    }
 
     #[tokio::test]
     async fn create_channel_does_not_require_server_to_be_online() {

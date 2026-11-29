@@ -9,6 +9,33 @@ namespace QsoRipper.Gui.Tests;
 
 public sealed class FullQsoCardViewModelTests
 {
+    [Theory]
+    [InlineData("  hello  ")]
+    [InlineData("hello\nworld")]
+    [InlineData("hello\nOTHER=value")]
+    public async Task SavingUnrelatedEditPreservesExtraFieldValues(string value)
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "extra-fields",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        original.ExtraFields["APP_TEST"] = value;
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.Comment = "updated";
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastUpdatedQso);
+        Assert.Equal(value, engine.LastUpdatedQso.ExtraFields["APP_TEST"]);
+        Assert.Single(engine.LastUpdatedQso.ExtraFields);
+    }
+
     [Fact]
     public async Task SavingUnrelatedEditPreservesTimestampPrecision()
     {

@@ -52,6 +52,9 @@ void qsr_test_reset_state(void);
 void qsr_test_set_backend_ffi(struct QsrClient *client, fn_qsr_log_qso log_qso_fn, fn_qsr_update_qso update_qso_fn);
 void qsr_test_set_backend_ffi_get_delete_weather(struct QsrClient *client, fn_qsr_get_qso get_qso_fn, fn_qsr_delete_qso delete_qso_fn, fn_qsr_get_space_weather get_space_weather_fn);
 void qsr_test_set_form_basics(const char *callsign, const char *date, const char *time_str);
+void qsr_test_capture_submitted_form(void);
+void qsr_test_complete_log(int success);
+const char *qsr_test_get_callsign(void);
 void qsr_test_set_automatic_timestamp(const char *date, const char *time_str);
 const char *qsr_test_get_date_field(void);
 const char *qsr_test_get_time_field(void);
@@ -221,6 +224,55 @@ static int test_legacy_two_digit_radio_frequency_tail_still_parses(void)
         return fail("Legacy two-digit radio frequency tail did not parse as tens of Hz");
     }
     return 0;
+}
+
+static int test_failed_save_preserves_form(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1FIRST", "2026-01-02", "03:04");
+    qsr_test_capture_submitted_form();
+    qsr_test_complete_log(0);
+    return strcmp(qsr_test_get_callsign(), "K1FIRST") == 0 ? 0 : fail("failed save cleared the draft");
+}
+
+static int test_completed_save_preserves_new_draft(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1FIRST", "2026-01-02", "03:04");
+    qsr_test_capture_submitted_form();
+    qsr_test_set_form_basics("K1NEXT", NULL, NULL);
+    qsr_test_complete_log(1);
+    return strcmp(qsr_test_get_callsign(), "K1NEXT") == 0 ? 0 : fail("save completion cleared a newer draft");
+}
+
+static int test_completed_save_clears_unchanged_form(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1FIRST", "2026-01-02", "03:04");
+    qsr_test_capture_submitted_form();
+    qsr_test_complete_log(1);
+    return qsr_test_get_callsign()[0] == 0 ? 0 : fail("successful save did not clear the saved draft");
+}
+
+static int test_lookup_during_save_does_not_keep_saved_form(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1FIRST", "2026-01-02", "03:04");
+    qsr_test_capture_submitted_form();
+    qsr_test_apply_lookup_result("K1FIRST", qsr_test_get_lookup_generation(), 1);
+    qsr_test_complete_log(1);
+    return qsr_test_get_callsign()[0] == 0 ? 0 : fail("lookup kept a saved draft open");
+}
+
+static int test_lookup_during_save_preserves_a_new_draft(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1FIRST", "2026-01-02", "03:04");
+    qsr_test_capture_submitted_form();
+    qsr_test_set_form_basics("K1NEXT", NULL, NULL);
+    qsr_test_apply_lookup_result("K1NEXT", qsr_test_get_lookup_generation(), 1);
+    qsr_test_complete_log(1);
+    return strcmp(qsr_test_get_callsign(), "K1NEXT") == 0 ? 0 : fail("lookup caused a new draft to be cleared");
 }
 
 static int test_issue_263_log_is_non_blocking(void)
@@ -665,6 +717,11 @@ static int test_win32_f2_loads_selected_qso_for_advanced_edit(void)
 int main(void)
 {
     int failures = 0;
+    if (test_failed_save_preserves_form() != 0) failures++;
+    if (test_completed_save_preserves_new_draft() != 0) failures++;
+    if (test_completed_save_clears_unchanged_form() != 0) failures++;
+    if (test_lookup_during_save_does_not_keep_saved_form() != 0) failures++;
+    if (test_lookup_during_save_preserves_a_new_draft() != 0) failures++;
     if (test_issue_262_utf8_conversion() != 0) failures++;
     if (test_issue_199_rig_tuning_updates_freq_field() != 0) failures++;
     if (test_freq_field_fits_vhf_radio_style_frequency() != 0) failures++;

@@ -185,10 +185,6 @@ async fn run<B: ratatui::backend::Backend>(
 }
 
 /// Dispatch a single [`AppEvent`] to the appropriate handler.
-#[expect(
-    clippy::too_many_lines,
-    reason = "top-level event dispatch; splitting would obscure the routing logic"
-)]
 fn handle_event_with_channel(
     app: &mut App,
     event: AppEvent,
@@ -215,37 +211,24 @@ fn handle_event_with_channel(
         }
         AppEvent::QsoLogged(local_id) => {
             app.set_status(format!("QSO logged: {local_id}"));
-            let band_idx = app.form.band_idx;
-            let mode_idx = app.form.mode_idx;
-            app.form = LogForm::new();
-            app.last_auto_rig_frequency_mhz = None;
-            app.last_auto_rig_tx_power = None;
-            app.form.band_idx = band_idx;
-            app.form.mode_idx = mode_idx;
-            app.form.on_band_change();
-            app.lookup_result = None;
-            app.reset_timer();
+            if pending_save_matches_form(app) {
+                reset_saved_form(app);
+            }
             refresh_recent_qsos(event_tx, channel);
         }
         AppEvent::QsoLogFailed(err) => {
+            app.pending_save = None;
             app.set_error(format!("Log failed: {err}"));
         }
         AppEvent::QsoUpdated(callsign) => {
             app.set_status(format!("QSO updated: {callsign}"));
-            let band_idx = app.form.band_idx;
-            let mode_idx = app.form.mode_idx;
-            app.form = LogForm::new();
-            app.last_auto_rig_frequency_mhz = None;
-            app.last_auto_rig_tx_power = None;
-            app.form.band_idx = band_idx;
-            app.form.mode_idx = mode_idx;
-            app.form.on_band_change();
-            app.lookup_result = None;
-            app.editing_local_id = None;
-            app.reset_timer();
+            if pending_save_matches_form(app) {
+                reset_saved_form(app);
+            }
             refresh_recent_qsos(event_tx, channel);
         }
         AppEvent::QsoUpdateFailed(err) => {
+            app.pending_save = None;
             app.set_error(format!("Update failed: {err}"));
         }
         AppEvent::QsoDeleted(local_id) => {
@@ -311,6 +294,31 @@ fn handle_event_with_channel(
     }
 }
 
+fn pending_save_matches_form(app: &mut App) -> bool {
+    app.pending_save
+        .take()
+        .is_some_and(|(_, editing_id, generation)| {
+            app.draft_generation == generation && app.editing_local_id == editing_id
+        })
+}
+
+fn reset_saved_form(app: &mut App) {
+    let band_idx = app.form.band_idx;
+    let mode_idx = app.form.mode_idx;
+    app.draft_generation = app.draft_generation.wrapping_add(1);
+    app.form = LogForm::new();
+    app.last_auto_rig_frequency_mhz = None;
+    app.last_auto_rig_tx_power = None;
+    app.form.band_idx = band_idx;
+    app.form.mode_idx = mode_idx;
+    app.form.on_band_change();
+    app.lookup_result = None;
+    app.editing_local_id = None;
+    app.editing_initial_form = None;
+    app.editing_source_record = None;
+    app.reset_timer();
+}
+
 #[cfg(test)]
 fn handle_event(
     app: &mut App,
@@ -342,6 +350,11 @@ fn apply_lookup_result(app: &mut App, result: Option<app::CallsignInfo>) {
         info.callsign.trim().eq_ignore_ascii_case(&current_call)
     });
     if !result_matches {
+        return;
+    }
+
+    if app.editing_local_id.is_some() {
+        app.lookup_result = result;
         return;
     }
 
@@ -381,11 +394,39 @@ fn apply_lookup_result(app: &mut App, result: Option<app::CallsignInfo>) {
 }
 
 /// Handle a key event in the current view.
+fn handle_key_with_channel(
+    app: &mut App,
+    key: crossterm::event::KeyEvent,
+    channel: &tonic::transport::Channel,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    lookup_tx: &watch::Sender<String>,
+    rig_enabled_tx: &watch::Sender<bool>,
+) {
+    let before = app.pending_save.as_ref().map(|_| {
+        (
+            app.form.clone(),
+            app.editing_local_id.clone(),
+            app.qso_timer_active,
+            app.qso_started_at,
+        )
+    });
+    handle_key_inner(app, key, channel, event_tx, lookup_tx, rig_enabled_tx);
+    if let Some((form, editing_id, timer_active, started_at)) = before {
+        if !app.form.has_same_values(&form)
+            || app.editing_local_id != editing_id
+            || app.qso_timer_active != timer_active
+            || app.qso_started_at != started_at
+        {
+            app.draft_generation = app.draft_generation.wrapping_add(1);
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "top-level key dispatch; splitting would obscure the routing logic"
 )]
-fn handle_key_with_channel(
+fn handle_key_inner(
     app: &mut App,
     key: crossterm::event::KeyEvent,
     channel: &tonic::transport::Channel,
@@ -508,11 +549,14 @@ fn handle_key_with_channel(
                 app.form.field_selected = false;
             }
             app::View::LogEntry => {
+                app.draft_generation = app.draft_generation.wrapping_add(1);
                 app.form = LogForm::new();
                 app.last_auto_rig_frequency_mhz = None;
                 app.last_auto_rig_tx_power = None;
                 app.lookup_result = None;
                 app.editing_local_id = None;
+                app.editing_initial_form = None;
+                app.editing_source_record = None;
                 app.reset_timer();
             }
             app::View::Help | app::View::ConfirmDeleteQso | app::View::ConfirmPurge => {}
@@ -990,6 +1034,7 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
     };
 
     let advanced_tab = app.form.advanced_tab;
+    app.draft_generation = app.draft_generation.wrapping_add(1);
     app.form = LogForm::new();
     app.last_auto_rig_frequency_mhz = None;
     app.last_auto_rig_tx_power = None;
@@ -1007,7 +1052,11 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
     app.form.rst_sent = qso.rst_sent.clone();
     app.form.rst_rcvd = qso.rst_rcvd.clone();
     app.form.time = qso.utc.clone();
-    app.form.worked_name = qso.name.clone().unwrap_or_default();
+    app.form.worked_name = qso
+        .source_record
+        .worked_operator_name
+        .clone()
+        .unwrap_or_default();
 
     let src = &qso.source_record;
     app.form.local_id = src.local_id.clone();
@@ -1140,6 +1189,8 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
     app.qso_list_focused = false;
     app.qso_selected = None;
     app.editing_local_id = Some(local_id.to_string());
+    app.editing_initial_form = Some(app.form.clone());
+    app.editing_source_record = Some(qso.source_record.clone());
     if matches!(app.view, app::View::Advanced) {
         app.view = app::View::LogEntry;
     }
@@ -1152,14 +1203,25 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
 /// When editing, the original `source_record` is passed along so that `update_qso`
 /// can preserve non-form fields (QSL status, metadata, extra ADIF overflow, etc.).
 fn spawn_log_qso(
-    app: &App,
+    app: &mut App,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     channel: &tonic::transport::Channel,
 ) {
+    if app.pending_save.is_some() {
+        app.set_error("A QSO save is already in progress");
+        return;
+    }
+    app.pending_save = Some((
+        app.form.clone(),
+        app.editing_local_id.clone(),
+        app.draft_generation,
+    ));
+    app.status_message = None;
     let tx = event_tx.clone();
     let channel = channel.clone();
     let mut form_snap = app.form.clone();
     let editing_id = app.editing_local_id.clone();
+    let initial_form = app.editing_initial_form.clone();
     if editing_id.is_none() && app.qso_timer_active {
         form_snap.time_off = qsoripper_core::utc::format_minutes(time::OffsetDateTime::now_utc());
     }
@@ -1173,16 +1235,25 @@ fn spawn_log_qso(
     });
 
     // Capture the original QsoRecord for lossless round-trip during edits.
-    let base_record = editing_id.as_ref().and_then(|id| {
-        app.recent_qsos
-            .iter()
-            .find(|q| q.local_id == *id)
-            .map(|q| q.source_record.clone())
-    });
+    let base_record = app.editing_source_record.clone();
+    if editing_id.is_some() && (base_record.is_none() || initial_form.is_none()) {
+        app.pending_save = None;
+        app.set_error("The original QSO is unavailable; reload it before saving");
+        return;
+    }
 
     tokio::spawn(async move {
         if let Some(local_id) = editing_id {
-            match grpc::update_qso(channel, &local_id, &form_snap, lookup_snap, base_record).await {
+            match grpc::update_qso(
+                channel,
+                &local_id,
+                &form_snap,
+                lookup_snap,
+                base_record,
+                initial_form.as_ref(),
+            )
+            .await
+            {
                 Ok(()) => {
                     let callsign = form_snap.callsign.to_uppercase();
                     let _ = tx.send(AppEvent::QsoUpdated(callsign));
@@ -2227,6 +2298,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lookup_does_not_change_a_historical_qso_during_edit() {
+        let mut app = make_app();
+        app.form.callsign = "K7ABC".into();
+        app.editing_local_id = Some("existing".into());
+        let info = app::CallsignInfo {
+            callsign: "K7ABC".into(),
+            name: Some("Alice".into()),
+            qth: None,
+            grid: None,
+            country: None,
+            cq_zone: None,
+            dxcc: None,
+        };
+
+        apply_lookup_result(&mut app, Some(info));
+
+        assert!(app.form.worked_name.is_empty());
+        assert!(app.lookup_result.is_some());
+    }
+
+    #[tokio::test]
     async fn handle_event_lookup_result_populates_empty_qth() {
         use crate::app::CallsignInfo;
         let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
@@ -2421,12 +2513,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completing_a_new_save_preserves_a_newly_loaded_edit() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.callsign = "K1FIRST".to_string();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        spawn_log_qso(&mut app, &tx, &channel);
+
+        app.form.callsign = "K1EDIT".to_string();
+        app.editing_local_id = Some("existing-qso".to_string());
+        handle_event(
+            &mut app,
+            AppEvent::QsoLogged("new-qso".to_string()),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+
+        assert_eq!(app.form.callsign, "K1EDIT");
+        assert_eq!(app.editing_local_id.as_deref(), Some("existing-qso"));
+    }
+
+    #[tokio::test]
+    async fn background_lookup_does_not_keep_a_submitted_draft_open() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = make_app();
+        app.form.callsign = "K1FIRST".into();
+        spawn_log_qso(&mut app, &tx, &channel);
+        apply_lookup_result(
+            &mut app,
+            Some(app::CallsignInfo {
+                callsign: "K1FIRST".into(),
+                name: Some("Alice".into()),
+                qth: None,
+                grid: None,
+                country: None,
+                cq_zone: None,
+                dxcc: None,
+            }),
+        );
+
+        handle_event(
+            &mut app,
+            AppEvent::QsoLogged("q1".into()),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+
+        assert!(app.form.callsign.is_empty());
+    }
+
+    #[tokio::test]
+    async fn completion_preserves_input_typed_during_a_save() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = make_app();
+        app.form.callsign = "K1FIRST".into();
+        app.form.field_cursor = app.form.callsign.len();
+        spawn_log_qso(&mut app, &tx, &channel);
+
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('X')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_event(
+            &mut app,
+            AppEvent::QsoLogged("q1".into()),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+
+        assert_eq!(app.form.callsign, "K1FIRSTX");
+        assert!(app.pending_save.is_none());
+    }
+
+    #[tokio::test]
+    async fn repeated_save_is_rejected_while_first_is_pending() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = make_app();
+        app.form.callsign = "K1FIRST".to_string();
+
+        spawn_log_qso(&mut app, &tx, &channel);
+        spawn_log_qso(&mut app, &tx, &channel);
+
+        assert!(app.pending_save.is_some());
+        assert!(app.status_message.as_ref().unwrap().is_error);
+        assert_eq!(app.form.callsign, "K1FIRST");
+    }
+
+    #[tokio::test]
+    async fn save_completion_preserves_a_restarted_identical_draft() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = make_app();
+        app.form.callsign = "K1FIRST".to_string();
+        spawn_log_qso(&mut app, &tx, &channel);
+        app.draft_generation += 1;
+
+        handle_event(
+            &mut app,
+            AppEvent::QsoLogged("q1".into()),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+
+        assert_eq!(app.form.callsign, "K1FIRST");
+        assert!(app.pending_save.is_none());
+    }
+
+    #[tokio::test]
     async fn handle_event_qso_logged_resets_form() {
         let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
         let (lookup_tx, _lookup_rx) = make_watch();
         let (rig_tx, _rig_rx) = make_rig_watch();
         let mut app = make_app();
         app.form.callsign = "K7ABC".to_string();
+        app.pending_save = Some((app.form.clone(), None, app.draft_generation));
         handle_event(
             &mut app,
             AppEvent::QsoLogged("local-id-1".to_string()),
@@ -2447,6 +2670,11 @@ mod tests {
         let (rig_tx, _rig_rx) = make_rig_watch();
         let mut app = make_app();
         app.editing_local_id = Some("q1".to_string());
+        app.pending_save = Some((
+            app.form.clone(),
+            app.editing_local_id.clone(),
+            app.draft_generation,
+        ));
         handle_event(
             &mut app,
             AppEvent::QsoUpdated("K7ABC".to_string()),
@@ -2696,7 +2924,7 @@ mod tests {
         let (rig_tx, _rig_rx) = make_rig_watch();
         let mut app = make_app();
         app.form.date = "2020-01-02".to_string();
-        app.form.time = "03:04".to_string();
+        app.form.time = "99:99".to_string();
 
         handle_key(
             &mut app,
@@ -2709,7 +2937,7 @@ mod tests {
 
         assert_eq!(app.form.callsign, "K");
         assert_ne!(app.form.date, "2020-01-02");
-        assert_ne!(app.form.time, "03:04");
+        assert_ne!(app.form.time, "99:99");
     }
 
     #[tokio::test]
@@ -2720,7 +2948,7 @@ mod tests {
         let mut app = make_app();
         app.form.callsign = "OLD".to_string();
         app.form.date = "2020-01-02".to_string();
-        app.form.time = "03:04".to_string();
+        app.form.time = "99:99".to_string();
         app.form.field_selected = true;
 
         handle_key(
@@ -2734,7 +2962,7 @@ mod tests {
 
         assert_eq!(app.form.callsign, "K");
         assert_ne!(app.form.date, "2020-01-02");
-        assert_ne!(app.form.time, "03:04");
+        assert_ne!(app.form.time, "99:99");
     }
 
     #[tokio::test]

@@ -9,6 +9,54 @@ namespace QsoRipper.Gui.Tests;
 public sealed class QsoLoggerEnrichmentTests
 {
     [Fact]
+    public async Task LogCompletionPreservesInputEnteredWhileSaveIsPending()
+    {
+        var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+
+        var pending = logger.LogQsoCommand.ExecuteAsync(null);
+        logger.Callsign = "K1NEXT";
+        logger.Comment = "new draft";
+        engine.PendingLog.SetResult(new LogQsoResponse { LocalId = "first" });
+        await pending;
+
+        Assert.Equal("K1NEXT", logger.Callsign);
+        Assert.Equal("new draft", logger.Comment);
+        Assert.True(logger.IsLogEnabled);
+    }
+
+    [Fact]
+    public async Task LogCompletionPreservesRestartedIdenticalDraft()
+    {
+        var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var pending = logger.LogQsoCommand.ExecuteAsync(null);
+
+        logger.ClearCommand.Execute(null);
+        logger.Callsign = "K1FIRST";
+        engine.PendingLog.SetResult(new LogQsoResponse { LocalId = "first" });
+        await pending;
+
+        Assert.Equal("K1FIRST", logger.Callsign);
+    }
+
+    [Fact]
+    public async Task FailedSaveDoesNotEnableLoggingAnEmptyNextDraft()
+    {
+        var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var pending = logger.LogQsoCommand.ExecuteAsync(null);
+
+        logger.ClearCommand.Execute(null);
+        engine.PendingLog.SetException(new Grpc.Core.RpcException(
+            new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "Unavailable")));
+        await pending;
+
+        Assert.Empty(logger.Callsign);
+        Assert.False(logger.IsLogEnabled);
+    }
+
+    [Fact]
     public void EnrichFromLookupPopulatesAllAvailableFields()
     {
         var qso = new QsoRecord { WorkedCallsign = "N7DOE" };
@@ -431,6 +479,7 @@ public sealed class QsoLoggerEnrichmentTests
     private sealed class FakeEngineClient : IEngineClient
     {
         public QsoRecord? LastLoggedQso { get; private set; }
+        public TaskCompletionSource<LogQsoResponse>? PendingLog { get; set; }
 
         public Task<GetSetupWizardStateResponse> GetWizardStateAsync(CancellationToken ct = default) =>
             throw new NotImplementedException();
@@ -471,7 +520,7 @@ public sealed class QsoLoggerEnrichmentTests
         public Task<LogQsoResponse> LogQsoAsync(QsoRecord qso, bool syncToQrz = false, CancellationToken ct = default)
         {
             LastLoggedQso = qso.Clone();
-            return Task.FromResult(new LogQsoResponse { LocalId = "logged-qso" });
+            return PendingLog?.Task ?? Task.FromResult(new LogQsoResponse { LocalId = "logged-qso" });
         }
 
         public Task<GetRigSnapshotResponse> GetRigSnapshotAsync(CancellationToken ct = default) =>

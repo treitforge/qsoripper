@@ -1102,6 +1102,12 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private bool TryApplyExtraFields(QsoRecord qso, out string? error)
     {
         error = null;
+        if (_sourceQso is not null
+            && string.Equals(ExtraFieldsText, FormatExtraFields(_sourceQso.ExtraFields), StringComparison.Ordinal))
+        {
+            return true;
+        }
+
         qso.ExtraFields.Clear();
 
         if (string.IsNullOrWhiteSpace(ExtraFieldsText))

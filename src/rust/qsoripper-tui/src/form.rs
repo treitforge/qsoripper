@@ -352,7 +352,7 @@ const ADV_METADATA_FIELDS: &[Field] = &[
 ];
 
 /// State of the QSO entry form (basic + advanced fields).
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LogForm {
     /// Currently focused field.
     pub(crate) focused: Field,
@@ -514,6 +514,16 @@ impl Default for LogForm {
 }
 
 impl LogForm {
+    /// Compare the entered values without treating focus changes as edits.
+    pub(crate) fn has_same_values(&self, other: &Self) -> bool {
+        let mut current = self.clone();
+        current.focused = other.focused;
+        current.field_selected = other.field_selected;
+        current.field_cursor = other.field_cursor;
+        current.advanced_tab = other.advanced_tab;
+        current == *other
+    }
+
     /// Create a new form initialised with current UTC date/time and 20M/SSB defaults.
     pub(crate) fn new() -> Self {
         let now = OffsetDateTime::now_utc();

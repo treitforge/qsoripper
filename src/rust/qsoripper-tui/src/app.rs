@@ -208,6 +208,14 @@ pub(crate) struct App {
     pub(crate) qso_selected: Option<usize>,
     /// Local ID of the QSO currently being edited (`None` means a new QSO is being entered).
     pub(crate) editing_local_id: Option<String>,
+    /// Values initially shown when the current QSO was loaded for editing.
+    pub(crate) editing_initial_form: Option<LogForm>,
+    /// Original record for the current edit, independent of list refreshes.
+    pub(crate) editing_source_record: Option<QsoRecord>,
+    /// Snapshot of the one QSO save currently in progress.
+    pub(crate) pending_save: Option<(LogForm, Option<String>, u64)>,
+    /// Changes when an operator starts a different draft.
+    pub(crate) draft_generation: u64,
     /// Local ID of the QSO pending deletion (set when `ConfirmDeleteQso` view is active).
     pub(crate) delete_candidate_id: Option<String>,
     /// Search / filter text for the QSO list.
@@ -250,6 +258,10 @@ impl App {
             qso_list_focused: false,
             qso_selected: None,
             editing_local_id: None,
+            editing_initial_form: None,
+            editing_source_record: None,
+            pending_save: None,
+            draft_generation: 0,
             delete_candidate_id: None,
             search_text: String::new(),
             search_focused: false,

@@ -86,6 +86,11 @@ fn render_status_bar(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) 
             &msg.text,
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ))
+    } else if app.pending_save.is_some() {
+        Line::from(Span::styled(
+            "Saving QSO...",
+            Style::default().fg(Color::Yellow),
+        ))
     } else {
         Line::from(Span::styled("Ready", Style::default().fg(Color::DarkGray)))
     };

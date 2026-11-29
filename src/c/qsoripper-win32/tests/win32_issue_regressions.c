@@ -67,8 +67,14 @@ void qsr_test_set_focused_field(enum Field field);
 void qsr_test_set_rig_enabled(int enabled);
 void qsr_test_apply_rig_result(int connected, const char *freq_display, const char *freq_mhz, const char *band, const char *mode);
 const char *qsr_test_get_freq_field(void);
+const char *qsr_test_get_rst_sent(void);
+const char *qsr_test_get_worked_grid(void);
+void qsr_test_clear_lookup(void);
+void qsr_test_set_time_off(const char *value);
+const char *qsr_test_get_status(void);
 int qsr_test_freq_field_width_chars(void);
 unsigned long long qsr_test_parse_freq_hz(const char *freq);
+int qsr_test_frequency_is_valid(const char *freq);
 void qsr_test_invoke_log_qso(void);
 void qsr_test_invoke_load_selected_qso(void);
 void qsr_test_invoke_delete_selected_qso(void);
@@ -207,6 +213,79 @@ static int test_issue_199_rig_tuning_updates_freq_field(void)
     if (strcmp(qsr_test_get_freq_field(), "14.225.123") != 0) {
         return fail("Rig tuning did not refresh frequency field while callsign was populated");
     }
+    return 0;
+}
+
+static int test_rig_poll_preserves_manual_frequency_and_report(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_rig_enabled(1);
+    qsr_test_select_all_field(FIELD_FREQ);
+    qsr_test_insert_char(FIELD_FREQ, '7');
+    qsr_test_select_all_field(FIELD_RST_SENT);
+    qsr_test_insert_char(FIELD_RST_SENT, '4');
+    qsr_test_set_focused_field(FIELD_CALLSIGN);
+    qsr_test_apply_rig_result(1, "14.225.123", "14.225123", "20M", "SSB");
+    if (strcmp(qsr_test_get_freq_field(), "7") != 0) return fail("rig replaced manual frequency");
+    if (strcmp(qsr_test_get_rst_sent(), "4") != 0) return fail("rig replaced manual report");
+    return 0;
+}
+
+static int test_lookup_preserves_manual_grid(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+    qsr_test_select_all_field(FIELD_WORKED_GRID);
+    qsr_test_insert_char(FIELD_WORKED_GRID, 'X');
+    qsr_test_apply_lookup_result("K1ABC", qsr_test_get_lookup_generation(), 1);
+    if (strcmp(qsr_test_get_worked_grid(), "X") != 0) return fail("lookup replaced manual grid");
+    qsr_test_clear_lookup();
+    if (strcmp(qsr_test_get_worked_grid(), "X") != 0) return fail("callsign edit cleared manual grid");
+    return 0;
+}
+
+static int test_invalid_end_time_keeps_draft(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+    qsr_test_set_time_off("25:61");
+    qsr_test_invoke_log_qso();
+    if (strstr(qsr_test_get_status(), "Invalid end time") == NULL) return fail("invalid end time was not reported");
+    return 0;
+}
+
+static int test_invalid_frequency_keeps_draft(void)
+{
+    const char *invalid[] = {"bad", "14.2junk", "0", "-1", "14.999.9999"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        qsr_test_reset_state();
+        qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+        qsr_test_set_freq_field(invalid[i]);
+        qsr_test_invoke_log_qso();
+        if (strstr(qsr_test_get_status(), "Invalid frequency") == NULL)
+            return fail("invalid frequency was not reported");
+        if (strcmp(qsr_test_get_callsign(), "K1ABC") != 0)
+            return fail("invalid frequency cleared the draft");
+    }
+    return 0;
+}
+
+static int test_valid_frequency_forms_are_accepted(void)
+{
+    const char *valid[] = {"", "   ", "14.225", "14.225.123", "14.225.12", "146.520.000"};
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        if (!qsr_test_frequency_is_valid(valid[i])) return fail("valid frequency was rejected");
+    }
+    return 0;
+}
+
+static int test_engine_managed_field_rejects_edits(void)
+{
+    qsr_test_reset_state();
+    qsr_test_select_all_field(FIELD_SNAPSHOT_GRID);
+    qsr_test_insert_char(FIELD_SNAPSHOT_GRID, 'X');
+    if (strstr(qsr_test_get_status(), "managed by the engine") == NULL)
+        return fail("engine-managed field accepted input");
     return 0;
 }
 
@@ -724,6 +803,12 @@ int main(void)
     if (test_lookup_during_save_preserves_a_new_draft() != 0) failures++;
     if (test_issue_262_utf8_conversion() != 0) failures++;
     if (test_issue_199_rig_tuning_updates_freq_field() != 0) failures++;
+    if (test_rig_poll_preserves_manual_frequency_and_report() != 0) failures++;
+    if (test_lookup_preserves_manual_grid() != 0) failures++;
+    if (test_invalid_end_time_keeps_draft() != 0) failures++;
+    if (test_invalid_frequency_keeps_draft() != 0) failures++;
+    if (test_valid_frequency_forms_are_accepted() != 0) failures++;
+    if (test_engine_managed_field_rejects_edits() != 0) failures++;
     if (test_freq_field_fits_vhf_radio_style_frequency() != 0) failures++;
     if (test_legacy_two_digit_radio_frequency_tail_still_parses() != 0) failures++;
     if (test_issue_263_log_is_non_blocking() != 0) failures++;

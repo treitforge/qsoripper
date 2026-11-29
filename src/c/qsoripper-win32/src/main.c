@@ -17,6 +17,7 @@
 #include <string.h>
 #include <time.h>
 #include <stdint.h>
+#include <ctype.h>
 #include "qsoripper_ffi.h"
 #include "backend_ffi_gate.h"
 #include "json_parser.h"
@@ -313,6 +314,10 @@ typedef struct {
     char comment[256];
     char notes[256];
     char freq_mhz[16];
+    int frequency_manual;
+    int rst_sent_manual;
+    int rst_rcvd_manual;
+    int lookup_field_manual[FIELD_COUNT];
     char date[16];
     char time_str[16];
 
@@ -523,6 +528,8 @@ static void OnTimer(HWND hwnd);
 static void InitState(void);
 static void ClearForm(void);
 static void ApplyLookupResult(LookupResultMsg *res);
+static void ClearLookupDisplay(void);
+static int FieldIsEngineManaged(enum Field f);
 static void SetStatus(const char *msg, int is_error);
 static void LogQso(void);
 static void RefreshQsoList(void);
@@ -632,6 +639,33 @@ static double freq_parse_mhz(const char *s)
         return 0.0;
     }
     return atof(s);
+}
+
+/* The FFI accepts whole kHz, so a nonblank value must round to at least 1 kHz. */
+static int frequency_is_valid(const char *s)
+{
+    while (isspace((unsigned char)*s)) s++;
+    if (!*s) return 1;
+
+    int dots = 0;
+    int digits[3] = {0, 0, 0};
+    const char *p = s;
+    while (*p && !isspace((unsigned char)*p)) {
+        if (*p == '.') {
+            if (++dots > 2) return 0;
+        } else if (*p >= '0' && *p <= '9') {
+            digits[dots]++;
+        } else {
+            return 0;
+        }
+        p++;
+    }
+    while (isspace((unsigned char)*p)) p++;
+    if (*p || digits[0] + digits[1] + digits[2] == 0) return 0;
+    if (dots == 2 && (!digits[0] || !digits[1] || !digits[2] || digits[1] > 3 || digits[2] > 3)) return 0;
+
+    double mhz = freq_parse_mhz(s);
+    return mhz >= 0.0005 && mhz <= 1000000000.0;
 }
 
 /* ── CLI runner: execute `qr <args>` and capture stdout ────────────────── */
@@ -936,6 +970,12 @@ const char *qsr_test_get_freq_field(void)
     return g_state.freq_mhz;
 }
 
+const char *qsr_test_get_rst_sent(void) { return g_state.rst_sent; }
+const char *qsr_test_get_worked_grid(void) { return g_state.worked_grid; }
+void qsr_test_clear_lookup(void) { ClearLookupDisplay(); }
+void qsr_test_set_time_off(const char *value) { safe_strcpy(g_state.time_off, sizeof(g_state.time_off), value); }
+const char *qsr_test_get_status(void) { return g_state.status_text; }
+
 int qsr_test_freq_field_width_chars(void)
 {
     return FREQ_FIELD_WIDTH_CHARS;
@@ -945,6 +985,7 @@ unsigned long long qsr_test_parse_freq_hz(const char *freq)
 {
     return (unsigned long long)(freq_parse_mhz(freq) * 1000000.0 + 0.5);
 }
+int qsr_test_frequency_is_valid(const char *freq) { return frequency_is_valid(freq); }
 
 void qsr_test_invoke_log_qso(void)
 {
@@ -1362,6 +1403,7 @@ static void SetFocusField(enum Field f)
 {
     g_state.focused_field = f;
     g_state.field_all_selected = (f != FIELD_BAND && f != FIELD_MODE);
+    if (FieldIsEngineManaged(f)) SetStatus("Read-only: managed by the engine", 0);
 }
 
 /* ── Initialize application state ──────────────────────────────────────── */
@@ -1387,6 +1429,10 @@ static void InitState(void)
 
 static void ClearForm(void)
 {
+    g_state.frequency_manual = 0;
+    g_state.rst_sent_manual = 0;
+    g_state.rst_rcvd_manual = 0;
+    memset(g_state.lookup_field_manual, 0, sizeof(g_state.lookup_field_manual));
     g_state.callsign[0] = 0;
     g_state.comment[0] = 0;
     g_state.notes[0] = 0;
@@ -1442,10 +1488,14 @@ static void ApplyModeDefaults(void)
     const char *mode = MODES[g_state.mode_idx];
     const char *rst = (_stricmp(mode, "CW") == 0 || _stricmp(mode, "RTTY") == 0)
                       ? "599" : "59";
-    safe_strcpy(g_state.rst_sent, sizeof(g_state.rst_sent), rst);
-    safe_strcpy(g_state.rst_rcvd, sizeof(g_state.rst_rcvd), rst);
-    g_state.cursor_pos[FIELD_RST_SENT] = (int)strlen(rst);
-    g_state.cursor_pos[FIELD_RST_RCVD] = (int)strlen(rst);
+    if (!g_state.rst_sent_manual) {
+        safe_strcpy(g_state.rst_sent, sizeof(g_state.rst_sent), rst);
+        g_state.cursor_pos[FIELD_RST_SENT] = (int)strlen(rst);
+    }
+    if (!g_state.rst_rcvd_manual) {
+        safe_strcpy(g_state.rst_rcvd, sizeof(g_state.rst_rcvd), rst);
+        g_state.cursor_pos[FIELD_RST_RCVD] = (int)strlen(rst);
+    }
 }
 
 
@@ -1670,6 +1720,16 @@ static void LogQso(void)
 {
     if (g_state.callsign[0] == 0) {
         SetStatus("Callsign is required", 1);
+        return;
+    }
+
+    if (!frequency_is_valid(g_state.freq_mhz)) {
+        SetStatus("Invalid frequency", 1);
+        return;
+    }
+
+    if (g_state.time_off[0] && parse_hhmm_to_seconds(g_state.time_off) < 0) {
+        SetStatus("Invalid end time (use HH:MM)", 1);
         return;
     }
 
@@ -1935,16 +1995,11 @@ static void ClearLookupDisplay(void)
        last_looked_up after the user edits the callsign. See issue #330. */
     g_state.lookup_generation++;
     /* Clear form fields that were auto-populated from lookup */
-    g_state.worked_name[0] = 0;
-    g_state.cursor_pos[FIELD_WORKED_NAME] = 0;
-    g_state.worked_grid[0] = 0;
-    g_state.cursor_pos[FIELD_WORKED_GRID] = 0;
-    g_state.worked_country[0] = 0;
-    g_state.cursor_pos[FIELD_WORKED_COUNTRY] = 0;
-    g_state.worked_cq_zone[0] = 0;
-    g_state.cursor_pos[FIELD_WORKED_CQ_ZONE] = 0;
-    g_state.qth[0] = 0;
-    g_state.cursor_pos[FIELD_QTH] = 0;
+    if (!g_state.lookup_field_manual[FIELD_WORKED_NAME]) { g_state.worked_name[0] = 0; g_state.cursor_pos[FIELD_WORKED_NAME] = 0; }
+    if (!g_state.lookup_field_manual[FIELD_WORKED_GRID]) { g_state.worked_grid[0] = 0; g_state.cursor_pos[FIELD_WORKED_GRID] = 0; }
+    if (!g_state.lookup_field_manual[FIELD_WORKED_COUNTRY]) { g_state.worked_country[0] = 0; g_state.cursor_pos[FIELD_WORKED_COUNTRY] = 0; }
+    if (!g_state.lookup_field_manual[FIELD_WORKED_CQ_ZONE]) { g_state.worked_cq_zone[0] = 0; g_state.cursor_pos[FIELD_WORKED_CQ_ZONE] = 0; }
+    if (!g_state.lookup_field_manual[FIELD_QTH]) { g_state.qth[0] = 0; g_state.cursor_pos[FIELD_QTH] = 0; }
 }
 
 /* Apply a completed lookup result. Discards results whose generation no
@@ -1970,18 +2025,24 @@ static void ApplyLookupResult(LookupResultMsg *res)
             g_state.has_lookup = 1;
             g_state.lookup_not_found = 0;
             g_state.lookup_error[0] = 0;
-            safe_strcpy(g_state.worked_name, sizeof(g_state.worked_name), res->name);
+            if (!g_state.lookup_field_manual[FIELD_WORKED_NAME] && !g_state.editing_local_id[0])
+                safe_strcpy(g_state.worked_name, sizeof(g_state.worked_name), res->name);
             g_state.cursor_pos[FIELD_WORKED_NAME] = (int)strlen(g_state.worked_name);
-            safe_strcpy(g_state.worked_grid, sizeof(g_state.worked_grid), res->grid);
+            if (!g_state.lookup_field_manual[FIELD_WORKED_GRID] && !g_state.editing_local_id[0])
+                safe_strcpy(g_state.worked_grid, sizeof(g_state.worked_grid), res->grid);
             g_state.cursor_pos[FIELD_WORKED_GRID] = (int)strlen(g_state.worked_grid);
-            safe_strcpy(g_state.worked_country, sizeof(g_state.worked_country), res->country);
+            if (!g_state.lookup_field_manual[FIELD_WORKED_COUNTRY] && !g_state.editing_local_id[0])
+                safe_strcpy(g_state.worked_country, sizeof(g_state.worked_country), res->country);
             g_state.cursor_pos[FIELD_WORKED_COUNTRY] = (int)strlen(g_state.worked_country);
-            if (res->cq_zone > 0)
-                snprintf(g_state.worked_cq_zone, sizeof(g_state.worked_cq_zone), "%d", res->cq_zone);
-            else
-                g_state.worked_cq_zone[0] = 0;
+            if (!g_state.lookup_field_manual[FIELD_WORKED_CQ_ZONE] && !g_state.editing_local_id[0]) {
+                if (res->cq_zone > 0)
+                    snprintf(g_state.worked_cq_zone, sizeof(g_state.worked_cq_zone), "%d", res->cq_zone);
+                else
+                    g_state.worked_cq_zone[0] = 0;
+            }
             g_state.cursor_pos[FIELD_WORKED_CQ_ZONE] = (int)strlen(g_state.worked_cq_zone);
-            safe_strcpy(g_state.qth, sizeof(g_state.qth), res->qth);
+            if (!g_state.lookup_field_manual[FIELD_QTH] && !g_state.editing_local_id[0])
+                safe_strcpy(g_state.qth, sizeof(g_state.qth), res->qth);
             g_state.cursor_pos[FIELD_QTH] = (int)strlen(g_state.qth);
         } else if (res->not_found) {
             g_state.lookup_not_found = 1;
@@ -2146,7 +2207,7 @@ static void ApplyRigPollResult(const RigPollResult *res)
                     }
                 }
             }
-            if (res->freq_display[0] && g_state.focused_field != FIELD_FREQ)
+            if (res->freq_display[0] && !g_state.frequency_manual && g_state.focused_field != FIELD_FREQ)
                 safe_strcpy(g_state.freq_mhz, sizeof(g_state.freq_mhz), res->freq_display);
         }
     }
@@ -2347,6 +2408,14 @@ static void ApplyLoadedQsoDetail(const char *local_id, const QsrQsoDetail *detai
     safe_strcpy(g_state.extra_fields, sizeof(g_state.extra_fields), (const char *)detail->extra_fields);
 
     safe_strcpy(g_state.editing_local_id, sizeof(g_state.editing_local_id), local_id);
+    g_state.frequency_manual = 1;
+    g_state.rst_sent_manual = 1;
+    g_state.rst_rcvd_manual = 1;
+    g_state.lookup_field_manual[FIELD_WORKED_NAME] = 1;
+    g_state.lookup_field_manual[FIELD_WORKED_GRID] = 1;
+    g_state.lookup_field_manual[FIELD_WORKED_COUNTRY] = 1;
+    g_state.lookup_field_manual[FIELD_WORKED_CQ_ZONE] = 1;
+    g_state.lookup_field_manual[FIELD_QTH] = 1;
 
     g_state.cursor_pos[FIELD_CALLSIGN] = (int)strlen(g_state.callsign);
     g_state.cursor_pos[FIELD_RST_SENT] = (int)strlen(g_state.rst_sent);
@@ -3060,7 +3129,7 @@ static void DrawAdvancedEditorField(HDC hdc, enum Field f, int x, int y,
     int box_w = field_chars * cw + 6;
     int box_h = ch + 4;
 
-    DrawLabelWithHotkey(hdc, x, y + 3, CLR_LABEL, AdvancedFieldLabel(f),
+    DrawLabelWithHotkey(hdc, x, y + 3, FieldIsEngineManaged(f) ? CLR_GRAY : CLR_LABEL, AdvancedFieldLabel(f),
                         FieldHotkey(f), cw, ch);
     if (f == FIELD_BAND) {
         DrawCycleField(hdc, field_x, y, field_chars, BANDS[g_state.band_idx],
@@ -3594,8 +3663,26 @@ static void PaintAll(HWND hwnd, HDC hdc_screen, RECT *rc)
 
 /* ── Keyboard: field editing ───────────────────────────────────────────── */
 
+static int FieldIsEngineManaged(enum Field f)
+{
+    return f == FIELD_STATION_CALLSIGN ||
+        (f >= FIELD_SNAPSHOT_STATION_CALLSIGN && f <= FIELD_SNAPSHOT_LONGITUDE) ||
+        f == FIELD_LOTW_SENT || f == FIELD_LOTW_RCVD ||
+        f == FIELD_QRZ_LOG_ID || f == FIELD_QRZ_BOOK_ID ||
+        f == FIELD_LOCAL_ID || f == FIELD_SYNC_STATUS ||
+        f == FIELD_CREATED_AT || f == FIELD_UPDATED_AT;
+}
+
 static void InsertChar(enum Field f, char c)
 {
+    if (FieldIsEngineManaged(f)) {
+        SetStatus("This field is managed by the engine", 1);
+        return;
+    }
+    g_state.lookup_field_manual[f] = 1;
+    if (f == FIELD_FREQ) g_state.frequency_manual = 1;
+    if (f == FIELD_RST_SENT) g_state.rst_sent_manual = 1;
+    if (f == FIELD_RST_RCVD) g_state.rst_rcvd_manual = 1;
     int starting_callsign =
         f == FIELD_CALLSIGN &&
         (g_state.callsign[0] == '\0' || g_state.field_all_selected);
@@ -3639,6 +3726,14 @@ static void InsertChar(enum Field f, char c)
 
 static void DeleteChar(enum Field f)
 {
+    if (FieldIsEngineManaged(f)) {
+        SetStatus("This field is managed by the engine", 1);
+        return;
+    }
+    g_state.lookup_field_manual[f] = 1;
+    if (f == FIELD_FREQ) g_state.frequency_manual = 1;
+    if (f == FIELD_RST_SENT) g_state.rst_sent_manual = 1;
+    if (f == FIELD_RST_RCVD) g_state.rst_rcvd_manual = 1;
     if (g_state.field_all_selected) {
         if (f == FIELD_DATE || f == FIELD_TIME) {
             g_state.timestamp_automatic = 0;

@@ -9,6 +9,51 @@ namespace QsoRipper.Gui.Tests;
 public sealed class QsoLoggerEnrichmentTests
 {
     [Fact]
+    public async Task ChangingCallsignClearsOldLookupBeforeLogging()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "W1AAA" };
+        logger.AcceptLookupRecord(new CallsignRecord { Callsign = "W1AAA", GridSquare = "FN31" });
+
+        logger.Callsign = "W1BBB";
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.Equal("W1BBB", engine.LastLoggedQso.WorkedCallsign);
+        Assert.False(engine.LastLoggedQso.HasWorkedGrid);
+    }
+
+    [Theory]
+    [InlineData("invalid")]
+    [InlineData("0")]
+    [InlineData("-7")]
+    [InlineData("79228162514264337593543950335")]
+    public async Task InvalidFrequencyDoesNotSaveOrClearDraft(string frequency)
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "W1AW", FrequencyMhz = frequency };
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.Null(engine.LastLoggedQso);
+        Assert.Equal("W1AW", logger.Callsign);
+        Assert.Equal(frequency, logger.FrequencyMhz);
+        Assert.Contains("frequency", logger.LogStatusText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task BlankFrequencyRemainsOptional()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "W1AW", FrequencyMhz = " " };
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.False(engine.LastLoggedQso.HasFrequencyHz);
+    }
+
+    [Fact]
     public async Task LogCompletionPreservesInputEnteredWhileSaveIsPending()
     {
         var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };

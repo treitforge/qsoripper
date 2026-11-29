@@ -227,7 +227,7 @@ Updates an existing QSO record by `local_id`.
    Clients that need the stored row call `GetQso`.
 
 The engine preserves all engine-owned fields from the existing row.
-These fields include `local_id`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
+These fields include `local_id`, `station_callsign`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
 They also include sync state, delete state, and optional QRZ linkage.
 The engine resolves records only by `local_id`.
 A missing ID is `INVALID_ARGUMENT`.

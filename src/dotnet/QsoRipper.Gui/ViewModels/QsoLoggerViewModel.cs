@@ -233,10 +233,10 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
 
         // Cancel any pending lookup
         _lookupCts?.Cancel();
+        ClearLookupFields();
 
         if (string.IsNullOrWhiteSpace(value) || value.Trim().Length < 3)
         {
-            ClearLookupFields();
             return;
         }
 
@@ -325,6 +325,13 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         var callsign = Callsign.Trim().ToUpperInvariant();
         if (string.IsNullOrWhiteSpace(callsign))
         {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(FrequencyMhz)
+            && !FrequencyFormatter.TryParseMhzToHz(FrequencyMhz, out _))
+        {
+            LogStatusText = "Enter a valid frequency";
             return;
         }
 
@@ -781,6 +788,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
                 }
                 else
                 {
+                    ClearLookupFields();
                     LookupStatusText = "No data";
                 }
             }
@@ -796,7 +804,11 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         }
         catch (Grpc.Core.RpcException)
         {
-            LookupStatusText = "Lookup error";
+            if (!ct.IsCancellationRequested)
+            {
+                ClearLookupFields();
+                LookupStatusText = "Lookup error";
+            }
         }
     }
 

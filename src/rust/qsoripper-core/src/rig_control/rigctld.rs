@@ -105,7 +105,6 @@ struct RigState {
     frequency_hz: u64,
     raw_mode: String,
     frequency_rx_hz: Option<u64>,
-    tx_power_watts: Option<f64>,
 }
 
 impl RigctldProvider {
@@ -216,14 +215,10 @@ impl RigctldProvider {
             }
         }
 
-        let tx_power_watts =
-            read_optional_tx_power(connection, read_timeout, tx_frequency_hz, &tx_mode).await?;
-
         Ok(RigState {
             frequency_hz: tx_frequency_hz,
             raw_mode: tx_mode,
             frequency_rx_hz,
-            tx_power_watts,
         })
     }
 }
@@ -257,7 +252,8 @@ impl RigControlProvider for RigctldProvider {
             }),
             frequency_rx_hz: state.frequency_rx_hz,
             band_rx: band_rx as i32,
-            tx_power_watts: state.tx_power_watts,
+            // Hamlib RFPOWER reads can change the radio's configured power.
+            tx_power_watts: None,
         })
     }
 }
@@ -302,51 +298,6 @@ async fn read_optional_split_state(
     }
 
     Ok(Some((frequency_hz, split_mode)))
-}
-
-async fn read_optional_tx_power(
-    connection: &mut RigctldConnection,
-    read_timeout: Duration,
-    frequency_hz: u64,
-    raw_mode: &str,
-) -> Result<Option<f64>, RigControlProviderError> {
-    connection
-        .writer
-        .write_all(b"l RFPOWER\n")
-        .await
-        .map_err(|error| {
-            RigControlProviderError::transport(format!("Failed to send RF power command: {error}"))
-        })?;
-    let Some(relative_line) = read_optional_line(&mut connection.reader, read_timeout).await?
-    else {
-        return Ok(None);
-    };
-    let Ok(relative_power) = relative_line.parse::<f64>() else {
-        return Ok(None);
-    };
-    if !relative_power.is_finite() || !(0.0..=1.0).contains(&relative_power) {
-        return Ok(None);
-    }
-
-    let command = format!("2 {relative_power} {frequency_hz} {raw_mode}\n");
-    connection
-        .writer
-        .write_all(command.as_bytes())
-        .await
-        .map_err(|error| {
-            RigControlProviderError::transport(format!(
-                "Failed to send power conversion command: {error}"
-            ))
-        })?;
-    let Some(milliwatts_line) = read_optional_line(&mut connection.reader, read_timeout).await?
-    else {
-        return Ok(None);
-    };
-    let Ok(milliwatts) = milliwatts_line.parse::<u32>() else {
-        return Ok(None);
-    };
-
-    Ok(Some(f64::from(milliwatts) / 1_000.0))
 }
 
 async fn read_optional_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -443,16 +394,61 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Optional split and power queries are unsupported by this fake.
-            for expected in ["s\n", "l RFPOWER\n"] {
-                cmd.clear();
-                reader.read_line(&mut cmd).await.unwrap();
-                assert_eq!(expected, cmd);
-                writer.write_all(b"RPRT -11\n").await.unwrap();
-            }
+            cmd.clear();
+            reader.read_line(&mut cmd).await.unwrap();
+            assert_eq!("s\n", cmd);
+            writer.write_all(b"RPRT -11\n").await.unwrap();
         });
 
         addr
+    }
+
+    #[tokio::test]
+    async fn snapshots_do_not_query_power_across_band_and_mode_changes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut command = String::new();
+
+            for (frequency, mode) in [("14074000\n", "USB\n2400\n"), ("7030000\n", "CW\n500\n")] {
+                for (expected, response) in
+                    [("f\n", frequency), ("m\n", mode), ("s\n", "0\nVFOA\n")]
+                {
+                    command.clear();
+                    reader.read_line(&mut command).await.unwrap();
+                    assert_eq!(expected, command, "snapshot must not query RF power");
+                    writer.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+
+            command.clear();
+            assert_eq!(0, reader.read_line(&mut command).await.unwrap());
+        });
+
+        let provider = RigctldProvider::new(RigctldConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            read_timeout: Duration::from_secs(2),
+        });
+
+        let first = provider.get_snapshot().await.expect("first snapshot");
+        let second = provider
+            .get_snapshot()
+            .await
+            .expect("snapshot after band and mode change");
+        drop(provider);
+        server.await.unwrap();
+
+        assert_eq!(14_074_000, first.frequency_hz);
+        assert_eq!(7_030_000, second.frequency_hz);
+        assert_eq!(Some("USB".to_string()), first.raw_mode);
+        assert_eq!(Some("CW".to_string()), second.raw_mode);
+        assert_eq!(None, first.tx_power_watts);
+        assert_eq!(None, second.tx_power_watts);
     }
 
     #[tokio::test]
@@ -504,7 +500,7 @@ mod tests {
                         match command.as_str() {
                             "f\n" => writer.write_all(b"14074000\n").await.unwrap(),
                             "m\n" => writer.write_all(b"USB\n2400\n").await.unwrap(),
-                            "s\n" | "l RFPOWER\n" => {
+                            "s\n" => {
                                 writer.write_all(b"RPRT -11\n").await.unwrap();
                             }
                             other => panic!("unexpected command: {other:?}"),
@@ -555,11 +551,6 @@ mod tests {
                 reader.read_line(&mut command).await.unwrap();
                 assert_eq!("s\n", command);
                 writer.write_all(b"RPRT -11\n").await.unwrap();
-
-                command.clear();
-                reader.read_line(&mut command).await.unwrap();
-                assert_eq!("l RFPOWER\n", command);
-                writer.write_all(b"RPRT -11\n").await.unwrap();
             }
         });
 
@@ -604,11 +595,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_split_tx_state_and_power_when_supported() {
+    async fn reads_split_tx_state_without_querying_power() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = stream.into_split();
             let mut reader = BufReader::new(reader);
@@ -620,14 +611,15 @@ mod tests {
                 ("s\n", "1\nVFOB\n"),
                 ("i\n", "14250000\n"),
                 ("x\n", "CW\n500\n"),
-                ("l RFPOWER\n", "0.5\n"),
-                ("2 0.5 14250000 CW\n", "50000\n"),
             ] {
                 command.clear();
                 reader.read_line(&mut command).await.unwrap();
                 assert_eq!(expected, command);
                 writer.write_all(response.as_bytes()).await.unwrap();
             }
+
+            command.clear();
+            assert_eq!(0, reader.read_line(&mut command).await.unwrap());
         });
 
         let provider = RigctldProvider::new(RigctldConfig {
@@ -637,6 +629,8 @@ mod tests {
         });
 
         let snapshot = provider.get_snapshot().await.expect("snapshot");
+        drop(provider);
+        server.await.unwrap();
 
         assert_eq!(14_250_000, snapshot.frequency_hz);
         assert_eq!(Some(14_074_000), snapshot.frequency_rx_hz);
@@ -648,7 +642,7 @@ mod tests {
             crate::proto::qsoripper::domain::Mode::Cw as i32,
             snapshot.mode
         );
-        assert_eq!(Some(50.0), snapshot.tx_power_watts);
+        assert_eq!(None, snapshot.tx_power_watts);
     }
 
     #[tokio::test]

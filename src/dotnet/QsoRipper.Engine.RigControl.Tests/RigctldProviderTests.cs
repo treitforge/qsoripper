@@ -9,7 +9,7 @@ public sealed class RigctldProviderTests
 {
     [Fact]
     [SuppressMessage("Reliability", "CA2025", Justification = "The loopback server task is awaited before the listener leaves scope.")]
-    public async Task GetSnapshotReadsSplitTxStateAndPowerWhenSupported()
+    public async Task GetSnapshotReadsSplitTxStateWithoutQueryingPower()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -19,9 +19,7 @@ public sealed class RigctldProviderTests
             ("m", "USB\n2400\n"),
             ("s", "1\nVFOB\n"),
             ("i", "14250000\n"),
-            ("x", "CW\n500\n"),
-            ("l RFPOWER", "0.5\n"),
-            ("2 0.5 14250000 CW", "50000\n"));
+            ("x", "CW\n500\n"));
         var provider = new RigctldProvider(
             endpoint.Address.ToString(),
             endpoint.Port,
@@ -35,7 +33,7 @@ public sealed class RigctldProviderTests
         Assert.Equal(Mode.Cw, snapshot.Mode);
         Assert.Equal(14_074_000ul, snapshot.FrequencyRxHz);
         Assert.Equal(Band._20M, snapshot.BandRx);
-        Assert.Equal(50.0, snapshot.TxPowerWatts);
+        Assert.False(snapshot.HasTxPowerWatts);
     }
 
     [Fact]
@@ -48,8 +46,7 @@ public sealed class RigctldProviderTests
         var server = ServeAsync(listener,
             ("f", "7074000\n"),
             ("m", "USB\n2400\n"),
-            ("s", "RPRT -11\n"),
-            ("l RFPOWER", "RPRT -11\n"));
+            ("s", "RPRT -11\n"));
         var provider = new RigctldProvider(
             endpoint.Address.ToString(),
             endpoint.Port,
@@ -83,6 +80,8 @@ public sealed class RigctldProviderTests
                 Assert.Equal(command, await reader.ReadLineAsync());
                 await writer.WriteAsync(response);
             }
+
+            Assert.Null(await reader.ReadLineAsync());
         }
         finally
         {

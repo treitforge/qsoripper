@@ -69,11 +69,7 @@ public sealed class RigctldProvider : IRigControlProvider
             snapshot.BandRx = BandMapping.FrequencyHzToBand(frequencyRxHz);
         }
 
-        if (state.TxPowerWatts is { } txPowerWatts)
-        {
-            snapshot.TxPowerWatts = txPowerWatts;
-        }
-
+        // Leave TxPowerWatts absent: Hamlib RFPOWER reads can change configured power.
         return snapshot;
     }
 
@@ -162,13 +158,7 @@ public sealed class RigctldProvider : IRigControlProvider
                     }
                 }
 
-                var txPowerWatts = ReadOptionalTxPower(
-                    reader,
-                    writer,
-                    txFrequencyHz,
-                    txMode);
-
-                return new RigState(txFrequencyHz, txMode, frequencyRxHz, txPowerWatts);
+                return new RigState(txFrequencyHz, txMode, frequencyRxHz);
             }
         }
         catch (RigControlException)
@@ -231,35 +221,6 @@ public sealed class RigctldProvider : IRigControlProvider
         }
     }
 
-    private static double? ReadOptionalTxPower(
-        StreamReader reader,
-        StreamWriter writer,
-        ulong frequencyHz,
-        string rawMode)
-    {
-        writer.Write("l RFPOWER\n");
-        var relativeLine = TryReadOptionalLine(reader, "RF power");
-        if (relativeLine is null
-            || !double.TryParse(relativeLine, NumberStyles.Float, CultureInfo.InvariantCulture, out var relativePower)
-            || !double.IsFinite(relativePower)
-            || relativePower is < 0 or > 1)
-        {
-            return null;
-        }
-
-        writer.Write(string.Create(
-            CultureInfo.InvariantCulture,
-            $"2 {relativePower:R} {frequencyHz} {rawMode}\n"));
-        var milliwattsLine = TryReadOptionalLine(reader, "power conversion");
-        if (milliwattsLine is null
-            || !uint.TryParse(milliwattsLine, NumberStyles.None, CultureInfo.InvariantCulture, out var milliwatts))
-        {
-            return null;
-        }
-
-        return milliwatts / 1_000.0;
-    }
-
     private static ulong ParseFrequency(string line)
     {
         if (ulong.TryParse(line.Trim(), out var hz))
@@ -275,6 +236,5 @@ public sealed class RigctldProvider : IRigControlProvider
     private sealed record RigState(
         ulong FrequencyHz,
         string RawMode,
-        ulong? FrequencyRxHz,
-        double? TxPowerWatts);
+        ulong? FrequencyRxHz);
 }

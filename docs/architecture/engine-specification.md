@@ -668,8 +668,11 @@ Returns the most recent normalized logging snapshot from the rig.
 **Behavior:**
 - Return a `RigSnapshot` containing required transmit-side `frequency_hz`, `band`, `mode`, optional `submode`, provider diagnostic `raw_mode`, optional split receive-side `frequency_rx_hz` and `band_rx`, optional `tx_power_watts`, `status`, and `sampled_at`.
 - In simplex operation, `frequency_hz` and `band` contain the current operating frequency and band. In split operation, they contain the transmit frequency and band when rigctld exposes it. `frequency_rx_hz` and `band_rx` contain the receive side.
-- The engine normalizes `tx_power_watts` from Hamlib's relative `RFPOWER` level through `power2mW`. Relative power values never cross the engine boundary.
-- Split and power reads are capability tolerant. `RPRT` errors or unparseable values from optional commands leave the corresponding fields absent without failing the required frequency/mode snapshot.
+- The rigctld provider MUST leave `tx_power_watts` absent.
+- The provider MUST NOT send `l RFPOWER` or `power2mW` commands during snapshot reads.
+- Hamlib 4.7.1 can change configured power during an `RFPOWER` read after a mode change.
+- Frequency, mode, and split reads do not require power data.
+- Split reads tolerate unsupported commands. `RPRT` errors or unparseable values leave optional fields absent without failure of the required frequency/mode snapshot.
 - If the rig is disconnected or disabled, return a snapshot with appropriate status and no frequency/mode data.
 - If the last snapshot is older than `QSORIPPER_RIGCTLD_STALE_THRESHOLD_MS`, mark it as stale.
 
@@ -715,12 +718,11 @@ CatHub is not part of an engine.
 
 Normal QsoRipper logging does not require it.
 
-The hub's read-only Hamlib NET endpoint implements the engine's optional logging probes:
-`i`/`\get_split_freq`, `x`/`\get_split_mode`, `l RFPOWER`, and `2`/`\power2mW`. CatHub serves
-these from its universal radio snapshot. The native TS-590 backend populates configured power
-from `PC;`. The rigctld bridge forwards the optional probes to its private downstream rigctld.
-When a backend cannot expose a value, CatHub returns `RPRT -11`, preserving the provider's
-capability-tolerant behavior.
+The engine uses `i`/`\get_split_freq` and `x`/`\get_split_mode` for optional split data.
+CatHub serves these values from its universal radio snapshot.
+The rigctld bridge forwards these commands to its private downstream rigctld.
+When a backend cannot expose a value, CatHub returns `RPRT -11`.
+The engine does not request power data through the Hamlib NET endpoint.
 
 - CatHub implementation and design: <https://github.com/treitforge/cathub>.
 - QsoRipper integration setup: `docs/integrations/cathub-setup.md`.
@@ -1610,12 +1612,10 @@ See `docs/integrations/lotw.md` for operator setup.
 | `s\n` | Split enabled and TX VFO | Detect split operation |
 | `i\n` | Split TX frequency in Hz | Get transmit frequency when split |
 | `x\n` | Split TX mode and passband | Get transmit mode when split |
-| `l RFPOWER\n` | Relative power from 0 through 1 | Get configured transmitter output level |
-| `2 <level> <frequency> <mode>\n` | Power in milliwatts | Convert relative power to an absolute value |
 
 **Polling model:**
 - The engine polls rigctld at a configurable interval.
-- The provider keeps one serialized TCP session and reads required frequency/mode plus supported optional split/power state on that session for
+- The provider keeps one serialized TCP session and reads required frequency/mode plus supported optional split state on that session for
   each poll. It MUST NOT create a new TCP connection for every snapshot.
 - A timeout, EOF, or transport failure discards the session and permits one bounded reconnect and
   retry. If that retry fails, the rig status transitions to `Disconnected` or `Error`.

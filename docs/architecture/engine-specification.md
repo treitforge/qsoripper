@@ -668,9 +668,10 @@ Returns the most recent normalized logging snapshot from the rig.
 **Behavior:**
 - Return a `RigSnapshot` containing required transmit-side `frequency_hz`, `band`, `mode`, optional `submode`, provider diagnostic `raw_mode`, optional split receive-side `frequency_rx_hz` and `band_rx`, optional `tx_power_watts`, `status`, and `sampled_at`.
 - In simplex operation, `frequency_hz` and `band` contain the current operating frequency and band. In split operation, they contain the transmit frequency and band when rigctld exposes it. `frequency_rx_hz` and `band_rx` contain the receive side.
-- The rigctld provider MUST leave `tx_power_watts` absent.
+- The rigctld provider reads the optional `TX_POWER_WATTS` level in watts.
+- The provider MUST leave `tx_power_watts` absent if the endpoint rejects the level or returns an invalid value.
 - The provider MUST NOT send `l RFPOWER` or `power2mW` commands during snapshot reads.
-- Hamlib 4.7.1 can change configured power during an `RFPOWER` read after a mode change.
+- Hamlib can change configured power during an `RFPOWER` read after a mode change.
 - Frequency, mode, and split reads do not require power data.
 - Split reads tolerate unsupported commands. `RPRT` errors or unparseable values leave optional fields absent without failure of the required frequency/mode snapshot.
 - If the rig is disconnected or disabled, return a snapshot with appropriate status and no frequency/mode data.
@@ -722,7 +723,13 @@ The engine uses `i`/`\get_split_freq` and `x`/`\get_split_mode` for optional spl
 CatHub serves these values from its universal radio snapshot.
 The rigctld bridge forwards these commands to its private downstream rigctld.
 When a backend cannot expose a value, CatHub returns `RPRT -11`.
-The engine does not request power data through the Hamlib NET endpoint.
+
+The engine uses `l TX_POWER_WATTS` to read configured power from the Hamlib NET endpoint.
+CatHub's native TS-590 backend reads the power setting with `PC;` and caches it.
+CatHub returns the cached watts in one response.
+The rigctld bridge leaves this value absent and skips downstream `RFPOWER` polling.
+Bare rigctld and older CatHub versions can reject `TX_POWER_WATTS`.
+The engine can still read the other rig fields from these endpoints.
 
 - CatHub implementation and design: <https://github.com/treitforge/cathub>.
 - QsoRipper integration setup: `docs/integrations/cathub-setup.md`.
@@ -1612,10 +1619,11 @@ See `docs/integrations/lotw.md` for operator setup.
 | `s\n` | Split enabled and TX VFO | Detect split operation |
 | `i\n` | Split TX frequency in Hz | Get transmit frequency when split |
 | `x\n` | Split TX mode and passband | Get transmit mode when split |
+| `l TX_POWER_WATTS\n` | Configured power in watts (for example, `50`), or `RPRT` error | Get power from a CatHub endpoint that supports this level |
 
 **Polling model:**
 - The engine polls rigctld at a configurable interval.
-- The provider keeps one serialized TCP session and reads required frequency/mode plus supported optional split state on that session for
+- The provider keeps one serialized TCP session and reads required frequency/mode plus optional split and power state on that session for
   each poll. It MUST NOT create a new TCP connection for every snapshot.
 - A timeout, EOF, or transport failure discards the session and permits one bounded reconnect and
   retry. If that retry fails, the rig status transitions to `Disconnected` or `Error`.

@@ -69,7 +69,11 @@ public sealed class RigctldProvider : IRigControlProvider
             snapshot.BandRx = BandMapping.FrequencyHzToBand(frequencyRxHz);
         }
 
-        // Leave TxPowerWatts absent: Hamlib RFPOWER reads can change configured power.
+        if (state.TxPowerWatts is { } txPowerWatts)
+        {
+            snapshot.TxPowerWatts = txPowerWatts;
+        }
+
         return snapshot;
     }
 
@@ -158,7 +162,18 @@ public sealed class RigctldProvider : IRigControlProvider
                     }
                 }
 
-                return new RigState(txFrequencyHz, txMode, frequencyRxHz);
+                // Hamlib RFPOWER reads can change configured power. Use CatHub's cached watts.
+                writer.Write("l TX_POWER_WATTS\n");
+                var powerLine = TryReadOptionalLine(reader, "TX power");
+                double? txPowerWatts = null;
+                if (double.TryParse(powerLine, NumberStyles.Float, CultureInfo.InvariantCulture, out var watts)
+                    && double.IsFinite(watts)
+                    && watts >= 0)
+                {
+                    txPowerWatts = watts;
+                }
+
+                return new RigState(txFrequencyHz, txMode, frequencyRxHz, txPowerWatts);
             }
         }
         catch (RigControlException)
@@ -236,5 +251,6 @@ public sealed class RigctldProvider : IRigControlProvider
     private sealed record RigState(
         ulong FrequencyHz,
         string RawMode,
-        ulong? FrequencyRxHz);
+        ulong? FrequencyRxHz,
+        double? TxPowerWatts);
 }

@@ -86,8 +86,8 @@ impl RigctldConfig {
 
 /// rigctld-backed rig control provider.
 ///
-/// Connects to a running `rigctld` daemon over TCP, reads frequency and mode,
-/// and normalizes the result into project-owned proto types.
+/// Reads rig state over the rigctld protocol and normalizes it into project-owned proto types.
+/// `CatHub` endpoints can also report configured transmit power in watts.
 ///
 /// Snapshot reads share one serialized TCP session. A timeout, EOF, or transport
 /// failure discards the session and retries once on a fresh connection.
@@ -105,6 +105,7 @@ struct RigState {
     frequency_hz: u64,
     raw_mode: String,
     frequency_rx_hz: Option<u64>,
+    tx_power_watts: Option<f64>,
 }
 
 impl RigctldProvider {
@@ -215,10 +216,26 @@ impl RigctldProvider {
             }
         }
 
+        // Hamlib RFPOWER reads can change configured power. Use CatHub's cached watts.
+        connection
+            .writer
+            .write_all(b"l TX_POWER_WATTS\n")
+            .await
+            .map_err(|error| {
+                RigControlProviderError::transport(format!(
+                    "Failed to send TX power command: {error}"
+                ))
+            })?;
+        let tx_power_watts = read_optional_line(&mut connection.reader, read_timeout)
+            .await?
+            .and_then(|line| line.parse::<f64>().ok())
+            .filter(|watts| watts.is_finite() && *watts >= 0.0);
+
         Ok(RigState {
             frequency_hz: tx_frequency_hz,
             raw_mode: tx_mode,
             frequency_rx_hz,
+            tx_power_watts,
         })
     }
 }
@@ -252,8 +269,7 @@ impl RigControlProvider for RigctldProvider {
             }),
             frequency_rx_hz: state.frequency_rx_hz,
             band_rx: band_rx as i32,
-            // Hamlib RFPOWER reads can change the radio's configured power.
-            tx_power_watts: None,
+            tx_power_watts: state.tx_power_watts,
         })
     }
 }
@@ -398,13 +414,18 @@ mod tests {
             reader.read_line(&mut cmd).await.unwrap();
             assert_eq!("s\n", cmd);
             writer.write_all(b"RPRT -11\n").await.unwrap();
+
+            cmd.clear();
+            reader.read_line(&mut cmd).await.unwrap();
+            assert_eq!("l TX_POWER_WATTS\n", cmd);
+            writer.write_all(b"RPRT -11\n").await.unwrap();
         });
 
         addr
     }
 
     #[tokio::test]
-    async fn snapshots_do_not_query_power_across_band_and_mode_changes() {
+    async fn reads_configured_watts_across_band_and_mode_changes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -414,13 +435,19 @@ mod tests {
             let mut reader = BufReader::new(reader);
             let mut command = String::new();
 
-            for (frequency, mode) in [("14074000\n", "USB\n2400\n"), ("7030000\n", "CW\n500\n")] {
-                for (expected, response) in
-                    [("f\n", frequency), ("m\n", mode), ("s\n", "0\nVFOA\n")]
-                {
+            for (frequency, mode, watts) in [
+                ("14074000\n", "USB\n2400\n", "51.125\n"),
+                ("7030000\n", "CW\n500\n", "65\n"),
+            ] {
+                for (expected, response) in [
+                    ("f\n", frequency),
+                    ("m\n", mode),
+                    ("s\n", "0\nVFOA\n"),
+                    ("l TX_POWER_WATTS\n", watts),
+                ] {
                     command.clear();
                     reader.read_line(&mut command).await.unwrap();
-                    assert_eq!(expected, command, "snapshot must not query RF power");
+                    assert_eq!(expected, command, "unexpected snapshot command");
                     writer.write_all(response.as_bytes()).await.unwrap();
                 }
             }
@@ -447,8 +474,64 @@ mod tests {
         assert_eq!(7_030_000, second.frequency_hz);
         assert_eq!(Some("USB".to_string()), first.raw_mode);
         assert_eq!(Some("CW".to_string()), second.raw_mode);
-        assert_eq!(None, first.tx_power_watts);
-        assert_eq!(None, second.tx_power_watts);
+        assert_eq!(Some(51.125), first.tx_power_watts);
+        assert_eq!(Some(65.0), second.tx_power_watts);
+    }
+
+    #[tokio::test]
+    async fn unavailable_or_invalid_power_does_not_break_later_samples() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cases = [
+            ("50\n", Some(50.0)),
+            ("RPRT -11\n", None),
+            ("RPRT -1\n", None),
+            ("bad watts\n", None),
+            ("-1\n", None),
+            ("NaN\n", None),
+            ("inf\n", None),
+            ("0\n", Some(0.0)),
+        ];
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut command = String::new();
+
+            for (power_reply, _) in cases {
+                for (expected, response) in [
+                    ("f\n", "14074000\n"),
+                    ("m\n", "USB\n2400\n"),
+                    ("s\n", "0\nVFOA\n"),
+                    ("l TX_POWER_WATTS\n", power_reply),
+                ] {
+                    command.clear();
+                    reader.read_line(&mut command).await.unwrap();
+                    assert_eq!(expected, command);
+                    writer.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+
+            command.clear();
+            assert_eq!(0, reader.read_line(&mut command).await.unwrap());
+        });
+
+        let provider = RigctldProvider::new(RigctldConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            read_timeout: Duration::from_secs(2),
+        });
+
+        for (power_reply, expected) in cases {
+            let snapshot = provider.get_snapshot().await.expect("connected snapshot");
+            assert_eq!(RigConnectionStatus::Connected as i32, snapshot.status);
+            assert_eq!(14_074_000, snapshot.frequency_hz);
+            assert_eq!(Some("USB"), snapshot.raw_mode.as_deref());
+            assert_eq!(expected, snapshot.tx_power_watts, "reply: {power_reply:?}");
+        }
+        drop(provider);
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -500,7 +583,7 @@ mod tests {
                         match command.as_str() {
                             "f\n" => writer.write_all(b"14074000\n").await.unwrap(),
                             "m\n" => writer.write_all(b"USB\n2400\n").await.unwrap(),
-                            "s\n" => {
+                            "s\n" | "l TX_POWER_WATTS\n" => {
                                 writer.write_all(b"RPRT -11\n").await.unwrap();
                             }
                             other => panic!("unexpected command: {other:?}"),
@@ -551,6 +634,11 @@ mod tests {
                 reader.read_line(&mut command).await.unwrap();
                 assert_eq!("s\n", command);
                 writer.write_all(b"RPRT -11\n").await.unwrap();
+
+                command.clear();
+                reader.read_line(&mut command).await.unwrap();
+                assert_eq!("l TX_POWER_WATTS\n", command);
+                writer.write_all(b"RPRT -11\n").await.unwrap();
             }
         });
 
@@ -595,7 +683,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_split_tx_state_without_querying_power() {
+    async fn reads_split_tx_state_and_configured_watts() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -611,6 +699,7 @@ mod tests {
                 ("s\n", "1\nVFOB\n"),
                 ("i\n", "14250000\n"),
                 ("x\n", "CW\n500\n"),
+                ("l TX_POWER_WATTS\n", "25\n"),
             ] {
                 command.clear();
                 reader.read_line(&mut command).await.unwrap();
@@ -642,7 +731,7 @@ mod tests {
             crate::proto::qsoripper::domain::Mode::Cw as i32,
             snapshot.mode
         );
-        assert_eq!(None, snapshot.tx_power_watts);
+        assert_eq!(Some(25.0), snapshot.tx_power_watts);
     }
 
     #[tokio::test]

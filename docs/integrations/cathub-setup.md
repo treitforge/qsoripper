@@ -143,6 +143,10 @@ For rig state, enable QsoRipper's `rigctld` provider and set its host and port t
 Hamlib NET endpoint with `read` permission. QsoRipper uses the same protocol whether the
 server is CatHub or Hamlib's `rigctld`.
 
+Use a CatHub build that supports `TX_POWER_WATTS` with the native `ts590` backend for power autofill.
+CatHub reads the configured watts from the radio and supplies them to QsoRipper.
+With the CatHub rigctld bridge or bare rigctld, enter TX power in the QSO if necessary.
+
 For shared CW keying, use these settings in `[cw_keying]` or their matching environment
 variables:
 

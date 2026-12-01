@@ -29,7 +29,7 @@ message RigSnapshot {
   optional uint64 frequency_rx_hz = 9;
   Band band_rx = 10;
 
-  // Transmitter output power in watts. Absent when the rig does not expose
-  // RFPOWER or Hamlib cannot convert the relative level to milliwatts.
+  // Configured transmit power in watts. Absent if the rig control endpoint
+  // cannot supply a valid read-only power setting.
   optional double tx_power_watts = 11;
 }

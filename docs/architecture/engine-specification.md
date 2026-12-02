@@ -690,6 +690,7 @@ Returns the most recent normalized logging snapshot from the rig.
 - An incomplete or unsupported snapshot does not change these three values.
 - If the rig disconnects, the draft keeps its current values.
 - With rig tracking off, the operator can set these values manually.
+- In a new TUI draft, a mode change updates default reports. It keeps reports that the operator entered or cleared.
 - The client does not apply rig updates to a historical QSO during an edit.
 - The save request keeps the values from the start of the save.
 

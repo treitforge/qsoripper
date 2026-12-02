@@ -520,6 +520,20 @@ fn handle_key_with_channel(
         && !app.search_focused;
     let old_callsign = app.form.callsign.clone();
     let old_editing_id = app.editing_local_id.clone();
+    let old_report = if manual_edit && old_editing_id.is_none() {
+        match field {
+            Field::RstSent => Some(app.form.rst_sent.clone()),
+            Field::RstRcvd => Some(app.form.rst_rcvd.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let replacing_selection = app.form.field_selected
+        && matches!(key.code, crossterm::event::KeyCode::Char(_))
+        && !key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::CONTROL);
     let before = app.pending_save.as_ref().map(|_| {
         (
             app.form.clone(),
@@ -529,6 +543,17 @@ fn handle_key_with_channel(
         )
     });
     handle_key_inner(app, key, channel, event_tx, lookup_tx, rig_enabled_tx);
+    if let Some(old_report) = old_report {
+        match field {
+            Field::RstSent if app.form.rst_sent != old_report || replacing_selection => {
+                app.form.report_ownership.sent = true;
+            }
+            Field::RstRcvd if app.form.rst_rcvd != old_report || replacing_selection => {
+                app.form.report_ownership.received = true;
+            }
+            _ => {}
+        }
+    }
     if manual_edit
         && matches!(
             field,
@@ -1590,10 +1615,10 @@ fn apply_rig_snapshot(app: &mut App, rig: Option<app::RigInfo>) {
             if mode_changed {
                 let old_default = form::default_rst_for_mode(app.form.mode_idx);
                 let new_default = form::default_rst_for_mode(mode_idx);
-                if app.form.rst_sent == old_default {
+                if !app.form.report_ownership.sent && app.form.rst_sent == old_default {
                     app.form.rst_sent = new_default.into();
                 }
-                if app.form.rst_rcvd == old_default {
+                if !app.form.report_ownership.received && app.form.rst_rcvd == old_default {
                     app.form.rst_rcvd = new_default.into();
                 }
                 app.form.mode_idx = mode_idx;
@@ -1675,6 +1700,254 @@ fn format_power_watts(power_watts: f64) -> String {
     clippy::items_after_statements
 )]
 mod tests {
+    #[tokio::test]
+    async fn explicit_default_report_survives_rig_and_manual_mode_changes() {
+        for field in [Field::RstSent, Field::RstRcvd] {
+            let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+            let (lookup_tx, _lookup_rx) = make_watch();
+            let (rig_tx, _rig_rx) = make_rig_watch();
+            let mut app = make_app();
+            app.form.focused = field;
+            app.form.field_selected = true;
+            for ch in ['5', '9'] {
+                handle_key(
+                    &mut app,
+                    make_key(KeyCode::Char(ch)),
+                    &tx,
+                    &lookup_tx,
+                    &rig_tx,
+                    "",
+                );
+            }
+            app.form.callsign = "N0CALL".into();
+
+            apply_rig_snapshot(
+                &mut app,
+                Some(rig_snapshot(7_030_000, Some("40M"), Some("CW"))),
+            );
+            match field {
+                Field::RstSent => {
+                    assert_eq!(app.form.rst_sent, "59");
+                    assert_eq!(app.form.rst_rcvd, "599");
+                }
+                Field::RstRcvd => {
+                    assert_eq!(app.form.rst_sent, "599");
+                    assert_eq!(app.form.rst_rcvd, "59");
+                }
+                _ => unreachable!(),
+            }
+
+            app.form.focused = Field::Mode;
+            handle_key(
+                &mut app,
+                make_key(KeyCode::Char('s')),
+                &tx,
+                &lookup_tx,
+                &rig_tx,
+                "",
+            );
+            handle_key(
+                &mut app,
+                make_key(KeyCode::Right),
+                &tx,
+                &lookup_tx,
+                &rig_tx,
+                "",
+            );
+            match field {
+                Field::RstSent => {
+                    assert_eq!(app.form.rst_sent, "59");
+                    assert_eq!(app.form.rst_rcvd, "599");
+                }
+                Field::RstRcvd => {
+                    assert_eq!(app.form.rst_sent, "599");
+                    assert_eq!(app.form.rst_rcvd, "59");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_clears_report_ownership_for_the_next_draft() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        for clear_with_escape in [false, true] {
+            let mut app = make_app();
+            app.form.focused = Field::RstSent;
+            app.form.field_selected = true;
+            for ch in ['5', '9'] {
+                handle_key(
+                    &mut app,
+                    make_key(KeyCode::Char(ch)),
+                    &tx,
+                    &lookup_tx,
+                    &rig_tx,
+                    "",
+                );
+            }
+            assert!(app.form.report_ownership.sent);
+            if clear_with_escape {
+                handle_key(
+                    &mut app,
+                    make_key(KeyCode::Esc),
+                    &tx,
+                    &lookup_tx,
+                    &rig_tx,
+                    "",
+                );
+            } else {
+                reset_saved_form(&mut app);
+            }
+            assert!(!app.form.report_ownership.sent);
+            assert!(!app.form.report_ownership.received);
+            apply_rig_snapshot(
+                &mut app,
+                Some(rig_snapshot(7_030_000, Some("40M"), Some("CW"))),
+            );
+            assert_eq!(app.form.rst_sent, "599");
+            assert_eq!(app.form.rst_rcvd, "599");
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_selected_report_edit_is_a_new_inflight_draft() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.callsign = "N0CALL".into();
+        app.form.rst_sent = "5".into();
+        app.form.focused = Field::RstSent;
+        app.form.field_selected = true;
+        app.pending_save = Some((app.form.clone(), None, app.draft_generation));
+
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('5')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.form.rst_sent, "5");
+        assert!(app.form.report_ownership.sent);
+        assert_eq!(app.draft_generation, 1);
+        assert!(!app.pending_save.as_ref().unwrap().0.report_ownership.sent);
+        handle_event(
+            &mut app,
+            AppEvent::QsoLogged("q1".into()),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.form.callsign, "N0CALL");
+        assert!(app.form.report_ownership.sent);
+    }
+
+    #[tokio::test]
+    async fn historical_edit_mode_changes_keep_existing_report_reset_behavior() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.editing_local_id = Some("stored-qso".into());
+        app.form.focused = Field::RstSent;
+        app.form.field_selected = true;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('5')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('9')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(!app.form.report_ownership.sent);
+        app.form.focused = Field::Mode;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('c')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.form.rst_sent, "599");
+        assert_eq!(app.form.rst_rcvd, "599");
+    }
+
+    #[tokio::test]
+    async fn ignored_report_keys_do_not_claim_ownership() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.focused = Field::RstSent;
+        app.form.field_cursor = 0;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Backspace),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        app.view = View::Help;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('9')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(!app.form.report_ownership.sent);
+        assert_eq!(app.form.rst_sent, "59");
+    }
+
+    #[tokio::test]
+    async fn explicitly_cleared_report_stays_empty_after_rig_update() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.focused = Field::RstRcvd;
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Backspace, KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.form.rst_rcvd.is_empty());
+        assert!(app.form.report_ownership.received);
+        apply_rig_snapshot(
+            &mut app,
+            Some(rig_snapshot(7_030_000, Some("40M"), Some("CW"))),
+        );
+        assert_eq!(app.form.rst_sent, "599");
+        assert!(app.form.rst_rcvd.is_empty());
+    }
+
     #[test]
     fn reset_after_saving_retains_the_operating_frequency() {
         let mut app = make_app();

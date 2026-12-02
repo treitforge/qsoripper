@@ -162,11 +162,16 @@ public sealed class RigctldProvider : IRigControlProvider
                     }
                 }
 
-                var txPowerWatts = ReadOptionalTxPower(
-                    reader,
-                    writer,
-                    txFrequencyHz,
-                    txMode);
+                // Hamlib RFPOWER reads can change configured power. Use CatHub's cached watts.
+                writer.Write("l TX_POWER_WATTS\n");
+                var powerLine = TryReadOptionalLine(reader, "TX power");
+                double? txPowerWatts = null;
+                if (double.TryParse(powerLine, NumberStyles.Float, CultureInfo.InvariantCulture, out var watts)
+                    && double.IsFinite(watts)
+                    && watts >= 0)
+                {
+                    txPowerWatts = watts;
+                }
 
                 return new RigState(txFrequencyHz, txMode, frequencyRxHz, txPowerWatts);
             }
@@ -229,35 +234,6 @@ public sealed class RigctldProvider : IRigControlProvider
         {
             return null;
         }
-    }
-
-    private static double? ReadOptionalTxPower(
-        StreamReader reader,
-        StreamWriter writer,
-        ulong frequencyHz,
-        string rawMode)
-    {
-        writer.Write("l RFPOWER\n");
-        var relativeLine = TryReadOptionalLine(reader, "RF power");
-        if (relativeLine is null
-            || !double.TryParse(relativeLine, NumberStyles.Float, CultureInfo.InvariantCulture, out var relativePower)
-            || !double.IsFinite(relativePower)
-            || relativePower is < 0 or > 1)
-        {
-            return null;
-        }
-
-        writer.Write(string.Create(
-            CultureInfo.InvariantCulture,
-            $"2 {relativePower:R} {frequencyHz} {rawMode}\n"));
-        var milliwattsLine = TryReadOptionalLine(reader, "power conversion");
-        if (milliwattsLine is null
-            || !uint.TryParse(milliwattsLine, NumberStyles.None, CultureInfo.InvariantCulture, out var milliwatts))
-        {
-            return null;
-        }
-
-        return milliwatts / 1_000.0;
     }
 
     private static ulong ParseFrequency(string line)

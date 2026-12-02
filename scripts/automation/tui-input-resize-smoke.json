@@ -1,0 +1,18 @@
+{
+  "scenario": "tui-input-resize-smoke",
+  "fixture": "sample-tui",
+  "terminal": { "columns": 80, "rows": 24 },
+  "actions": [
+    { "type": "wait-for-text", "text": "QsoRipper Sample TUI", "source": "screen", "timeoutMs": 10000 },
+    { "type": "send-text", "text": "\u001b[C", "settleMs": 300 },
+    { "type": "wait-for-text", "text": "VK2QSO", "source": "screen", "timeoutMs": 5000 },
+    { "type": "resize", "columns": 120, "rows": 36, "settleMs": 300 },
+    { "type": "send-keys", "keys": "{tab}", "settleMs": 300 },
+    { "type": "send-text", "text": "cw", "delayMsBetweenChars": 20, "settleMs": 300 },
+    { "type": "wait-for-text", "text": "Filter: cw", "source": "screen", "timeoutMs": 5000 },
+    { "type": "wait-for-text", "text": "Keys: Left/Right tabs | Tab focus | Type filter | Up/Down select | Enter details | Esc clear/collapse | q quit", "source": "screen", "timeoutMs": 5000 },
+    { "type": "snapshot", "path": "resized" },
+    { "type": "send-keys", "keys": "{ctrl+c}" },
+    { "type": "wait-for-exit", "timeoutMs": 5000 }
+  ]
+}

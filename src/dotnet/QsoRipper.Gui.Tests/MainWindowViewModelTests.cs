@@ -11,6 +11,55 @@ namespace QsoRipper.Gui.Tests;
 
 public sealed class MainWindowViewModelTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RigPollStartedBeforeTrackingStopsDoesNotApplyAfterward(bool restartTracking)
+    {
+        var pending = new TaskCompletionSource<GetRigSnapshotResponse>();
+        var engine = new FakeEngineClient { RigSnapshotTask = pending.Task };
+        using var viewModel = new MainWindowViewModel(engine);
+        viewModel.ToggleRigControlCommand.Execute(null);
+        var poll = viewModel.PollRigAsync();
+        viewModel.ToggleRigControlCommand.Execute(null);
+        if (restartTracking)
+        {
+            viewModel.ToggleRigControlCommand.Execute(null);
+        }
+
+        pending.SetResult(new GetRigSnapshotResponse
+        {
+            Snapshot = new RigSnapshot
+            {
+                Status = RigConnectionStatus.Connected,
+                Band = Band._40M,
+                Mode = Mode.Cw,
+                FrequencyHz = 7_025_000,
+            },
+        });
+        await poll;
+
+        Assert.Equal(Band._20M, viewModel.Logger.SelectedBand.ProtoBand);
+        Assert.Equal(Mode.Ssb, viewModel.Logger.SelectedMode.ProtoMode);
+        Assert.Equal("14.225.000", viewModel.Logger.FrequencyMhz);
+    }
+
+    [Fact]
+    public async Task FailedRigPollDoesNotReplaceOffStatus()
+    {
+        var pending = new TaskCompletionSource<GetRigSnapshotResponse>();
+        using var viewModel = new MainWindowViewModel(new FakeEngineClient { RigSnapshotTask = pending.Task });
+        viewModel.ToggleRigControlCommand.Execute(null);
+        var poll = viewModel.PollRigAsync();
+        viewModel.ToggleRigControlCommand.Execute(null);
+        pending.SetException(new Grpc.Core.RpcException(
+            new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "Unavailable")));
+
+        await poll;
+
+        Assert.Equal("Rig: OFF", viewModel.RigStatusText);
+    }
+
     [Fact]
     public async Task SwitchingToFirstRunEngineOpensSetupWizard()
     {
@@ -278,6 +327,7 @@ public sealed class MainWindowViewModelTests
 
     private sealed class FakeEngineClient : IEngineClient
     {
+        public Task<GetRigSnapshotResponse>? RigSnapshotTask { get; init; }
         public GetSetupStatusResponse SetupStatus { get; init; } = new();
 
         public IReadOnlyList<QsoRecord> RecentQsos { get; init; } = [];
@@ -326,7 +376,7 @@ public sealed class MainWindowViewModelTests
             throw new NotImplementedException();
 
         public Task<GetRigSnapshotResponse> GetRigSnapshotAsync(CancellationToken ct = default) =>
-            Task.FromResult(new GetRigSnapshotResponse());
+            RigSnapshotTask ?? Task.FromResult(new GetRigSnapshotResponse());
 
         public Task<GetRigStatusResponse> GetRigStatusAsync(CancellationToken ct = default) =>
             Task.FromResult(new GetRigStatusResponse());

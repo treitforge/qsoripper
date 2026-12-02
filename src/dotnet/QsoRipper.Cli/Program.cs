@@ -1,8 +1,15 @@
+using System.Text;
 using Grpc.Core;
 using Grpc.Net.Client;
 using QsoRipper.Cli;
 using QsoRipper.Cli.Commands;
 using QsoRipper.EngineSelection;
+
+// The Win32 fallback reads redirected CLI output as UTF-8.
+if (OperatingSystem.IsWindows() && Console.IsOutputRedirected)
+{
+    Console.OutputEncoding = Encoding.UTF8;
+}
 
 var arguments = CliArgumentParser.Parse(args);
 

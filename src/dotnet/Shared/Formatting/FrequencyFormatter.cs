@@ -35,7 +35,9 @@ internal static class FrequencyFormatter
             return true;
         }
 
-        if (decimal.TryParse(normalized, NumberStyles.Float, CultureInfo.InvariantCulture, out var mhz) && mhz > 0)
+        if (decimal.TryParse(normalized, NumberStyles.Float, CultureInfo.InvariantCulture, out var mhz)
+            && mhz > 0
+            && mhz <= decimal.MaxValue / 1_000_000m)
         {
             var hzDecimal = decimal.Round(mhz * 1_000_000m, 0, MidpointRounding.AwayFromZero);
             if (hzDecimal > 0 && hzDecimal <= ulong.MaxValue)

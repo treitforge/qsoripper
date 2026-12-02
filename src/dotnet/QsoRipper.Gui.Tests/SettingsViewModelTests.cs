@@ -9,6 +9,70 @@ namespace QsoRipper.Gui.Tests;
 public class SettingsViewModelTests
 {
     [Fact]
+    public async Task LoadSettingsDoesNotWaitForDeviceDiscovery()
+    {
+        var devices = new TaskCompletionSource<IReadOnlyList<RadioMonitorDevice>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var viewModel = new SettingsViewModel(new UxFixtureEngineClient(new UxCaptureFixture()), () => devices.Task)
+        {
+            PendingPreselectDeviceOverride = "Saved output",
+            PendingPreselectIsLoopback = true
+        };
+
+        var load = viewModel.LoadAsync();
+        var completed = await Task.WhenAny(load, Task.Delay(TimeSpan.FromSeconds(1)));
+        devices.SetResult([RadioMonitorDeviceCatalog.SystemDefault]);
+        await load;
+
+        Assert.Same(load, completed);
+        Assert.Equal("Saved output", viewModel.ResolvedCaptureDevice);
+        Assert.True(viewModel.ResolvedIsLoopback);
+    }
+
+    [Fact]
+    public async Task DeviceDiscoveryPreservesSelectionChangedWhileLoading()
+    {
+        var devices = new TaskCompletionSource<IReadOnlyList<RadioMonitorDevice>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var viewModel = new SettingsViewModel(new UxFixtureEngineClient(new UxCaptureFixture()), () => devices.Task)
+        {
+            PendingPreselectDeviceOverride = "Saved output",
+            PendingPreselectIsLoopback = true
+        };
+        await viewModel.LoadAsync();
+        Assert.Equal("Saved output", viewModel.ResolvedCaptureDevice);
+        Assert.True(viewModel.ResolvedIsLoopback);
+
+        var refresh = viewModel.RefreshRadioMonitorDevicesAsync();
+        await viewModel.SaveCommand.ExecuteAsync(null);
+        Assert.True(viewModel.DidSave);
+        Assert.Equal("Saved output", viewModel.ResolvedCaptureDevice);
+        Assert.True(viewModel.ResolvedIsLoopback);
+        viewModel.PreselectRadioMonitorDevice(null, false);
+        devices.SetResult([RadioMonitorDeviceCatalog.SystemDefault, new RadioMonitorDevice("Saved output", true)]);
+        await refresh;
+
+        Assert.Equal(string.Empty, viewModel.ResolvedCaptureDevice);
+        Assert.False(viewModel.ResolvedIsLoopback);
+    }
+
+    [Fact]
+    public async Task DeviceDiscoveryPreservesUnavailableSavedDevice()
+    {
+        var viewModel = new SettingsViewModel(
+            new UxFixtureEngineClient(new UxCaptureFixture()),
+            () => Task.FromResult<IReadOnlyList<RadioMonitorDevice>>([RadioMonitorDeviceCatalog.SystemDefault]))
+        {
+            PendingPreselectDeviceOverride = "Unplugged radio",
+            PendingPreselectIsLoopback = false
+        };
+
+        await viewModel.LoadAsync();
+        await viewModel.RefreshRadioMonitorDevicesAsync();
+
+        Assert.Equal("Unplugged radio", viewModel.ResolvedCaptureDevice);
+        Assert.True(viewModel.SelectedRadioMonitorDevice!.IsUnavailable);
+    }
+
+    [Fact]
     public async Task SaveRejectsMalformedGridSquare()
     {
         var client = new UxFixtureEngineClient(new UxCaptureFixture());

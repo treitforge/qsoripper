@@ -210,6 +210,85 @@ public sealed class ManagedEngineStateTests : IDisposable
     }
 
     [Fact]
+    public async Task List_qsos_flushes_first_and_last_record_and_batches_intermediate_records()
+    {
+        var state = await CreateStateWithListRecordsAsync(70);
+        var writer = new RecordingListWriter();
+
+        await new ManagedLogbookGrpcService(state).ListQsos(new ListQsosRequest(), writer, new TestServerCallContext());
+
+        Assert.Equal(70, writer.Flags.Count);
+        Assert.Null(writer.Flags[0]);
+        Assert.Null(writer.Flags[^1]);
+        Assert.Contains(WriteFlags.BufferHint, writer.Flags);
+        Assert.True(writer.Flags.Count(f => f is null) > 2);
+        int buffered = 0;
+        foreach (var flag in writer.Flags)
+        {
+            buffered = flag is null ? 0 : buffered + 1;
+            Assert.True(buffered < 32);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task List_qsos_handles_empty_and_single_record_logs(int count)
+    {
+        var state = await CreateStateWithListRecordsAsync(count);
+        var writer = new RecordingListWriter();
+
+        await new ManagedLogbookGrpcService(state).ListQsos(new ListQsosRequest(), writer, new TestServerCallContext());
+
+        Assert.Equal(count, writer.Flags.Count);
+        Assert.All(writer.Flags, Assert.Null);
+    }
+
+    [Fact]
+    public async Task List_qsos_stops_when_the_request_is_cancelled()
+    {
+        var state = await CreateStateWithListRecordsAsync(5);
+        using var cancellation = new CancellationTokenSource();
+        var writer = new RecordingListWriter { AfterWrite = () => cancellation.Cancel() };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new ManagedLogbookGrpcService(state).ListQsos(
+            new ListQsosRequest(), writer, new TestServerCallContext(cancellation.Token)));
+        Assert.Single(writer.Flags);
+    }
+
+    [Fact]
+    public async Task List_qsos_waits_for_each_write_before_sending_the_next()
+    {
+        var state = await CreateStateWithListRecordsAsync(3);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writer = new RecordingListWriter { WaitForWrite = gate.Task };
+
+        var pending = new ManagedLogbookGrpcService(state).ListQsos(new ListQsosRequest(), writer, new TestServerCallContext());
+        Assert.Single(writer.Flags);
+        gate.SetResult();
+        await pending;
+        Assert.Equal(3, writer.Flags.Count);
+    }
+
+    private async Task<ManagedEngineState> CreateStateWithListRecordsAsync(int count)
+    {
+        var storage = new MemoryStorage();
+        for (int i = 0; i < count; i++)
+        {
+            await storage.Logbook.InsertQsoAsync(new QsoRecord
+            {
+                LocalId = $"test-{i}",
+                StationCallsign = "N0CALL",
+                WorkedCallsign = "W1AW",
+                Band = Band._20M,
+                Mode = Mode.Ssb,
+                UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UnixEpoch.AddMinutes(i)),
+            });
+        }
+        return new ManagedEngineState(Path.Combine(_tempDirectory, "config.toml"), storage);
+    }
+
+    [Fact]
     public async Task Sync_preflight_fails_before_streaming_when_qrz_is_unconfigured()
     {
         var writer = new TestServerStreamWriter<SyncWithQrzResponse>();
@@ -2210,7 +2289,22 @@ public sealed class ManagedEngineStateTests : IDisposable
         }
     }
 
-    private sealed class TestServerCallContext : ServerCallContext
+    private sealed class RecordingListWriter : IServerStreamWriter<ListQsosResponse>
+    {
+        public List<WriteFlags?> Flags { get; } = [];
+        public Action? AfterWrite { get; init; }
+        public Task? WaitForWrite { get; init; }
+        public WriteOptions? WriteOptions { get; set; }
+
+        public Task WriteAsync(ListQsosResponse message)
+        {
+            Flags.Add(WriteOptions?.Flags);
+            AfterWrite?.Invoke();
+            return WaitForWrite ?? Task.CompletedTask;
+        }
+    }
+
+    private sealed class TestServerCallContext(CancellationToken cancellationToken = default) : ServerCallContext
     {
         private readonly Metadata _responseTrailers = [];
         private readonly Dictionary<object, object> _userState = [];
@@ -2222,7 +2316,7 @@ public sealed class ManagedEngineStateTests : IDisposable
         protected override string PeerCore => "test-peer";
         protected override DateTime DeadlineCore => DateTime.UtcNow.AddMinutes(1);
         protected override Metadata RequestHeadersCore => [];
-        protected override CancellationToken CancellationTokenCore => CancellationToken.None;
+        protected override CancellationToken CancellationTokenCore => cancellationToken;
         protected override Metadata ResponseTrailersCore => _responseTrailers;
         protected override Status StatusCore { get => _status; set => _status = value; }
         protected override WriteOptions? WriteOptionsCore { get => _writeOptions; set => _writeOptions = value; }

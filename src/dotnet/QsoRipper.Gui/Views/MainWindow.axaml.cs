@@ -7,6 +7,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -52,6 +53,10 @@ internal sealed partial class MainWindow : Window
         _preferredMinHeight = MinHeight;
         _fileMenuItem = this.FindControl<MenuItem>("FileMenuItem");
         _appMenuBar = this.FindControl<Menu>("AppMenuBar");
+        if (_appMenuBar is not null)
+        {
+            _appMenuBar.Closed += (_, _) => SetMenuKeyboardHints(false);
+        }
         _recentQsoSearchBox = this.FindControl<TextBox>("RecentQsoSearchBox");
         _recentQsoGrid = this.FindControl<DataGrid>("RecentQsoGrid");
         if (_recentQsoGrid is not null)
@@ -67,6 +72,9 @@ internal sealed partial class MainWindow : Window
 
         DataContextChanged += OnDataContextChanged;
         BuildColumnMap();
+        TrackManualLoggerEdit("LoggerFrequencyBox", () => _viewModel?.Logger.NotifyFrequencyManuallySet());
+        TrackManualLoggerEdit("LoggerRstSentBox", () => _viewModel?.Logger.NotifyRstManuallySet());
+        TrackManualLoggerEdit("LoggerRstRcvdBox", () => _viewModel?.Logger.NotifyRstManuallySet());
 
         // Tunnel-phase Escape handler so overlay/menu/scrollviewer descendants
         // cannot swallow Escape before we get a chance to close the active
@@ -74,6 +82,70 @@ internal sealed partial class MainWindow : Window
         // (and certain menu states) is consumed before bubbling reaches us.
         AddHandler(KeyDownEvent, OnPreviewKeyDown, RoutingStrategies.Tunnel);
         AddHandler(KeyUpEvent, OnPreviewKeyUp, RoutingStrategies.Tunnel);
+        AddHandler(KeyDownEvent, OnMenuKeyboardHintKeyDown, RoutingStrategies.Tunnel, true);
+        AddHandler(KeyUpEvent, OnMenuKeyboardHintKeyUp, RoutingStrategies.Tunnel, true);
+        AddHandler(PointerPressedEvent, (_, _) => SetMenuKeyboardHints(false), RoutingStrategies.Tunnel, true);
+    }
+
+    private void OnMenuKeyboardHintKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (!IsAnyOverlayOpen()
+            && (e.Key is Key.LeftAlt or Key.RightAlt || e.KeyModifiers.HasFlag(KeyModifiers.Alt)))
+        {
+            SetMenuKeyboardHints(true);
+        }
+    }
+
+    private void OnMenuKeyboardHintKeyUp(object? sender, KeyEventArgs e)
+    {
+        if (e.Key is Key.LeftAlt or Key.RightAlt)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_appMenuBar?.IsOpen != true)
+                {
+                    SetMenuKeyboardHints(false);
+                }
+            }, DispatcherPriority.Input);
+        }
+    }
+
+    private void SetMenuKeyboardHints(bool show)
+    {
+        if (_appMenuBar is null)
+        {
+            return;
+        }
+
+        foreach (var item in _appMenuBar.GetLogicalDescendants().OfType<MenuItem>())
+        {
+            item.Classes.Set("keyboard-hints", show);
+        }
+    }
+
+    private void TrackManualLoggerEdit(string name, Action notify)
+    {
+        if (this.FindControl<TextBox>(name) is not { } box)
+        {
+            return;
+        }
+
+        box.AddHandler(TextInputEvent, (_, e) =>
+        {
+            if (!string.IsNullOrEmpty(e.Text))
+            {
+                notify();
+            }
+        }, RoutingStrategies.Tunnel);
+        box.AddHandler(KeyDownEvent, (_, e) =>
+        {
+            if (e.Key is Key.Back or Key.Delete)
+            {
+                notify();
+            }
+        }, RoutingStrategies.Tunnel);
+        box.AddHandler(TextBox.PastingFromClipboardEvent, (_, _) => notify(), RoutingStrategies.Bubble, true);
+        box.AddHandler(TextBox.CuttingToClipboardEvent, (_, _) => notify(), RoutingStrategies.Bubble, true);
     }
 
     private void OnPreviewKeyDown(object? sender, KeyEventArgs e)
@@ -901,11 +973,34 @@ internal sealed partial class MainWindow : Window
         }
 
         _viewModel.IsSettingsOpen = true;
+        GuiPerformanceTrace.Write("Settings.requested");
         var settingsVm = _viewModel.CreateSettingsViewModel();
         await settingsVm.LoadAsync();
+        GuiPerformanceTrace.Write("Settings.loaded");
 
         var dialog = new SettingsView { DataContext = settingsVm };
-        await dialog.ShowDialog(this);
+        GuiPerformanceTrace.Write("Settings.constructed");
+        var dialogTask = dialog.ShowDialog(this);
+        Dispatcher.UIThread.Post(async () =>
+        {
+            if (!dialog.IsVisible)
+            {
+                return;
+            }
+
+            try
+            {
+                GuiPerformanceTrace.Write("Settings.devices.start");
+                await settingsVm.RefreshRadioMonitorDevicesAsync();
+                GuiPerformanceTrace.Write("Settings.devices.complete");
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException)
+            {
+                GuiPerformanceTrace.Write("Settings.devices.error", ex.GetType().Name);
+                settingsVm.RadioMonitorBinaryStatus = "Unable to list audio devices.";
+            }
+        }, DispatcherPriority.Background);
+        await dialogTask;
         if (settingsVm.DidSave)
         {
             _viewModel.ApplySettingsUiPreferences(

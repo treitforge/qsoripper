@@ -227,7 +227,7 @@ Updates an existing QSO record by `local_id`.
    Clients that need the stored row call `GetQso`.
 
 The engine preserves all engine-owned fields from the existing row.
-These fields include `local_id`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
+These fields include `local_id`, `station_callsign`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
 They also include sync state, delete state, and optional QRZ linkage.
 The engine resolves records only by `local_id`.
 A missing ID is `INVALID_ARGUMENT`.
@@ -319,6 +319,9 @@ The operation supports these QSO fields:
 The operation does not create QSO rows.
 It does not call the QRZ Logbook API.
 It does not change `qrz_logid` or `sync_status`.
+It does not fill `worked_grid` for a callsign that contains `/`.
+The lookup record does not verify the operating location for that call.
+The operation keeps any existing `worked_grid` value.
 Repeated apply operations are idempotent.
 
 `BACKFILL_QSO_ENRICHMENT_MODE_UNSPECIFIED` uses preview behavior.
@@ -679,6 +682,18 @@ Returns the most recent normalized logging snapshot from the rig.
 
 **Error semantics:**
 - This RPC must always succeed. The engine reports rig errors in the snapshot `status` and `error_message` fields.
+
+#### Client logging behavior
+
+- With rig tracking on, a new QSO uses the latest complete, supported rig snapshot.
+- The client updates transmit frequency, band, and mode together. Callsign entry does not stop tracking.
+- An incomplete or unsupported snapshot does not change these three values.
+- If the rig disconnects, the draft keeps its current values.
+- With rig tracking off, the operator can set these values manually.
+- The client does not apply rig updates to a historical QSO during an edit.
+- The save request keeps the values from the start of the save.
+
+If the client records split receive values, it uses the same snapshot for the receive and transmit values.
 
 #### TestRigConnection
 

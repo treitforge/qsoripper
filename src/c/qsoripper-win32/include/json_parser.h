@@ -1,24 +1,17 @@
-/* json_parser.h — Minimal JSON value extractor for QsoRipper Win32
- *
- * KNOWN LIMITATIONS (by design for speed):
- *   - Key lookup uses strstr: matches the FIRST textual occurrence of
- *     "key" anywhere in the JSON. NOT depth-aware — nested objects with
- *     duplicate key names will return the wrong value.
- *   - String values are returned raw; JSON escape sequences (\n, \uXXXX,
- *     \\, \") are NOT decoded.
- *   - json_array_nth and json_array_count only work on arrays of objects
- *     ([ {...}, {...} ]). Primitive arrays are not supported.
- *   - Not a full JSON parser. Designed for flat, predictable JSON from
- *     QsoRipper CLI output where these limitations do not matter.
+/* Minimal JSON value extractor for QsoRipper Win32.
+ * Key lookup is limited to the outer object. Arrays must contain objects.
+ * This is not a full JSON parser.
  */
 #ifndef JSON_PARSER_H
 #define JSON_PARSER_H
 
 #include <stddef.h>
 
-/* Finds "key": "value" or "key": number/bool in a JSON string.
-   Returns a malloc'd string with the value, or NULL. Caller must free(). */
+/* Returns a decoded value or NULL. Caller must free the returned string. */
 char *json_get_string(const char *json, const char *key);
+
+/* Returns an object value or NULL. Caller must free the returned string. */
+char *json_get_object(const char *json, const char *key);
 
 /* Finds "key": <number> and returns the double value, or dflt if not found. */
 double json_get_double(const char *json, const char *key, double dflt);

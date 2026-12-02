@@ -39,6 +39,52 @@ public sealed class EnrichmentBackfillTests : IDisposable
     }
 
     [Fact]
+    public async Task Apply_does_not_fill_grid_for_portable_callsigns()
+    {
+        var storage = new MemoryStorage();
+        await storage.Logbook.InsertQsoAsync(CreateQso("portable", "W1AW/P"));
+        var manual = CreateQso("manual", "W1AW/8");
+        manual.WorkedGrid = "EM10";
+        await storage.Logbook.InsertQsoAsync(manual);
+        await storage.Logbook.InsertQsoAsync(CreateQso("normal", "W1AW"));
+        var state = new ManagedEngineState(_configPath, storage, new FakeLookupCoordinator(FoundRecord()));
+
+        await CollectAsync(state, new BackfillQsoEnrichmentRequest { Mode = BackfillQsoEnrichmentMode.Apply });
+
+        var portable = (await storage.Logbook.GetQsoAsync("portable"))!;
+        Assert.False(portable.HasWorkedGrid);
+        Assert.Equal("Ada Lovelace", portable.WorkedOperatorName);
+        Assert.Equal("EM10", (await storage.Logbook.GetQsoAsync("manual"))!.WorkedGrid);
+        Assert.Equal("FN31", (await storage.Logbook.GetQsoAsync("normal"))!.WorkedGrid);
+    }
+
+    [Fact]
+    public async Task Portable_record_with_only_grid_missing_is_not_a_candidate()
+    {
+        var storage = new MemoryStorage();
+        var qso = CreateQso("portable", "W1AW/P");
+        qso.WorkedOperatorName = "Ada Lovelace";
+        qso.WorkedCountry = "United States";
+        qso.WorkedDxcc = 291;
+        qso.WorkedState = "CT";
+        qso.WorkedCounty = "Hartford";
+        qso.WorkedCqZone = 5;
+        qso.WorkedItuZone = 8;
+        qso.WorkedContinent = "NA";
+        qso.WorkedLatitude = 41.7;
+        qso.WorkedLongitude = -72.7;
+        await storage.Logbook.InsertQsoAsync(qso);
+        var coordinator = new FakeLookupCoordinator(FoundRecord());
+        var state = new ManagedEngineState(_configPath, storage, coordinator);
+
+        var updates = await CollectAsync(state, new BackfillQsoEnrichmentRequest { Mode = BackfillQsoEnrichmentMode.Apply });
+
+        Assert.Equal(0ul, updates[^1].Candidates);
+        Assert.Equal(0, coordinator.LookupCount);
+        Assert.False((await storage.Logbook.GetQsoAsync("portable"))!.HasWorkedGrid);
+    }
+
+    [Fact]
     public async Task Apply_fills_blank_fields_without_overwrite_or_sync_changes_and_excludes_deleted()
     {
         var storage = new MemoryStorage();

@@ -25,7 +25,10 @@ pub(crate) enum AppEvent {
     /// 1-second clock tick for updating the time display.
     Tick,
     /// Result of a callsign lookup; `None` if not found or lookup failed.
-    LookupResult(Option<CallsignInfo>),
+    LookupResult {
+        callsign: String,
+        result: Result<Option<CallsignInfo>, String>,
+    },
     /// Current space weather snapshot; `None` if unavailable.
     SpaceWeather(Option<SpaceWeatherInfo>),
     /// Current rig control snapshot; `None` if unavailable.
@@ -48,6 +51,8 @@ pub(crate) enum AppEvent {
     PurgeFailed(String),
     /// Refreshed snapshot of recent QSOs.
     RecentQsos(Vec<RecentQso>),
+    /// A recent QSO list request failed.
+    RecentQsosFailed(String),
     /// Background name enrichment result for one QSO in the recent list.
     QsoNameEnriched {
         /// The QSO whose name was resolved.
@@ -105,30 +110,68 @@ pub(crate) fn spawn_clock_task(tx: mpsc::UnboundedSender<AppEvent>) {
 /// Watches for callsign changes on `lookup_rx`, debounces by 250 ms, then fires a
 /// gRPC lookup and sends [`AppEvent::LookupResult`] to `event_tx`.
 pub(crate) fn spawn_lookup_task(
-    mut lookup_rx: watch::Receiver<String>,
+    lookup_rx: watch::Receiver<String>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     channel: Channel,
 ) {
+    spawn_lookup_task_with(lookup_rx, event_tx, move |callsign| {
+        let channel = channel.clone();
+        async move {
+            grpc::lookup_callsign(channel, &callsign)
+                .await
+                .map_err(|_| "Callsign lookup failed".to_string())
+        }
+    });
+}
+
+fn spawn_lookup_task_with<F, Fut>(
+    mut lookup_rx: watch::Receiver<String>,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    lookup: F,
+) where
+    F: Fn(String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<Option<CallsignInfo>, String>> + Send + 'static,
+{
     tokio::spawn(async move {
         loop {
             if lookup_rx.changed().await.is_err() {
                 break;
             }
-            let callsign = lookup_rx.borrow().clone();
-            if callsign.len() < 3 {
-                let _ = event_tx.send(AppEvent::LookupResult(None));
-                continue;
-            }
-            time::sleep(Duration::from_millis(250)).await;
-            let current = lookup_rx.borrow().clone();
-            if current != callsign {
-                continue;
-            }
-            let result = grpc::lookup_callsign(channel.clone(), &callsign)
-                .await
-                .ok()
-                .flatten();
-            if event_tx.send(AppEvent::LookupResult(result)).is_err() {
+            loop {
+                let callsign = lookup_rx.borrow_and_update().clone();
+                if callsign.len() < 3 {
+                    if event_tx
+                        .send(AppEvent::LookupResult {
+                            callsign,
+                            result: Ok(None),
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    break;
+                }
+                tokio::select! {
+                    changed = lookup_rx.changed() => {
+                        if changed.is_err() { return; }
+                        continue;
+                    }
+                    () = time::sleep(Duration::from_millis(250)) => {}
+                }
+                let result = tokio::select! {
+                    biased;
+                    changed = lookup_rx.changed() => {
+                        if changed.is_err() { return; }
+                        continue;
+                    }
+                    result = lookup(callsign.clone()) => result,
+                };
+                if event_tx
+                    .send(AppEvent::LookupResult { callsign, result })
+                    .is_err()
+                {
+                    return;
+                }
                 break;
             }
         }
@@ -233,6 +276,45 @@ pub(crate) fn spawn_engine_health_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slow_lookup_does_not_block_a_new_callsign() -> Result<(), Box<dyn std::error::Error>> {
+        let (callsigns, receiver) = watch::channel(String::new());
+        let (events, mut results) = mpsc::unbounded_channel();
+        let (started, mut requests) = mpsc::unbounded_channel();
+        spawn_lookup_task_with(receiver, events, move |callsign| {
+            let started = started.clone();
+            async move {
+                let _ = started.send(callsign.clone());
+                if callsign == "W1AAA" {
+                    std::future::pending::<()>().await;
+                }
+                Ok(None)
+            }
+        });
+
+        callsigns.send("W1AAA".into())?;
+        assert_eq!(
+            time::timeout(Duration::from_secs(2), requests.recv())
+                .await?
+                .ok_or("lookup task stopped")?,
+            "W1AAA"
+        );
+        callsigns.send("W1BBB".into())?;
+        assert_eq!(
+            time::timeout(Duration::from_secs(2), requests.recv())
+                .await?
+                .ok_or("lookup task stopped")?,
+            "W1BBB"
+        );
+        let result = time::timeout(Duration::from_secs(2), results.recv())
+            .await?
+            .ok_or("lookup task stopped")?;
+        assert!(
+            matches!(result, AppEvent::LookupResult { callsign, result: Ok(None) } if callsign == "W1BBB")
+        );
+        Ok(())
+    }
 
     #[test]
     fn rig_poll_interval_stays_interactive() {

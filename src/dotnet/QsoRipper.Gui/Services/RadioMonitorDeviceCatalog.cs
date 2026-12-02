@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
+using QsoRipper.Gui.Utilities;
 
 namespace QsoRipper.Gui.Services;
 
@@ -57,7 +58,9 @@ internal static class RadioMonitorDeviceCatalog
     internal static async Task<IReadOnlyList<RadioMonitorDevice>> ListAsync(
         CancellationToken cancellationToken = default)
     {
+        GuiPerformanceTrace.Write("Settings.catalog.locate.start");
         var binary = CwDecoderProcessSampleSource.LocateBinary();
+        GuiPerformanceTrace.Write("Settings.catalog.locate.complete");
         if (binary is null)
         {
             return new List<RadioMonitorDevice> { SystemDefault };
@@ -73,6 +76,7 @@ internal static class RadioMonitorDeviceCatalog
 
         try
         {
+            GuiPerformanceTrace.Write("Settings.catalog.process.start");
             using var process = Process.Start(psi);
             if (process is null)
             {
@@ -81,9 +85,12 @@ internal static class RadioMonitorDeviceCatalog
 
             var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            GuiPerformanceTrace.Write("Settings.catalog.process.exited");
             var stdout = await stdoutTask.ConfigureAwait(false);
 
-            return Parse(stdout);
+            var devices = Parse(stdout);
+            GuiPerformanceTrace.Write("Settings.catalog.parse.complete");
+            return devices;
         }
         catch (OperationCanceledException)
         {

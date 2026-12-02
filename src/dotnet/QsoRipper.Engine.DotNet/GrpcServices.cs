@@ -252,6 +252,8 @@ internal sealed class ManagedDeveloperControlGrpcService(ManagedEngineState stat
 internal sealed class ManagedLogbookGrpcService(ManagedEngineState state)
     : LogbookService.LogbookServiceBase
 {
+    private const int ListFlushInterval = 32;
+    private static readonly WriteOptions BufferedListWrite = new(WriteFlags.BufferHint);
     public override Task<LogQsoResponse> LogQso(LogQsoRequest request, ServerCallContext context)
     {
         try
@@ -392,6 +394,7 @@ internal sealed class ManagedLogbookGrpcService(ManagedEngineState state)
         IServerStreamWriter<ListQsosResponse> responseStream,
         ServerCallContext context)
     {
+        context.CancellationToken.ThrowIfCancellationRequested();
         IReadOnlyList<QsoRecord> qsos;
         try
         {
@@ -402,9 +405,13 @@ internal sealed class ManagedLogbookGrpcService(ManagedEngineState state)
             throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
         }
 
-        foreach (var qso in qsos)
+        for (int index = 0; index < qsos.Count; index++)
         {
-            await responseStream.WriteAsync(new ListQsosResponse { Qso = qso });
+            context.CancellationToken.ThrowIfCancellationRequested();
+            // Flush the first record promptly and limit each buffered group.
+            bool flush = index == 0 || index == qsos.Count - 1 || index % ListFlushInterval == 0;
+            responseStream.WriteOptions = flush ? null : BufferedListWrite;
+            await responseStream.WriteAsync(new ListQsosResponse { Qso = qsos[index] });
         }
     }
 

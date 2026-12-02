@@ -69,7 +69,10 @@ internal static class CliHelpText
                   --at <time>          QSO time (default: now). Relative (30.minutes) or absolute.
                   --rst-sent <rst>     RST sent (e.g., 59, 599)
                   --rst-rcvd <rst>     RST received
-                  --freq <khz>         Frequency in kHz (e.g., 14074)
+                  --freq <mhz>         Frequency in MHz, such as 14.074.123
+                  --grid <grid>        Worked station grid square
+                  --country <name>     Worked station country
+                  --cq-zone <zone>     Worked station CQ zone (1 through 40)
                   --comment <text>     Comment text
                   --notes <text>       Notes text
                   --no-enrich          Skip automatic QRZ lookup enrichment
@@ -111,11 +114,13 @@ internal static class CliHelpText
 
                 Update fields on an existing QSO.
 
+                  --call <call>        Change the worked callsign
                   --at <time>          Change timestamp. Relative (30.minutes) or absolute.
                   --grid <grid>        Set grid square (e.g., CN87)
                   --country <name>     Set country
+                  --cq-zone <zone>     Set CQ zone (1 through 40). An empty value clears it.
                   --state <abbr>       Set state (e.g., WA)
-                  --freq <khz>         Set frequency in kHz
+                  --freq <mhz>         Set frequency in MHz
                   --band <band>        Change band
                   --mode <mode>        Change mode
                   --rst-sent <rst>     Update RST sent
@@ -124,7 +129,7 @@ internal static class CliHelpText
                   --enrich             Re-run QRZ lookup enrichment
 
                 Examples:
-                  update abc123 --grid CN87 --freq 14074
+                  update abc123 --grid CN87 --freq 14.074
                   update abc123 --at "2026-04-12T01:51:00Z"
                   update abc123 --enrich
                 """,

@@ -542,6 +542,9 @@ typedef struct QsrSpaceWeather {
 /**
  * Connect to the QsoRipper engine at the given endpoint.
  *
+ * Calls may share the handle when their input and output buffers do not alias.
+ * Wait for all calls to finish before disconnecting the handle.
+ *
  * # Parameters
  * - `endpoint`: Null-terminated UTF-8 string, e.g. `"http://127.0.0.1:50051"`.
  *
@@ -558,6 +561,7 @@ struct QsrClient *qsr_connect(const char *endpoint);
  *
  * # Safety
  * `client` must be a pointer returned by `qsr_connect`, or null (no-op).
+ * No other call may use the handle during or after disconnect.
  */
 void qsr_disconnect(struct QsrClient *client);
 
@@ -581,6 +585,21 @@ int32_t qsr_log_qso(struct QsrClient *client,
                     const struct QsrLogQsoRequest *req,
                     struct QsrLogQsoResult *out);
 
+/* Log a QSO with an exact frequency in Hz. Zero clears the frequency. */
+int32_t qsr_log_qso_hz(struct QsrClient *client,
+                       const struct QsrLogQsoRequest *req,
+                       struct QsrLogQsoResult *out,
+                       uint64_t frequency_hz);
+
+/* Save exact Hz and UTF-8 report text (maximum 255 bytes per report).
+ * Empty strings clear the reports. Report pointers must not be null. */
+int32_t qsr_log_qso_hz_reports(struct QsrClient *client,
+                               const struct QsrLogQsoRequest *req,
+                               struct QsrLogQsoResult *out,
+                               uint64_t frequency_hz,
+                               const char *sent,
+                               const char *received);
+
 /**
  * Update an existing QSO.
  *
@@ -591,6 +610,19 @@ int32_t qsr_log_qso(struct QsrClient *client,
  * `client` and `req` must be valid pointers.
  */
 int32_t qsr_update_qso(struct QsrClient *client, const struct QsrUpdateQsoRequest *req);
+
+/* Update a QSO with an exact frequency in Hz. Zero clears the frequency. */
+int32_t qsr_update_qso_hz(struct QsrClient *client,
+                          const struct QsrUpdateQsoRequest *req,
+                          uint64_t frequency_hz);
+
+/* Bits 0 and 1 select sent and received reports to update. */
+int32_t qsr_update_qso_hz_reports(struct QsrClient *client,
+                                  const struct QsrUpdateQsoRequest *req,
+                                  uint64_t frequency_hz,
+                                  const char *sent,
+                                  const char *received,
+                                  uint32_t report_changes);
 
 /**
  * Get a single QSO by local UUID.

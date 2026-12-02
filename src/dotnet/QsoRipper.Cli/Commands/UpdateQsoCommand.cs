@@ -10,7 +10,7 @@ internal static class UpdateQsoCommand
 {
     public static async Task<int> RunAsync(GrpcChannel channel, string localId, string[] args)
     {
-        if (args.Length == 0 || args.Any(static a => a is "help" or "-?" or "--help"))
+        if (args.Length == 0 || CliCommandMetadata.HasHelpArgument("update", args))
         {
             Console.WriteLine(CliHelpText.GetCommandHelp("update"));
             return args.Length == 0 ? 1 : 0;
@@ -75,6 +75,12 @@ internal static class UpdateQsoCommand
         {
             switch (args[i])
             {
+                case "--call" when i < args.Length - 1:
+                    qso.WorkedCallsign = args[++i].ToUpperInvariant();
+                    break;
+                case "--call":
+                    error = "Missing value for --call.";
+                    return false;
                 case "--grid" when i < args.Length - 1:
                     qso.WorkedGrid = args[++i].ToUpperInvariant();
                     break;
@@ -86,6 +92,26 @@ internal static class UpdateQsoCommand
                     break;
                 case "--country":
                     error = "Missing value for --country.";
+                    return false;
+                case "--cq-zone" when i < args.Length - 1:
+                    var zone = args[++i];
+                    if (zone.Length == 0)
+                    {
+                        qso.ClearWorkedCqZone();
+                    }
+                    else if (LogQsoCommand.TryParseCqZone(zone, out var cqZone))
+                    {
+                        qso.WorkedCqZone = cqZone;
+                    }
+                    else
+                    {
+                        error = "Invalid CQ zone. Use a number from 1 through 40.";
+                        return false;
+                    }
+
+                    break;
+                case "--cq-zone":
+                    error = "Missing value for --cq-zone.";
                     return false;
                 case "--state" when i < args.Length - 1:
                     qso.WorkedState = args[++i].ToUpperInvariant();

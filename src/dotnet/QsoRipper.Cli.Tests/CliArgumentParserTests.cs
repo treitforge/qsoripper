@@ -198,6 +198,36 @@ public class CliArgumentParserTests
     }
 
     [Theory]
+    [InlineData("log", "help")]
+    [InlineData("log", "--endpoint")]
+    [InlineData("update", "--help")]
+    [InlineData("update", "--json")]
+    public void Parse_treats_qso_field_text_as_a_value(string command, string comment)
+    {
+        string[] bandAndMode = command == "log" ? ["20m", "SSB"] : [];
+        var arguments = CliArgumentParser.Parse(
+            ["--endpoint", "http://localhost:6001", command, "K7TST", .. bandAndMode,
+                "--comment", comment, "--notes", "--force", "--json"]);
+
+        Assert.Equal("http://localhost:6001", arguments.Endpoint);
+        Assert.Equal("K7TST", arguments.Callsign);
+        Assert.Equal([.. bandAndMode, "--comment", comment, "--notes", "--force"], arguments.RemainingArgs);
+        Assert.True(arguments.JsonOutput);
+        Assert.False(arguments.Force);
+        Assert.False(CliCommandMetadata.IsCommandHelp(arguments));
+    }
+
+    [Theory]
+    [InlineData("log")]
+    [InlineData("update")]
+    public void Parse_treats_standalone_qso_help_as_a_switch(string command)
+    {
+        var arguments = CliArgumentParser.Parse([command, "K7TST", "--help"]);
+
+        Assert.True(CliCommandMetadata.IsCommandHelp(arguments));
+    }
+
+    [Theory]
     [InlineData("http://localhost:50051", true)]
     [InlineData("https://example.com:7443", true)]
     [InlineData("localhost:50051", false)]

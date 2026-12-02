@@ -10,6 +10,202 @@ namespace QsoRipper.Gui.Tests;
 public sealed class FullQsoCardViewModelTests
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ChangingWorkedCallsignPreservesExplicitOrDerivedOperator(bool explicitOperator)
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "operator",
+            WorkedCallsign = "W1AW",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        };
+        if (explicitOperator)
+        {
+            original.WorkedOperatorCallsign = "K1OP";
+        }
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.WorkedCallsign = "K1ABC";
+        Assert.Equal(explicitOperator ? "K1OP" : "K1ABC", card.WorkedOperatorCallsign);
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastUpdatedQso);
+        if (explicitOperator)
+        {
+            Assert.Equal("K1OP", engine.LastUpdatedQso.WorkedOperatorCallsign);
+        }
+        else
+        {
+            Assert.False(engine.LastUpdatedQso.HasWorkedOperatorCallsign);
+        }
+    }
+
+    [Fact]
+    public async Task HistoricalGridEqualToLookupSurvivesCallsignChange()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["W1AW"] = LookupWithGrid("W1AW", "FN31");
+        var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "historical",
+            WorkedCallsign = "W1AW",
+            WorkedGrid = "FN31",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        });
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        card.WorkedCallsign = "K1ABC";
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.NotNull(engine.LastUpdatedQso);
+        Assert.Equal("FN31", engine.LastUpdatedQso.WorkedGrid);
+    }
+
+    [Fact]
+    public async Task ChangedCallsignImmediatelyClearsOnlyLookupOwnedFields()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["W1AW"] = LookupWithGrid("W1AW", "FN31");
+        var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "W1AW" });
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("FN31", card.WorkedGrid);
+        card.WorkedCallsign = "K1ABC";
+        Assert.Empty(card.WorkedGrid);
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.False(engine.LastLoggedQso.HasWorkedGrid);
+    }
+
+    [Fact]
+    public async Task ManuallyClearedLookupGridIsNotRestored()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["W1AW"] = LookupWithGrid("W1AW", "FN31");
+        var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "W1AW" });
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        card.WorkedGrid = string.Empty;
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Empty(card.WorkedGrid);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ObsoleteManualLookupDoesNotChangeNewCallsign(bool fails)
+    {
+        var engine = new RecordingEngineClient();
+        var pending = new TaskCompletionSource<LookupResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.PendingLookups["W1AW"] = pending;
+        var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "W1AW" });
+        var lookup = card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        card.WorkedCallsign = "K1ABC";
+        if (fails)
+        {
+            pending.SetException(new InvalidOperationException("old error"));
+        }
+        else
+        {
+            pending.SetResult(LookupWithGrid("W1AW", "FN31"));
+        }
+        await lookup;
+        Assert.Empty(card.WorkedGrid);
+        Assert.DoesNotContain("old error", card.LookupStatusText, StringComparison.Ordinal);
+    }
+
+    private static LookupResponse LookupWithGrid(string callsign, string grid) => new()
+    {
+        Result = new LookupResult { State = LookupState.Found, Record = new CallsignRecord { Callsign = callsign, GridSquare = grid } },
+    };
+
+    [Fact]
+    public async Task UnrelatedEditPreservesLossyDisplayedFields()
+    {
+        var engine = new RecordingEngineClient();
+        var sent = Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 7, 11, 2, 24, 37, TimeSpan.Zero).AddTicks(1234567));
+        var received = Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 7, 12, 2, 25, 42, TimeSpan.Zero).AddTicks(7654321));
+        var original = new QsoRecord
+        {
+            LocalId = "lossy",
+            WorkedCallsign = "W1AW",
+            StationCallsign = "K7RND",
+            UtcTimestamp = sent,
+            QslSentDate = sent,
+            QslReceivedDate = received,
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+            RstSent = new RstReport { Readability = 5 },
+            RstReceived = new RstReport { Raw = "-10", Readability = 1 },
+            Notes = "  note with spaces  ",
+            CwDecodeTranscript = "  transcript  ",
+            WorkedOperatorName = "  Name  ",
+            QslSentStatus = (QslStatus)999,
+        };
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.Comment = "updated";
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastUpdatedQso);
+        Assert.Equal(sent, engine.LastUpdatedQso.QslSentDate);
+        Assert.Equal(received, engine.LastUpdatedQso.QslReceivedDate);
+        Assert.Equal(original.RstSent, engine.LastUpdatedQso.RstSent);
+        Assert.Equal(original.RstReceived, engine.LastUpdatedQso.RstReceived);
+        Assert.Equal(original.Notes, engine.LastUpdatedQso.Notes);
+        Assert.Equal(original.CwDecodeTranscript, engine.LastUpdatedQso.CwDecodeTranscript);
+        Assert.Equal(original.WorkedOperatorName, engine.LastUpdatedQso.WorkedOperatorName);
+        Assert.False(engine.LastUpdatedQso.HasWorkedOperatorCallsign);
+        Assert.Equal((QslStatus)999, engine.LastUpdatedQso.QslSentStatus);
+    }
+
+    [Theory]
+    [InlineData("abc")]
+    [InlineData("0")]
+    [InlineData("-1")]
+    [InlineData("4294967296")]
+    public async Task InvalidCwSpeedDoesNotSave(string speed)
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "speed",
+            WorkedCallsign = "W1AW",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            CwDecodeRxWpm = 20,
+        };
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.CwDecodeRxWpmText = speed;
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Null(engine.LastUpdatedQso);
+        Assert.Contains("CW", card.StatusText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task UnrelatedEditPreservesUnknownBandAndMode()
+    {
+        var engine = new RecordingEngineClient();
+        var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "unknown",
+            WorkedCallsign = "W1AW",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = (Band)999,
+            Mode = (Mode)998,
+        });
+        card.Comment = "updated";
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.NotNull(engine.LastUpdatedQso);
+        Assert.Equal((Band)999, engine.LastUpdatedQso.Band);
+        Assert.Equal((Mode)998, engine.LastUpdatedQso.Mode);
+    }
+
+    [Theory]
     [InlineData("  hello  ")]
     [InlineData("hello\nworld")]
     [InlineData("hello\nOTHER=value")]
@@ -34,6 +230,41 @@ public sealed class FullQsoCardViewModelTests
         Assert.NotNull(engine.LastUpdatedQso);
         Assert.Equal(value, engine.LastUpdatedQso.ExtraFields["APP_TEST"]);
         Assert.Single(engine.LastUpdatedQso.ExtraFields);
+    }
+
+    [Fact]
+    public async Task ChangingModeClearsTheUnchangedOldSubmode()
+    {
+        var engine = new RecordingEngineClient();
+        var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "submode",
+            WorkedCallsign = "W1AW",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Mfsk,
+            Submode = "FT4",
+        });
+        card.SelectedMode = "SSB";
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastUpdatedQso);
+        Assert.Equal(Mode.Ssb, engine.LastUpdatedQso.Mode);
+        Assert.False(engine.LastUpdatedQso.HasSubmode);
+    }
+
+    [Theory]
+    [InlineData("W1AW/8")]
+    [InlineData("W1AW/P")]
+    [InlineData("DX/W1AW")]
+    public void NewCardDoesNotAutoFillSlashCallsignGrid(string callsign)
+    {
+        var engine = new RecordingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = callsign };
+        logger.AcceptLookupRecord(new CallsignRecord { Callsign = callsign, GridSquare = "FN31" });
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+
+        Assert.Empty(card.WorkedGrid);
     }
 
     [Fact]
@@ -411,7 +642,7 @@ public sealed class FullQsoCardViewModelTests
         await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
 
         Assert.Equal("W1AW", engine.LastLookupCallsign);
-        Assert.Equal("W1AW", card.WorkedOperatorCallsign);
+        Assert.Empty(card.WorkedOperatorCallsign);
         Assert.Equal("Hiram Maxim", card.WorkedOperatorName);
         Assert.Equal("FN31", card.WorkedGrid);
         Assert.Equal("United States", card.WorkedCountry);
@@ -613,6 +844,8 @@ public sealed class FullQsoCardViewModelTests
 
         public Dictionary<string, LookupResponse> LookupResponsesByCallsign { get; } =
             new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, TaskCompletionSource<LookupResponse>> PendingLookups { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
 
         public UpdateQsoResponse UpdateResponse { get; init; } = new UpdateQsoResponse { Success = true };
 
@@ -659,6 +892,11 @@ public sealed class FullQsoCardViewModelTests
         public Task<LookupResponse> LookupCallsignAsync(string callsign, CancellationToken ct = default)
         {
             LastLookupCallsign = callsign;
+
+            if (PendingLookups.TryGetValue(callsign, out var pending))
+            {
+                return pending.Task;
+            }
 
             if (LookupResponsesByCallsign.TryGetValue(callsign, out var response))
             {

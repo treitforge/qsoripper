@@ -57,6 +57,25 @@ impl<F: FnMut()> Drop for PanicCleanupGuard<F> {
 /// Application entry point.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args
+        .iter()
+        .skip(1)
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
+        println!("QsoRipper TUI\n\nUsage: qsoripper-tui [--engine <ENGINE>] [--endpoint <URL>]\n\nEngines: rust, rust-tonic, local-rust, dotnet, dotnet-aspnet, local-dotnet, managed\nAn explicit endpoint overrides the selected engine's default endpoint.\n\nOptions:\n  -h, --help     Show this help\n  -V, --version  Show version");
+        return Ok(());
+    }
+    if args
+        .iter()
+        .skip(1)
+        .any(|arg| matches!(arg.as_str(), "--version" | "-V"))
+    {
+        println!("qsoripper-tui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    validate_arguments(&args, std::env::var(ENGINE_ENV_VAR).ok().as_deref())
+        .map_err(anyhow::Error::msg)?;
     let endpoint = parse_endpoint_arg();
 
     enable_raw_mode()?;
@@ -83,6 +102,46 @@ async fn main() -> anyhow::Result<()> {
 /// Parse `--engine <id>` / `--endpoint <url>` from `argv`, using env overrides first.
 fn parse_endpoint_arg() -> String {
     resolve_endpoint_from_args_and_env(std::env::args(), |key| std::env::var(key).ok())
+}
+
+fn validate_arguments(args: &[String], engine_env: Option<&str>) -> Result<(), String> {
+    let mut engine = engine_env.unwrap_or("rust");
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--engine" | "--endpoint" => {
+                let value = iter
+                    .next()
+                    .filter(|v| !v.starts_with('-'))
+                    .ok_or_else(|| format!("{arg} requires a value"))?;
+                if arg == "--engine" {
+                    engine = value;
+                }
+            }
+            _ => return Err(format!("Unknown argument: {arg}. Use --help for usage.")),
+        }
+    }
+    if default_endpoint_for_engine(engine).is_none() {
+        return Err(format!(
+            "Unknown engine: {engine}. Use --help for supported engines."
+        ));
+    }
+    Ok(())
+}
+
+fn clear_lookup_owned_fields(app: &mut App) {
+    for field in app.lookup_owned_fields.drain(..) {
+        match field {
+            Field::Qth => app.form.qth.clear(),
+            Field::WorkedName => app.form.worked_name.clear(),
+            Field::WorkedGrid => app.form.worked_grid.clear(),
+            Field::WorkedCountry => app.form.worked_country.clear(),
+            Field::WorkedCqZone => app.form.worked_cq_zone.clear(),
+            Field::WorkedDxcc => app.form.worked_dxcc.clear(),
+            _ => {}
+        }
+    }
+    app.lookup_result = None;
 }
 
 fn resolve_endpoint_from_args_and_env<I, F>(args: I, env_lookup: F) -> String
@@ -154,20 +213,15 @@ async fn run<B: ratatui::backend::Backend>(
     spawn_engine_health_task(channel.clone(), event_tx.clone());
 
     // Prefetch recent QSOs on startup.
-    {
-        let tx = event_tx.clone();
-        let channel = channel.clone();
-        tokio::spawn(async move {
-            if let Ok(qsos) = grpc::list_recent_qsos(channel, 0).await {
-                let _ = tx.send(AppEvent::RecentQsos(qsos));
-            }
-        });
-    }
+    refresh_recent_qsos(&event_tx, &channel);
 
     terminal.draw(|f| ui::render_ui(&app, f))?;
 
     while app.running {
         if let Some(event) = event_rx.recv().await {
+            let size = terminal.size()?;
+            app.terminal_too_small = size.width < 80 || size.height < 24;
+            app.terminal_height = size.height;
             handle_event_with_channel(
                 &mut app,
                 event,
@@ -185,6 +239,7 @@ async fn run<B: ratatui::backend::Backend>(
 }
 
 /// Dispatch a single [`AppEvent`] to the appropriate handler.
+#[expect(clippy::too_many_lines, reason = "event routing is kept together")]
 fn handle_event_with_channel(
     app: &mut App,
     event: AppEvent,
@@ -200,7 +255,29 @@ fn handle_event_with_channel(
         AppEvent::Tick => {
             app.utc_now = qsoripper_core::utc::format_datetime(time::OffsetDateTime::now_utc());
         }
-        AppEvent::LookupResult(result) => apply_lookup_result(app, result),
+        AppEvent::LookupResult { callsign, result } => {
+            if app
+                .form
+                .callsign
+                .trim()
+                .eq_ignore_ascii_case(callsign.trim())
+            {
+                match result {
+                    Ok(Some(info)) => apply_lookup_result(app, Some(info)),
+                    Ok(None) => {
+                        clear_lookup_owned_fields(app);
+                        if callsign.trim().len() >= 3 {
+                            app.set_status("Callsign not found");
+                        }
+                    }
+                    Err(error) => {
+                        clear_lookup_owned_fields(app);
+                        app.set_error(error);
+                    }
+                }
+            }
+        }
+        AppEvent::RecentQsosFailed(error) => app.set_error(format!("Unable to load QSOs: {error}")),
         AppEvent::SpaceWeather(sw) => {
             if sw.is_some() {
                 app.space_weather = sw;
@@ -257,6 +334,7 @@ fn handle_event_with_channel(
         }
         AppEvent::RecentQsos(qsos) => {
             app.recent_qsos = qsos;
+            app.invalidate_qso_filter();
             // Clamp selection to the new filtered length.
             let max = app.filtered_qsos().len().saturating_sub(1);
             if let Some(sel) = app.qso_selected {
@@ -284,6 +362,7 @@ fn handle_event_with_channel(
         AppEvent::QsoNameEnriched { local_id, name } => {
             if let Some(q) = app.recent_qsos.iter_mut().find(|q| q.local_id == local_id) {
                 q.name = Some(name);
+                app.invalidate_qso_filter();
             }
         }
         AppEvent::EngineHealth(status) => {
@@ -305,14 +384,27 @@ fn pending_save_matches_form(app: &mut App) -> bool {
 fn reset_saved_form(app: &mut App) {
     let band_idx = app.form.band_idx;
     let mode_idx = app.form.mode_idx;
+    let frequency_mhz = std::mem::take(&mut app.form.frequency_mhz);
+    let rig_split = (app.rig_control_enabled && app.editing_local_id.is_none())
+        .then(|| app.last_rig_split.clone())
+        .flatten();
     app.draft_generation = app.draft_generation.wrapping_add(1);
     app.form = LogForm::new();
-    app.last_auto_rig_frequency_mhz = None;
     app.last_auto_rig_tx_power = None;
     app.form.band_idx = band_idx;
     app.form.mode_idx = mode_idx;
     app.form.on_band_change();
+    app.form.on_mode_change();
+    app.form.frequency_mhz = frequency_mhz;
+    if let Some((frequency_rx_hz, band_rx)) = rig_split {
+        app.form.rig_frequency_rx_hz = frequency_rx_hz;
+        app.form.rig_band_rx = band_rx;
+    } else {
+        app.last_rig_split = None;
+    }
     app.lookup_result = None;
+    app.lookup_owned_fields.clear();
+    app.lookup_manual_fields.clear();
     app.editing_local_id = None;
     app.editing_initial_form = None;
     app.editing_source_record = None;
@@ -345,48 +437,55 @@ fn handle_event(
 /// was in-flight, the returned callsign will no longer match the current input and the
 /// result is silently dropped.
 fn apply_lookup_result(app: &mut App, result: Option<app::CallsignInfo>) {
-    let current_call = app.form.callsign.trim().to_uppercase();
-    let result_matches = result.as_ref().map_or(current_call.is_empty(), |info| {
-        info.callsign.trim().eq_ignore_ascii_case(&current_call)
-    });
-    if !result_matches {
-        return;
-    }
-
     if app.editing_local_id.is_some() {
         app.lookup_result = result;
         return;
     }
 
     if let Some(ref info) = result {
-        if app.form.qth.is_empty() {
+        if app.form.qth.is_empty() && !app.lookup_manual_fields.contains(&Field::Qth) {
             if let Some(ref qth) = info.qth {
                 app.form.qth.clone_from(qth);
+                app.lookup_owned_fields.push(Field::Qth);
             }
         }
-        if app.form.worked_name.is_empty() {
+        if app.form.worked_name.is_empty() && !app.lookup_manual_fields.contains(&Field::WorkedName)
+        {
             if let Some(ref name) = info.name {
                 app.form.worked_name.clone_from(name);
+                app.lookup_owned_fields.push(Field::WorkedName);
             }
         }
-        if app.form.worked_grid.is_empty() {
+        if grpc::allow_lookup_grid(&app.form.callsign)
+            && app.form.worked_grid.is_empty()
+            && !app.lookup_manual_fields.contains(&Field::WorkedGrid)
+        {
             if let Some(ref grid) = info.grid {
                 app.form.worked_grid.clone_from(grid);
+                app.lookup_owned_fields.push(Field::WorkedGrid);
             }
         }
-        if app.form.worked_country.is_empty() {
+        if app.form.worked_country.is_empty()
+            && !app.lookup_manual_fields.contains(&Field::WorkedCountry)
+        {
             if let Some(ref country) = info.country {
                 app.form.worked_country.clone_from(country);
+                app.lookup_owned_fields.push(Field::WorkedCountry);
             }
         }
-        if app.form.worked_cq_zone.is_empty() {
+        if app.form.worked_cq_zone.is_empty()
+            && !app.lookup_manual_fields.contains(&Field::WorkedCqZone)
+        {
             if let Some(cq_zone) = info.cq_zone {
                 app.form.worked_cq_zone = cq_zone.to_string();
+                app.lookup_owned_fields.push(Field::WorkedCqZone);
             }
         }
-        if app.form.worked_dxcc.is_empty() {
+        if app.form.worked_dxcc.is_empty() && !app.lookup_manual_fields.contains(&Field::WorkedDxcc)
+        {
             if let Some(dxcc) = info.dxcc {
                 app.form.worked_dxcc = dxcc.to_string();
+                app.lookup_owned_fields.push(Field::WorkedDxcc);
             }
         }
     }
@@ -402,6 +501,25 @@ fn handle_key_with_channel(
     lookup_tx: &watch::Sender<String>,
     rig_enabled_tx: &watch::Sender<bool>,
 ) {
+    let field = app.form.focused;
+    let manual_edit = matches!(app.view, app::View::LogEntry | app::View::Advanced)
+        && !app.terminal_too_small
+        && (matches!(
+            key.code,
+            crossterm::event::KeyCode::Backspace | crossterm::event::KeyCode::Delete
+        ) || matches!(key.code, crossterm::event::KeyCode::Char('h' | 'H'))
+            && key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL)
+            || matches!(key.code, crossterm::event::KeyCode::Char(_))
+                && !key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL))
+        && !key.modifiers.contains(crossterm::event::KeyModifiers::ALT)
+        && !app.qso_list_focused
+        && !app.search_focused;
+    let old_callsign = app.form.callsign.clone();
+    let old_editing_id = app.editing_local_id.clone();
     let before = app.pending_save.as_ref().map(|_| {
         (
             app.form.clone(),
@@ -411,6 +529,28 @@ fn handle_key_with_channel(
         )
     });
     handle_key_inner(app, key, channel, event_tx, lookup_tx, rig_enabled_tx);
+    if manual_edit
+        && matches!(
+            field,
+            Field::Qth
+                | Field::WorkedName
+                | Field::WorkedGrid
+                | Field::WorkedCountry
+                | Field::WorkedCqZone
+                | Field::WorkedDxcc
+        )
+    {
+        app.lookup_owned_fields.retain(|owned| *owned != field);
+        if !app.lookup_manual_fields.contains(&field) {
+            app.lookup_manual_fields.push(field);
+        }
+    }
+    if !app.form.callsign.eq_ignore_ascii_case(&old_callsign)
+        && app.editing_local_id == old_editing_id
+    {
+        clear_lookup_owned_fields(app);
+        app.lookup_manual_fields.clear();
+    }
     if let Some((form, editing_id, timer_active, started_at)) = before {
         if !app.form.has_same_values(&form)
             || app.editing_local_id != editing_id
@@ -443,6 +583,10 @@ fn handle_key_inner(
         return;
     }
 
+    if app.terminal_too_small {
+        return;
+    }
+
     // F8 toggles rig control from any state.
     if matches!(key.code, KeyCode::F(8)) {
         app.toggle_rig_control();
@@ -456,7 +600,30 @@ fn handle_key_inner(
     }
 
     if matches!(app.view, app::View::Help) {
-        app.view = app::View::LogEntry;
+        match key.code {
+            KeyCode::Up => app.help_scroll = app.help_scroll.saturating_sub(1),
+            KeyCode::Down => {
+                app.help_scroll = app
+                    .help_scroll
+                    .saturating_add(1)
+                    .min(ui::help_max_scroll(app.terminal_height));
+            }
+            KeyCode::PageUp => app.help_scroll = app.help_scroll.saturating_sub(10),
+            KeyCode::PageDown => {
+                app.help_scroll = app
+                    .help_scroll
+                    .saturating_add(10)
+                    .min(ui::help_max_scroll(app.terminal_height));
+            }
+            KeyCode::Esc | KeyCode::F(1) => {
+                app.view = if app.help_return_advanced {
+                    app::View::Advanced
+                } else {
+                    app::View::LogEntry
+                };
+            }
+            _ => {}
+        }
         return;
     }
 
@@ -475,8 +642,22 @@ fn handle_key_inner(
         return;
     }
 
+    if app.qso_list_focused && matches!(key.code, KeyCode::F(1 | 4)) {
+        app.qso_list_focused = false;
+        app.qso_selected = None;
+    }
+
     if app.qso_list_focused {
         handle_qso_list_key(app, key, lookup_tx);
+        return;
+    }
+
+    if matches!(app.view, app::View::Advanced)
+        && is_engine_owned_field(app.form.focused)
+        && (matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
+            || matches!(key.code, KeyCode::Char(_)) && !key.modifiers.contains(KeyModifiers::ALT))
+    {
+        app.set_error("This field is managed by the engine");
         return;
     }
 
@@ -501,7 +682,11 @@ fn handle_key_inner(
             app::View::Advanced => app.form.prev_advanced_field(),
             _ => app.form.prev_field(),
         },
-        KeyCode::F(1) => app.view = app::View::Help,
+        KeyCode::F(1) => {
+            app.help_return_advanced = matches!(app.view, app::View::Advanced);
+            app.help_scroll = 0;
+            app.view = app::View::Help;
+        }
         KeyCode::F(2) => match app.view {
             app::View::Advanced => {
                 app.view = app::View::LogEntry;
@@ -516,13 +701,16 @@ fn handle_key_inner(
             }
             app::View::Help | app::View::ConfirmDeleteQso | app::View::ConfirmPurge => {}
         },
-        KeyCode::F(3) => {
-            if !app.filtered_qsos().is_empty() {
+        KeyCode::F(3) if matches!(app.view, app::View::LogEntry) => {
+            if app.filtered_qsos().is_empty() {
+                app.set_status("Refreshing QSOs");
+                refresh_recent_qsos(event_tx, channel);
+            } else {
                 app.qso_list_focused = true;
                 app.qso_selected = Some(0);
             }
         }
-        KeyCode::F(4) => {
+        KeyCode::F(4) if matches!(app.view, app::View::LogEntry) => {
             app.search_focused = true;
             app.qso_list_focused = false;
         }
@@ -540,6 +728,12 @@ fn handle_key_inner(
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
             spawn_log_qso(app, event_tx, channel);
         }
+        KeyCode::Enter
+            if matches!(app.view, app::View::Advanced)
+                && app.form.focused == Field::ExtraFields =>
+        {
+            app.form.insert_char_at_cursor('\n');
+        }
         KeyCode::Home => app.form.move_cursor_home(),
         KeyCode::End => app.form.move_cursor_end(),
         KeyCode::Esc => match app.view {
@@ -551,9 +745,11 @@ fn handle_key_inner(
             app::View::LogEntry => {
                 app.draft_generation = app.draft_generation.wrapping_add(1);
                 app.form = LogForm::new();
-                app.last_auto_rig_frequency_mhz = None;
+                app.last_rig_split = None;
                 app.last_auto_rig_tx_power = None;
                 app.lookup_result = None;
+                app.lookup_owned_fields.clear();
+                app.lookup_manual_fields.clear();
                 app.editing_local_id = None;
                 app.editing_initial_form = None;
                 app.editing_source_record = None;
@@ -561,7 +757,9 @@ fn handle_key_inner(
             }
             app::View::Help | app::View::ConfirmDeleteQso | app::View::ConfirmPurge => {}
         },
-        KeyCode::Backspace | KeyCode::Delete if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('h' | 'H')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
             clear_focused_field(app, lookup_tx);
         }
         KeyCode::Left if app.form.is_cycle_field() => cycle_left(app),
@@ -584,6 +782,7 @@ fn handle_key_inner(
                 let _ = lookup_tx.send(callsign);
             }
         }
+        KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {}
         KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => {
             jump_to_field(app, c);
         }
@@ -592,12 +791,36 @@ fn handle_key_inner(
     }
 }
 
+fn is_engine_owned_field(field: Field) -> bool {
+    matches!(
+        field,
+        Field::StationCallsign
+            | Field::LotwSent
+            | Field::LotwReceived
+            | Field::QrzLogId
+            | Field::QrzBookId
+            | Field::SnapshotProfileName
+            | Field::SnapshotStationCallsign
+            | Field::SnapshotOperatorCallsign
+            | Field::SnapshotOperatorName
+            | Field::SnapshotGrid
+            | Field::SnapshotCountry
+            | Field::SnapshotState
+            | Field::SnapshotCounty
+            | Field::SnapshotArrlSection
+            | Field::SnapshotDxcc
+            | Field::SnapshotCqZone
+            | Field::SnapshotItuZone
+            | Field::SnapshotLatitude
+            | Field::SnapshotLongitude
+    )
+}
+
 fn clear_focused_field(app: &mut App, lookup_tx: &watch::Sender<String>) {
     let focused = app.form.focused;
     app.form.clear_focused_text_field();
     if focused == Field::Callsign {
         let _ = lookup_tx.send(app.form.callsign.clone());
-        app.lookup_result = None;
     }
 }
 
@@ -1036,7 +1259,7 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
     let advanced_tab = app.form.advanced_tab;
     app.draft_generation = app.draft_generation.wrapping_add(1);
     app.form = LogForm::new();
-    app.last_auto_rig_frequency_mhz = None;
+    app.last_rig_split = None;
     app.last_auto_rig_tx_power = None;
     app.form.advanced_tab = advanced_tab;
 
@@ -1189,6 +1412,9 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
     app.qso_list_focused = false;
     app.qso_selected = None;
     app.editing_local_id = Some(local_id.to_string());
+    app.lookup_owned_fields.clear();
+    app.lookup_manual_fields.clear();
+    app.lookup_result = None;
     app.editing_initial_form = Some(app.form.clone());
     app.editing_source_record = Some(qso.source_record.clone());
     if matches!(app.view, app::View::Advanced) {
@@ -1225,14 +1451,7 @@ fn spawn_log_qso(
     if editing_id.is_none() && app.qso_timer_active {
         form_snap.time_off = qsoripper_core::utc::format_minutes(time::OffsetDateTime::now_utc());
     }
-    let lookup_snap = app.lookup_result.as_ref().map(|info| {
-        (
-            info.grid.clone(),
-            info.country.clone(),
-            info.cq_zone,
-            info.dxcc,
-        )
-    });
+    let lookup_snap = None;
 
     // Capture the original QsoRecord for lossless round-trip during edits.
     let base_record = app.editing_source_record.clone();
@@ -1343,18 +1562,15 @@ fn refresh_recent_qsos(
     let tx = event_tx.clone();
     let channel = channel.clone();
     tokio::spawn(async move {
-        if let Ok(qsos) = grpc::list_recent_qsos(channel, 0).await {
-            let _ = tx.send(AppEvent::RecentQsos(qsos));
-        }
+        let event = match grpc::list_recent_qsos(channel, 0).await {
+            Ok(qsos) => AppEvent::RecentQsos(qsos),
+            Err(error) => AppEvent::RecentQsosFailed(error.to_string()),
+        };
+        let _ = tx.send(event);
     });
 }
 
-/// Apply a rig snapshot to app state, with conservative form auto-population.
-///
-/// Only auto-populates form fields when:
-/// - Rig status is `Connected`
-/// - Not editing an existing QSO
-/// - The operator hasn't manually entered the field
+/// Apply a complete rig operating tuple to a new QSO draft.
 fn apply_rig_snapshot(app: &mut App, rig: Option<app::RigInfo>) {
     use crate::app::RigStatus;
 
@@ -1368,48 +1584,42 @@ fn apply_rig_snapshot(app: &mut App, rig: Option<app::RigInfo>) {
         && app.editing_local_id.is_none();
 
     if should_populate {
-        // Auto-set band if the form callsign is empty (not mid-entry).
-        let rig_band = info.band.as_deref().unwrap_or("");
-
-        if !rig_band.is_empty() && app.form.callsign.is_empty() {
-            if let Some(idx) = BANDS.iter().position(|&b| b == rig_band) {
-                if idx != app.form.band_idx {
-                    app.form.band_idx = idx;
+        if let Some((band_idx, mode_idx)) = rig_operating_fields(info) {
+            app.form.band_idx = band_idx;
+            let mode_changed = mode_idx != app.form.mode_idx;
+            if mode_changed {
+                let old_default = form::default_rst_for_mode(app.form.mode_idx);
+                let new_default = form::default_rst_for_mode(mode_idx);
+                if app.form.rst_sent == old_default {
+                    app.form.rst_sent = new_default.into();
                 }
-            }
-        }
-
-        // Auto-set mode if callsign is empty.
-        if let Some(ref rig_mode) = info.mode {
-            if app.form.callsign.is_empty() {
-                if let Some(idx) = MODES.iter().position(|&m| m == rig_mode.as_str()) {
-                    app.form.mode_idx = idx;
+                if app.form.rst_rcvd == old_default {
+                    app.form.rst_rcvd = new_default.into();
                 }
+                app.form.mode_idx = mode_idx;
             }
-        }
-
-        // Always track frequency from the VFO when callsign is empty, or when the
-        // current frequency field still matches what we last set from the rig.
-        if info.frequency_hz > 0 {
-            let new_freq = grpc::format_frequency_mhz(info.frequency_hz);
-            let frequency_still_auto = app
-                .last_auto_rig_frequency_mhz
-                .as_deref()
-                .is_some_and(|last| last == app.form.frequency_mhz);
-            if app.form.callsign.is_empty()
-                || app.form.frequency_mhz.is_empty()
-                || frequency_still_auto
-            {
-                app.form.frequency_mhz.clone_from(&new_freq);
-                app.last_auto_rig_frequency_mhz = Some(new_freq);
+            let rig_submode = info.submode.as_deref().filter(|submode| {
+                !submode.trim().is_empty()
+                    && info
+                        .mode
+                        .as_deref()
+                        .and_then(qsoripper_core::domain::mode::mode_from_adif)
+                        .is_some_and(|mode| {
+                            qsoripper_core::domain::mode::is_known_submode(mode, submode)
+                        })
+            });
+            if let Some(submode) = rig_submode {
+                app.form.submode_override = submode.to_string();
+            } else if mode_changed {
+                app.form.submode_override.clear();
             }
-        }
-
-        // Update RST defaults based on mode when callsign is empty.
-        if app.form.callsign.is_empty() {
-            app.form.on_mode_change();
+            app.form.frequency_mhz = grpc::format_frequency_mhz(info.frequency_hz);
             app.form.rig_frequency_rx_hz = info.frequency_rx_hz;
             app.form.rig_band_rx.clone_from(&info.band_rx);
+            app.last_rig_split = Some((info.frequency_rx_hz, info.band_rx.clone()));
+        }
+
+        if app.form.callsign.is_empty() {
             let power_still_auto = app
                 .last_auto_rig_tx_power
                 .as_deref()
@@ -1433,6 +1643,22 @@ fn apply_rig_snapshot(app: &mut App, rig: Option<app::RigInfo>) {
     app.rig_info = rig;
 }
 
+fn rig_operating_fields(info: &app::RigInfo) -> Option<(usize, usize)> {
+    if info.frequency_hz == 0 {
+        return None;
+    }
+    let band_idx = BANDS
+        .iter()
+        .position(|band| Some(*band) == info.band.as_deref())?;
+    let mode = match (info.mode.as_deref()?, info.submode.as_deref()) {
+        ("MFSK", Some("FT4")) => "FT4",
+        ("PSK", Some("PSK31")) => "PSK31",
+        (mode, _) => mode,
+    };
+    let mode_idx = MODES.iter().position(|candidate| *candidate == mode)?;
+    Some((band_idx, mode_idx))
+}
+
 fn format_power_watts(power_watts: f64) -> String {
     let formatted = format!("{power_watts:.3}");
     formatted
@@ -1449,6 +1675,334 @@ fn format_power_watts(power_watts: f64) -> String {
     clippy::items_after_statements
 )]
 mod tests {
+    #[test]
+    fn reset_after_saving_retains_the_operating_frequency() {
+        let mut app = make_app();
+        app.form.frequency_mhz = "14.074.123".into();
+
+        reset_saved_form(&mut app);
+
+        assert_eq!(app.form.frequency_mhz, "14.074.123");
+    }
+
+    #[test]
+    fn reset_after_edit_or_manual_save_does_not_carry_split_fields() {
+        for (editing, rig_enabled) in [(true, true), (false, false), (false, true)] {
+            let mut app = make_app();
+            app.form.rig_frequency_rx_hz = Some(7_032_000);
+            app.form.rig_band_rx = Some("40M".into());
+            app.rig_control_enabled = rig_enabled;
+            if editing {
+                app.editing_local_id = Some("stored-qso".into());
+            }
+            if editing || !rig_enabled {
+                app.last_rig_split = Some((Some(7_032_000), Some("40M".into())));
+            }
+
+            reset_saved_form(&mut app);
+
+            assert_eq!(app.form.rig_frequency_rx_hz, None);
+            assert_eq!(app.form.rig_band_rx, None);
+        }
+    }
+
+    #[test]
+    fn reset_after_saving_cw_restores_cw_signal_reports() {
+        let mut app = make_app();
+        app.form.mode_idx = MODES.iter().position(|mode| *mode == "CW").unwrap();
+        app.form.rst_sent = "579".into();
+        app.form.rst_rcvd = "559".into();
+        reset_saved_form(&mut app);
+        assert_eq!(MODES[app.form.mode_idx], "CW");
+        assert_eq!(app.form.rst_sent, "599");
+        assert_eq!(app.form.rst_rcvd, "599");
+    }
+    #[tokio::test]
+    async fn extra_fields_accept_newline_and_help_returns_to_advanced() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.view = View::Advanced;
+        app.form.focused = Field::ExtraFields;
+        app.form.extra_fields = "A=1".into();
+        app.form.field_cursor = 3;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.form.extra_fields, "A=1\n");
+        handle_key(
+            &mut app,
+            make_key(KeyCode::F(1)),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Esc),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(matches!(app.view, View::Advanced));
+        assert_eq!(app.form.focused, Field::ExtraFields);
+    }
+
+    #[tokio::test]
+    async fn too_small_terminal_blocks_form_input_but_allows_quit() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.terminal_too_small = true;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('K')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.form.callsign.is_empty());
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(!app.running);
+    }
+    #[tokio::test]
+    async fn rig_poll_keeps_frequency_manually_entered_before_callsign() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.focused = Field::FrequencyMhz;
+        app.form.field_selected = true;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('7')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        apply_rig_snapshot(
+            &mut app,
+            Some(app::RigInfo {
+                frequency_display: "14.225.000".into(),
+                frequency_hz: 14_225_000,
+                band: None,
+                mode: None,
+                submode: None,
+                frequency_rx_hz: None,
+                band_rx: None,
+                tx_power_watts: None,
+                status: app::RigStatus::Connected,
+                error_message: None,
+            }),
+        );
+        assert_eq!(app.form.frequency_mhz, "7");
+    }
+    #[tokio::test]
+    async fn help_and_ignored_control_keys_do_not_claim_lookup_fields() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.worked_grid = "FN31".into();
+        app.lookup_owned_fields.push(Field::WorkedGrid);
+        app.form.focused = Field::WorkedGrid;
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        app.view = View::Help;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('x')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        clear_lookup_owned_fields(&mut app);
+        assert!(app.form.worked_grid.is_empty());
+    }
+    #[test]
+    fn loading_an_edit_discards_previous_lookup_ownership() {
+        let (lookup_tx, _rx) = make_watch();
+        let mut app = make_app();
+        app.lookup_owned_fields.push(Field::WorkedGrid);
+        app.lookup_manual_fields.push(Field::WorkedName);
+        let mut qso = make_qso("1", "K7ABC");
+        qso.source_record.worked_grid = Some("FN31".into());
+        app.recent_qsos.push(qso);
+        load_qso_into_form(&mut app, "1", &lookup_tx);
+        clear_lookup_owned_fields(&mut app);
+        assert_eq!(app.form.worked_grid, "FN31");
+        assert!(app.lookup_manual_fields.is_empty());
+    }
+    #[tokio::test]
+    async fn engine_owned_fields_are_not_editable() {
+        for field in [
+            Field::StationCallsign,
+            Field::SnapshotGrid,
+            Field::QrzLogId,
+            Field::LotwReceived,
+        ] {
+            let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+            let (lookup_tx, _lookup_rx) = make_watch();
+            let (rig_tx, _rig_rx) = make_rig_watch();
+            let mut app = make_app();
+            app.view = app::View::Advanced;
+            app.form.focused = field;
+            handle_key(
+                &mut app,
+                make_key(KeyCode::Char('X')),
+                &tx,
+                &lookup_tx,
+                &rig_tx,
+                "",
+            );
+            assert!(app
+                .status_message
+                .as_ref()
+                .is_some_and(|s| s.text.contains("managed by the engine")));
+        }
+    }
+    #[test]
+    fn changing_band_keeps_entered_signal_reports() {
+        let mut form = LogForm::new();
+        form.rst_sent = "57".into();
+        form.rst_rcvd = "55".into();
+        form.band_idx = 1;
+        form.on_band_change();
+        assert_eq!(form.rst_sent, "57");
+        assert_eq!(form.rst_rcvd, "55");
+    }
+
+    #[tokio::test]
+    async fn lookup_accepts_canonical_callsign_for_requested_alias() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.callsign = "K1ABC/P".into();
+        let info = app::CallsignInfo {
+            callsign: "K1ABC".into(),
+            name: Some("Operator".into()),
+            qth: None,
+            grid: None,
+            country: None,
+            cq_zone: None,
+            dxcc: None,
+        };
+        handle_event(
+            &mut app,
+            AppEvent::LookupResult {
+                callsign: "K1ABC/P".into(),
+                result: Ok(Some(info)),
+            },
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.form.worked_name, "Operator");
+    }
+
+    #[tokio::test]
+    async fn list_failure_displays_error_without_clearing_existing_list() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        handle_event(
+            &mut app,
+            AppEvent::RecentQsosFailed("disconnected".into()),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app
+            .status_message
+            .as_ref()
+            .is_some_and(|s| s.text.contains("disconnected")));
+    }
+    #[tokio::test]
+    async fn changing_callsign_discards_only_values_owned_by_old_lookup() {
+        let mut app = make_app();
+        app.form.callsign = "W1AAA".into();
+        let info = app::CallsignInfo {
+            callsign: "W1AAA".into(),
+            name: Some("Old Name".into()),
+            qth: None,
+            grid: Some("FN31".into()),
+            country: None,
+            cq_zone: None,
+            dxcc: None,
+        };
+        apply_lookup_result(&mut app, Some(info));
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        app.form.focused = Field::WorkedName;
+        app.form.field_selected = true;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('M')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        clear_lookup_owned_fields(&mut app);
+        assert_eq!(app.form.worked_name, "M");
+        assert!(app.form.worked_grid.is_empty());
+        assert!(app.lookup_result.is_none());
+    }
+    #[test]
+    fn rejects_unknown_engine_even_with_endpoint_override() {
+        let args = [
+            "qsoripper-tui",
+            "--engine",
+            "dotent",
+            "--endpoint",
+            "http://localhost:1234",
+        ]
+        .map(str::to_string);
+        assert!(super::validate_arguments(&args, None).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_engine_or_endpoint_value() {
+        for option in ["--engine", "--endpoint"] {
+            let args = ["qsoripper-tui".to_string(), option.to_string()];
+            assert!(super::validate_arguments(&args, None).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_engine_from_environment() {
+        assert!(super::validate_arguments(&["qsoripper-tui".into()], Some("dotent")).is_err());
+    }
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -1458,6 +2012,61 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     use super::*;
+
+    #[test]
+    fn portable_call_lookup_does_not_fill_grid() {
+        for callsign in ["W1AW/8", "W1AW/P", "W1AW/M", "DX/W1AW"] {
+            let mut app = make_app();
+            app.form.callsign = callsign.into();
+            let info = app::CallsignInfo {
+                callsign: "W1AW".into(),
+                name: None,
+                qth: None,
+                grid: Some("FN31".into()),
+                country: None,
+                cq_zone: None,
+                dxcc: None,
+            };
+            apply_lookup_result(&mut app, Some(info));
+            assert!(app.form.worked_grid.is_empty(), "{callsign}");
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_cache_tracks_refresh_and_background_name_enrichment() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.search_text = "alice".into();
+        app.recent_qsos.push(make_qso("1", "K7ABC"));
+        assert!(app.filtered_qso_indices().is_empty());
+
+        handle_event(
+            &mut app,
+            AppEvent::QsoNameEnriched {
+                local_id: "1".into(),
+                name: "Alice".into(),
+            },
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(&*app.filtered_qso_indices(), &[0]);
+
+        let mut replacement = make_qso("2", "W1XYZ");
+        replacement.name = Some("Bob".into());
+        handle_event(
+            &mut app,
+            AppEvent::RecentQsos(vec![replacement]),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.filtered_qso_indices().is_empty());
+    }
     use crate::app::{App, RecentQso, View};
     use crate::events::AppEvent;
     use crate::form::Field;
@@ -2337,7 +2946,10 @@ mod tests {
         };
         handle_event(
             &mut app,
-            AppEvent::LookupResult(Some(info)),
+            AppEvent::LookupResult {
+                callsign: "K7ABC".into(),
+                result: Ok(Some(info)),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2367,7 +2979,10 @@ mod tests {
         };
         handle_event(
             &mut app,
-            AppEvent::LookupResult(Some(info)),
+            AppEvent::LookupResult {
+                callsign: "K7ABC".into(),
+                result: Ok(Some(info)),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2396,7 +3011,10 @@ mod tests {
         };
         handle_event(
             &mut app,
-            AppEvent::LookupResult(Some(stale_info)),
+            AppEvent::LookupResult {
+                callsign: "K7ABC".into(),
+                result: Ok(Some(stale_info)),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2428,7 +3046,10 @@ mod tests {
         };
         handle_event(
             &mut app,
-            AppEvent::LookupResult(Some(info)),
+            AppEvent::LookupResult {
+                callsign: "K7ABC".into(),
+                result: Ok(Some(info)),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2446,7 +3067,10 @@ mod tests {
         let mut app = make_app();
         handle_event(
             &mut app,
-            AppEvent::LookupResult(None),
+            AppEvent::LookupResult {
+                callsign: String::new(),
+                result: Ok(None),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2801,7 +3425,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_key_any_in_help_returns_to_log_entry() {
+    async fn handle_key_escape_in_help_returns_to_log_entry() {
         let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
         let (lookup_tx, _lookup_rx) = make_watch();
         let (rig_tx, _rig_rx) = make_rig_watch();
@@ -2809,7 +3433,7 @@ mod tests {
         app.view = View::Help;
         handle_key(
             &mut app,
-            make_key(KeyCode::Char('x')),
+            make_key(KeyCode::Esc),
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -3385,218 +4009,208 @@ mod tests {
         assert!(!app.rig_control_enabled);
     }
 
-    #[test]
-    fn apply_rig_snapshot_connected_sets_form_fields() {
-        use crate::app::{RigInfo, RigStatus};
-        let mut app = make_app();
-        let rig = Some(RigInfo {
-            frequency_display: "14.225.000 MHz".to_string(),
-            frequency_hz: 14_225_000,
-            band: Some("20M".to_string()),
-            mode: Some("SSB".to_string()),
+    fn rig_snapshot(frequency_hz: u64, band: Option<&str>, mode: Option<&str>) -> app::RigInfo {
+        app::RigInfo {
+            frequency_display: String::new(),
+            frequency_hz,
+            band: band.map(str::to_string),
+            mode: mode.map(str::to_string),
             submode: None,
-            frequency_rx_hz: Some(14_074_000),
-            band_rx: Some("20M".to_string()),
-            tx_power_watts: Some(50.125),
-            status: RigStatus::Connected,
+            frequency_rx_hz: None,
+            band_rx: None,
+            tx_power_watts: None,
+            status: app::RigStatus::Connected,
             error_message: None,
-        });
-        apply_rig_snapshot(&mut app, rig);
-        assert!(app.rig_info.is_some());
-        assert_eq!(app.form.frequency_mhz, "14.225.000");
-        assert_eq!(
-            app.last_auto_rig_frequency_mhz.as_deref(),
-            Some("14.225.000")
+        }
+    }
+
+    #[test]
+    fn rig_tracks_complete_operating_tuple_during_active_contact() {
+        let mut app = make_app();
+        let mut initial = rig_snapshot(14_225_000, Some("20M"), Some("SSB"));
+        initial.submode = Some("USB".into());
+        initial.frequency_rx_hz = Some(14_226_000);
+        initial.band_rx = Some("20M".into());
+        apply_rig_snapshot(&mut app, Some(initial));
+        app.form.callsign = "N0CALL".into();
+        app.qso_timer_active = true;
+        app.form.rst_sent = "57".into();
+        app.form.frequency_mhz = "14.229.000".into();
+
+        let mut next = rig_snapshot(7_030_500, Some("40M"), Some("CW"));
+        next.frequency_rx_hz = Some(7_032_000);
+        next.band_rx = Some("40M".into());
+        apply_rig_snapshot(&mut app, Some(next));
+
+        assert_eq!(app.form.callsign, "N0CALL");
+        assert_eq!(app.form.frequency_mhz, "7.030.500");
+        assert_eq!(BANDS[app.form.band_idx], "40M");
+        assert_eq!(MODES[app.form.mode_idx], "CW");
+        assert_eq!(app.form.rst_sent, "57");
+        assert_eq!(app.form.rst_rcvd, "599");
+        assert!(app.form.submode_override.is_empty());
+        assert_eq!(app.form.rig_frequency_rx_hz, Some(7_032_000));
+        assert_eq!(app.form.rig_band_rx.as_deref(), Some("40M"));
+
+        apply_rig_snapshot(
+            &mut app,
+            Some(rig_snapshot(7_031_000, Some("40M"), Some("CW"))),
         );
+        assert_eq!(app.form.rig_frequency_rx_hz, None);
+        assert_eq!(app.form.rig_band_rx, None);
+    }
+
+    #[test]
+    fn rig_rejects_incomplete_or_unsupported_operating_tuples() {
+        let mut app = make_app();
+        app.form.callsign = "N0CALL".into();
+        let mut baseline = rig_snapshot(14_225_000, Some("20M"), Some("SSB"));
+        baseline.frequency_rx_hz = Some(14_226_000);
+        baseline.band_rx = Some("20M".into());
+        apply_rig_snapshot(&mut app, Some(baseline));
+
+        let mut disconnected = rig_snapshot(7_100_000, Some("40M"), Some("CW"));
+        disconnected.status = app::RigStatus::Disconnected;
+        let mut error = rig_snapshot(7_100_000, Some("40M"), Some("CW"));
+        error.status = app::RigStatus::Error;
+        for mut invalid in [
+            rig_snapshot(0, Some("40M"), Some("CW")),
+            rig_snapshot(7_100_000, None, Some("CW")),
+            rig_snapshot(7_100_000, Some("unknown"), Some("CW")),
+            rig_snapshot(7_100_000, Some("40M"), None),
+            rig_snapshot(7_100_000, Some("40M"), Some("unknown")),
+            disconnected,
+            error,
+        ] {
+            invalid.frequency_rx_hz = Some(7_200_000);
+            invalid.band_rx = Some("40M".into());
+            apply_rig_snapshot(&mut app, Some(invalid));
+            assert_eq!(app.form.frequency_mhz, "14.225.000");
+            assert_eq!(BANDS[app.form.band_idx], "20M");
+            assert_eq!(MODES[app.form.mode_idx], "SSB");
+            assert_eq!(app.form.rig_frequency_rx_hz, Some(14_226_000));
+            assert_eq!(app.form.rig_band_rx.as_deref(), Some("20M"));
+        }
+        apply_rig_snapshot(&mut app, None);
+        assert_eq!(app.form.frequency_mhz, "14.225.000");
         assert_eq!(BANDS[app.form.band_idx], "20M");
         assert_eq!(MODES[app.form.mode_idx], "SSB");
-        assert_eq!(app.form.rig_frequency_rx_hz, Some(14_074_000));
-        assert_eq!(app.form.rig_band_rx.as_deref(), Some("20M"));
+    }
+
+    #[test]
+    fn rig_uses_supported_submode_from_same_snapshot() {
+        let mut app = make_app();
+        app.form.callsign = "N0CALL".into();
+        app.form.submode_override = "LSB".into();
+        let mut rig = rig_snapshot(14_080_000, Some("20M"), Some("MFSK"));
+        rig.submode = Some("FT4".into());
+        apply_rig_snapshot(&mut app, Some(rig));
+        assert_eq!(MODES[app.form.mode_idx], "FT4");
+        assert_eq!(app.form.submode_override, "FT4");
+
+        let mut rig = rig_snapshot(14_070_000, Some("20M"), Some("PSK"));
+        rig.submode = Some("PSK31".into());
+        apply_rig_snapshot(&mut app, Some(rig));
+        assert_eq!(MODES[app.form.mode_idx], "PSK31");
+        assert_eq!(app.form.submode_override, "PSK31");
+
+        let mut rig = rig_snapshot(14_225_000, Some("20M"), Some("SSB"));
+        rig.submode = Some("USB".into());
+        apply_rig_snapshot(&mut app, Some(rig));
+        assert_eq!(MODES[app.form.mode_idx], "SSB");
+        assert_eq!(app.form.submode_override, "USB");
+
+        let mut rig = rig_snapshot(7_030_000, Some("40M"), Some("CW"));
+        rig.submode = Some("USB".into());
+        apply_rig_snapshot(&mut app, Some(rig));
+        assert_eq!(MODES[app.form.mode_idx], "CW");
+        assert!(app.form.submode_override.is_empty());
+    }
+
+    #[test]
+    fn rig_off_and_historical_edits_keep_manual_operating_fields() {
+        for editing in [false, true] {
+            let mut app = make_app();
+            app.form.callsign = "N0CALL".into();
+            app.form.frequency_mhz = "7.100.000".into();
+            app.form.band_idx = BANDS.iter().position(|band| *band == "40M").unwrap();
+            app.form.mode_idx = MODES.iter().position(|mode| *mode == "CW").unwrap();
+            app.form.rig_frequency_rx_hz = Some(7_102_000);
+            app.form.rig_band_rx = Some("40M".into());
+            if editing {
+                app.editing_local_id = Some("stored-qso".into());
+            } else {
+                app.rig_control_enabled = false;
+            }
+            apply_rig_snapshot(
+                &mut app,
+                Some(rig_snapshot(14_225_000, Some("20M"), Some("SSB"))),
+            );
+            assert_eq!(app.form.frequency_mhz, "7.100.000");
+            assert_eq!(BANDS[app.form.band_idx], "40M");
+            assert_eq!(MODES[app.form.mode_idx], "CW");
+            assert_eq!(app.form.rig_frequency_rx_hz, Some(7_102_000));
+            assert_eq!(app.form.rig_band_rx.as_deref(), Some("40M"));
+        }
+    }
+
+    #[test]
+    fn rig_power_autofill_preserves_manual_values() {
+        let mut app = make_app();
+        let mut rig = rig_snapshot(14_225_000, Some("20M"), Some("SSB"));
+        rig.tx_power_watts = Some(50.125);
+        apply_rig_snapshot(&mut app, Some(rig));
         assert_eq!(app.form.tx_power, "50.125");
-    }
 
-    #[test]
-    fn apply_rig_snapshot_does_not_overwrite_during_edit() {
-        use crate::app::{RigInfo, RigStatus};
-        let mut app = make_app();
-        app.editing_local_id = Some("qso-123".to_string());
-        app.form.band_idx = 3; // 40M
-        let rig = Some(RigInfo {
-            frequency_display: "14.225.000 MHz".to_string(),
-            frequency_hz: 14_225_000,
-            band: Some("20M".to_string()),
-            mode: Some("SSB".to_string()),
-            submode: None,
-            frequency_rx_hz: None,
-            band_rx: None,
-            tx_power_watts: None,
-            status: RigStatus::Connected,
-            error_message: None,
-        });
-        apply_rig_snapshot(&mut app, rig);
-        assert_eq!(app.form.band_idx, 3); // unchanged
-    }
+        let mut rig = rig_snapshot(14_225_000, Some("20M"), Some("SSB"));
+        rig.tx_power_watts = Some(80.0);
+        apply_rig_snapshot(&mut app, Some(rig));
+        assert_eq!(app.form.tx_power, "80");
 
-    #[test]
-    fn apply_rig_snapshot_skips_when_callsign_entered() {
-        use crate::app::{RigInfo, RigStatus};
-        let mut app = make_app();
-        app.form.callsign = "K7ABC".to_string();
-        app.form.band_idx = 3; // 40M
-        let original_freq = app.form.frequency_mhz.clone();
-        let rig = Some(RigInfo {
-            frequency_display: "7.150.000 MHz".to_string(),
-            frequency_hz: 7_150_000,
-            band: Some("40M".to_string()),
-            mode: Some("CW".to_string()),
-            submode: None,
-            frequency_rx_hz: None,
-            band_rx: None,
-            tx_power_watts: None,
-            status: RigStatus::Connected,
-            error_message: None,
-        });
-        apply_rig_snapshot(&mut app, rig);
-        // Band and mode should NOT change when callsign is entered
-        assert_eq!(app.form.band_idx, 3);
-        assert_eq!(app.form.frequency_mhz, original_freq);
-    }
-
-    #[test]
-    fn apply_rig_snapshot_keeps_auto_frequency_tracking_after_callsign_entry() {
-        use crate::app::{RigInfo, RigStatus};
-        let mut app = make_app();
-
+        app.form.tx_power = "25".into();
         apply_rig_snapshot(
             &mut app,
-            Some(RigInfo {
-                frequency_display: "14.225.000 MHz".to_string(),
-                frequency_hz: 14_225_000,
-                band: Some("20M".to_string()),
-                mode: Some("SSB".to_string()),
-                submode: None,
-                frequency_rx_hz: None,
-                band_rx: None,
-                tx_power_watts: None,
-                status: RigStatus::Connected,
-                error_message: None,
-            }),
+            Some(rig_snapshot(14_225_000, Some("20M"), Some("SSB"))),
         );
-        app.form.callsign = "K7ABC".to_string();
+        assert_eq!(app.form.tx_power, "25");
+    }
 
+    #[tokio::test]
+    async fn rig_update_during_save_keeps_payload_and_resets_to_latest_operating_tuple() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.callsign = "N0CALL".into();
         apply_rig_snapshot(
             &mut app,
-            Some(RigInfo {
-                frequency_display: "14.230.000 MHz".to_string(),
-                frequency_hz: 14_230_000,
-                band: Some("20M".to_string()),
-                mode: Some("SSB".to_string()),
-                submode: None,
-                frequency_rx_hz: None,
-                band_rx: None,
-                tx_power_watts: None,
-                status: RigStatus::Connected,
-                error_message: None,
-            }),
+            Some(rig_snapshot(14_225_000, Some("20M"), Some("SSB"))),
         );
+        app.pending_save = Some((app.form.clone(), None, app.draft_generation));
 
-        assert_eq!(app.form.frequency_mhz, "14.230.000");
-        assert_eq!(
-            app.last_auto_rig_frequency_mhz.as_deref(),
-            Some("14.230.000")
-        );
-    }
-
-    #[test]
-    fn apply_rig_snapshot_does_not_overwrite_manually_edited_frequency() {
-        use crate::app::{RigInfo, RigStatus};
-        let mut app = make_app();
-
-        apply_rig_snapshot(
+        let mut next = rig_snapshot(7_030_000, Some("40M"), Some("CW"));
+        next.frequency_rx_hz = Some(7_032_000);
+        next.band_rx = Some("40M".into());
+        apply_rig_snapshot(&mut app, Some(next));
+        let saved = &app.pending_save.as_ref().unwrap().0;
+        assert_eq!(saved.frequency_mhz, "14.225.000");
+        assert_eq!(BANDS[saved.band_idx], "20M");
+        assert_eq!(MODES[saved.mode_idx], "SSB");
+        handle_event(
             &mut app,
-            Some(RigInfo {
-                frequency_display: "14.225.000 MHz".to_string(),
-                frequency_hz: 14_225_000,
-                band: Some("20M".to_string()),
-                mode: Some("SSB".to_string()),
-                submode: None,
-                frequency_rx_hz: None,
-                band_rx: None,
-                tx_power_watts: None,
-                status: RigStatus::Connected,
-                error_message: None,
-            }),
+            AppEvent::QsoLogged("q1".into()),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
         );
-        app.form.callsign = "K7ABC".to_string();
-        app.form.frequency_mhz = "14.229.000".to_string();
-
-        apply_rig_snapshot(
-            &mut app,
-            Some(RigInfo {
-                frequency_display: "14.230.000 MHz".to_string(),
-                frequency_hz: 14_230_000,
-                band: Some("20M".to_string()),
-                mode: Some("SSB".to_string()),
-                submode: None,
-                frequency_rx_hz: None,
-                band_rx: None,
-                tx_power_watts: None,
-                status: RigStatus::Connected,
-                error_message: None,
-            }),
-        );
-
-        assert_eq!(app.form.frequency_mhz, "14.229.000");
-        assert_eq!(
-            app.last_auto_rig_frequency_mhz.as_deref(),
-            Some("14.225.000")
-        );
+        assert!(app.form.callsign.is_empty());
+        assert_eq!(app.form.frequency_mhz, "7.030.000");
+        assert_eq!(BANDS[app.form.band_idx], "40M");
+        assert_eq!(MODES[app.form.mode_idx], "CW");
+        assert_eq!(app.form.rig_frequency_rx_hz, Some(7_032_000));
+        assert_eq!(app.form.rig_band_rx.as_deref(), Some("40M"));
     }
-
-    #[test]
-    fn apply_rig_snapshot_error_status_does_not_populate() {
-        use crate::app::{RigInfo, RigStatus};
-        let mut app = make_app();
-        let original_band = app.form.band_idx;
-        let rig = Some(RigInfo {
-            frequency_display: "14.225.000 MHz".to_string(),
-            frequency_hz: 14_225_000,
-            band: Some("20M".to_string()),
-            mode: Some("SSB".to_string()),
-            submode: None,
-            frequency_rx_hz: None,
-            band_rx: None,
-            tx_power_watts: None,
-            status: RigStatus::Error,
-            error_message: Some("connection refused".to_string()),
-        });
-        apply_rig_snapshot(&mut app, rig);
-        assert_eq!(app.form.band_idx, original_band); // unchanged
-        assert!(app.rig_info.is_some()); // but header still shows status
-    }
-
-    #[test]
-    fn apply_rig_snapshot_disabled_when_rig_off() {
-        use crate::app::{RigInfo, RigStatus};
-        let mut app = make_app();
-        app.rig_control_enabled = false;
-        let original_freq = app.form.frequency_mhz.clone();
-        let rig = Some(RigInfo {
-            frequency_display: "14.225.000 MHz".to_string(),
-            frequency_hz: 14_225_000,
-            band: Some("20M".to_string()),
-            mode: Some("SSB".to_string()),
-            submode: None,
-            frequency_rx_hz: None,
-            band_rx: None,
-            tx_power_watts: None,
-            status: RigStatus::Connected,
-            error_message: None,
-        });
-        apply_rig_snapshot(&mut app, rig);
-        assert_eq!(app.form.frequency_mhz, original_freq); // unchanged
-    }
-
     #[test]
     fn handle_qso_list_key_p_sets_confirm_purge_view() {
         let (lookup_tx, _rx) = make_watch();

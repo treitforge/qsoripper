@@ -28,6 +28,13 @@ internal static class CliArgumentParser
         {
             var arg = args[i];
 
+            if (callsign is not null && i < args.Length - 1 && CliCommandMetadata.IsQsoValueOption(command, arg))
+            {
+                remaining.Add(arg);
+                remaining.Add(args[++i]);
+                continue;
+            }
+
             if (arg is "--help" or "-h" or "help")
             {
                 if (command is null)

@@ -1,5 +1,6 @@
 //! Top-level application state shared across the main event loop and UI renderer.
 
+use std::cell::{Ref, RefCell};
 use std::time::{Duration, Instant};
 
 use qsoripper_core::proto::qsoripper::domain::QsoRecord;
@@ -151,6 +152,16 @@ impl RecentQso {
     }
 }
 
+#[derive(Default)]
+struct FilterCache {
+    query: String,
+    source_len: usize,
+    valid: bool,
+    indices: Vec<usize>,
+    #[cfg(test)]
+    rebuild_count: usize,
+}
+
 /// Current space weather conditions.
 pub(crate) struct SpaceWeatherInfo {
     /// Planetary K-index (0–9).
@@ -179,6 +190,14 @@ pub(crate) struct StatusMessage {
 pub(crate) struct App {
     /// Active view / screen.
     pub(crate) view: View,
+    /// First help line displayed in the overlay.
+    pub(crate) help_scroll: u16,
+    /// Whether help was opened from the advanced card.
+    pub(crate) help_return_advanced: bool,
+    /// Prevent commands while the terminal cannot display the interface.
+    pub(crate) terminal_too_small: bool,
+    /// Current terminal height, used to keep scrolling within the viewport.
+    pub(crate) terminal_height: u16,
     /// QSO entry form state.
     pub(crate) form: LogForm,
     /// Current UTC date+time string for the clock display (`YYYY-MM-DD HH:MM:SS`).
@@ -187,21 +206,21 @@ pub(crate) struct App {
     pub(crate) lookup_result: Option<CallsignInfo>,
     /// All QSOs loaded from the engine (unfiltered source of truth).
     pub(crate) recent_qsos: Vec<RecentQso>,
+    filtered_qso_cache: RefCell<FilterCache>,
     /// Current space weather snapshot.
     pub(crate) space_weather: Option<SpaceWeatherInfo>,
     /// Current rig control snapshot.
     pub(crate) rig_info: Option<RigInfo>,
-    /// Last frequency value written into the form from rig control.
-    ///
-    /// If the form still contains this value, later rig snapshots may keep it in sync even
-    /// after the operator starts typing a callsign. A manual frequency edit breaks that match.
-    pub(crate) last_auto_rig_frequency_mhz: Option<String>,
+    /// Split values from the last accepted operating snapshot.
+    pub(crate) last_rig_split: Option<(Option<u64>, Option<String>)>,
     /// Last transmitter power value written into the form from rig control.
     pub(crate) last_auto_rig_tx_power: Option<String>,
     /// Whether rig control polling is enabled (default: `true`).
     pub(crate) rig_control_enabled: bool,
     /// Transient status bar message.
     pub(crate) status_message: Option<StatusMessage>,
+    pub(crate) lookup_owned_fields: Vec<crate::form::Field>,
+    pub(crate) lookup_manual_fields: Vec<crate::form::Field>,
     /// Whether keyboard focus is on the recent QSOs list panel.
     pub(crate) qso_list_focused: bool,
     /// Selected row index within the currently filtered QSO list (when list is focused).
@@ -245,16 +264,23 @@ impl App {
         let now = time::OffsetDateTime::now_utc();
         Self {
             view: View::LogEntry,
+            help_scroll: 0,
+            help_return_advanced: false,
+            terminal_too_small: false,
+            terminal_height: 24,
             form: LogForm::new(),
             utc_now: qsoripper_core::utc::format_datetime(now),
             lookup_result: None,
             recent_qsos: Vec::new(),
+            filtered_qso_cache: RefCell::new(FilterCache::default()),
             space_weather: None,
             rig_info: None,
-            last_auto_rig_frequency_mhz: None,
+            last_rig_split: None,
             last_auto_rig_tx_power: None,
             rig_control_enabled: true,
             status_message: None,
+            lookup_owned_fields: Vec::new(),
+            lookup_manual_fields: Vec::new(),
             qso_list_focused: false,
             qso_selected: None,
             editing_local_id: None,
@@ -271,6 +297,40 @@ impl App {
             qso_timer_active: false,
             engine_status: EngineStatus::Unknown,
         }
+    }
+
+    /// Cache filtered indices so idle redraws do not scan a large log.
+    pub(crate) fn filtered_qso_indices(&self) -> Ref<'_, [usize]> {
+        {
+            let mut cache = self.filtered_qso_cache.borrow_mut();
+            if !cache.valid
+                || cache.query != self.search_text
+                || cache.source_len != self.recent_qsos.len()
+            {
+                let lower = self.search_text.to_lowercase();
+                cache.indices = self
+                    .recent_qsos
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, qso)| qso.matches_search(&lower).then_some(index))
+                    .collect();
+                cache.query.clone_from(&self.search_text);
+                cache.source_len = self.recent_qsos.len();
+                cache.valid = true;
+                #[cfg(test)]
+                {
+                    cache.rebuild_count += 1;
+                }
+            }
+        }
+        Ref::map(self.filtered_qso_cache.borrow(), |cache| {
+            cache.indices.as_slice()
+        })
+    }
+
+    /// Invalidate after replacing records or enriching a searchable value.
+    pub(crate) fn invalidate_qso_filter(&self) {
+        self.filtered_qso_cache.borrow_mut().valid = false;
     }
 
     /// Returns references to the QSOs that match the current `search_text`.
@@ -340,6 +400,16 @@ impl App {
         self.rig_control_enabled = !self.rig_control_enabled;
         if !self.rig_control_enabled {
             self.rig_info = None;
+            if let Some((frequency_rx_hz, band_rx)) = self.last_rig_split.take() {
+                if self.editing_local_id.is_none() {
+                    if self.form.rig_frequency_rx_hz == frequency_rx_hz {
+                        self.form.rig_frequency_rx_hz = None;
+                    }
+                    if self.form.rig_band_rx == band_rx {
+                        self.form.rig_band_rx = None;
+                    }
+                }
+            }
         }
     }
 
@@ -426,6 +496,30 @@ mod tests {
         let filtered = app.filtered_qsos();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].callsign, "K7ABC");
+    }
+
+    #[test]
+    fn filtered_indices_cache_reuses_results_and_invalidates_on_changes() {
+        let mut app = App::new("test".to_string());
+        app.recent_qsos.push(make_qso("1", "K7ABC"));
+        app.recent_qsos.push(make_qso("2", "W1XYZ"));
+        app.search_text = "k7".into();
+        assert_eq!(&*app.filtered_qso_indices(), &[0]);
+        assert_eq!(&*app.filtered_qso_indices(), &[0]);
+        assert_eq!(app.filtered_qso_cache.borrow().rebuild_count, 1);
+
+        app.search_text = "w1".into();
+        assert_eq!(&*app.filtered_qso_indices(), &[1]);
+        app.recent_qsos[1].name = Some("Alice".into());
+        app.invalidate_qso_filter();
+        app.search_text = "alice".into();
+        assert_eq!(&*app.filtered_qso_indices(), &[1]);
+        app.recent_qsos[1].name = Some("Bob".into());
+        app.invalidate_qso_filter();
+        assert!(app.filtered_qso_indices().is_empty());
+        app.recent_qsos = vec![make_qso("3", "N0CALL"), make_qso("4", "N1CALL")];
+        app.invalidate_qso_filter();
+        assert!(app.filtered_qso_indices().is_empty());
     }
 
     #[test]
@@ -625,10 +719,39 @@ mod tests {
             status: RigStatus::Connected,
             error_message: None,
         });
+        app.form.rig_frequency_rx_hz = Some(14_226_000);
+        app.form.rig_band_rx = Some("20M".into());
+        app.form.tx_power = "25".into();
+        app.last_rig_split = Some((Some(14_226_000), Some("20M".into())));
         assert!(app.rig_control_enabled);
         app.toggle_rig_control();
         assert!(!app.rig_control_enabled);
         assert!(app.rig_info.is_none());
+        assert!(app.last_rig_split.is_none());
+        assert!(app.form.rig_frequency_rx_hz.is_none());
+        assert!(app.form.rig_band_rx.is_none());
+        assert_eq!(app.form.tx_power, "25");
+    }
+
+    #[test]
+    fn toggle_rig_control_preserves_historical_or_manual_split_fields() {
+        for editing in [false, true] {
+            let mut app = App::new("http://localhost:50051".to_string());
+            app.form.rig_frequency_rx_hz = Some(7_030_000);
+            app.form.rig_band_rx = Some("40M".into());
+            app.last_rig_split = Some((Some(14_226_000), Some("20M".into())));
+            if editing {
+                app.editing_local_id = Some("stored-qso".into());
+                app.form.rig_frequency_rx_hz = Some(14_226_000);
+                app.form.rig_band_rx = Some("20M".into());
+            }
+
+            app.toggle_rig_control();
+
+            assert!(app.form.rig_frequency_rx_hz.is_some());
+            assert!(app.form.rig_band_rx.is_some());
+            assert!(app.last_rig_split.is_none());
+        }
     }
 
     #[test]

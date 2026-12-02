@@ -409,7 +409,7 @@ Describe 'Local build-and-test CI coverage' {
 
 Describe 'Win32 LogQso shadowing regression (WIN32-BUG-1)' {
 
-    It 'declares exactly one cmd buffer in LogQso' {
-        Assert-BuildEquals ([regex]::Matches($global:BuildTestsLogQsoBody, 'char\s+cmd\s*\[\s*4096\s*\]\s*;').Count) 1
+    It 'declares exactly one CLI command buffer in LogQso' {
+        Assert-BuildEquals ([regex]::Matches($global:BuildTestsLogQsoBody, '\bchar\s+cmd\s*\[[^\]\r\n]*\]\s*[=;]').Count) 1
     }
 }

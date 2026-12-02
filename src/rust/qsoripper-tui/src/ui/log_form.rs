@@ -70,7 +70,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     render_notes_row(frame, notes_area, form);
     render_freq_row(frame, freq_area, form);
     render_duration_row(frame, duration_area, app);
-    render_hints_row(frame, hints_area);
+    render_hints_row(frame, hints_area, app.editing_local_id.is_some());
 }
 
 /// Render the callsign row.
@@ -226,7 +226,7 @@ fn render_duration_row(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 /// Render the action keyboard-hints row.
-fn render_hints_row(frame: &mut Frame, area: Rect) {
+fn render_hints_row(frame: &mut Frame, area: Rect, editing: bool) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::raw("  "),
@@ -236,7 +236,11 @@ fn render_hints_row(frame: &mut Frame, area: Rect) {
             ),
             Span::raw("  "),
             Span::styled(
-                " F10 Log QSO ",
+                if editing {
+                    " F10 Update QSO "
+                } else {
+                    " F10 Log QSO "
+                },
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)

@@ -150,7 +150,7 @@ pub async fn run_enrichment_backfill(
 
 fn needs_enrichment(qso: &QsoRecord) -> bool {
     string_is_missing(qso.worked_operator_name.as_deref())
-        || string_is_missing(qso.worked_grid.as_deref())
+        || (!qso.worked_callsign.contains('/') && string_is_missing(qso.worked_grid.as_deref()))
         || string_is_missing(qso.worked_country.as_deref())
         || qso.worked_dxcc.is_none()
         || string_is_missing(qso.worked_state.as_deref())
@@ -175,7 +175,9 @@ fn merge_missing_enrichment(qso: &mut QsoRecord, record: &CallsignRecord) -> boo
         });
 
     changed |= fill_string(&mut qso.worked_operator_name, name.as_deref());
-    changed |= fill_string(&mut qso.worked_grid, record.grid_square.as_deref());
+    if !qso.worked_callsign.contains('/') {
+        changed |= fill_string(&mut qso.worked_grid, record.grid_square.as_deref());
+    }
     changed |= fill_string(
         &mut qso.worked_country,
         record
@@ -233,6 +235,61 @@ fn fill_f64(target: &mut Option<f64>, source: Option<f64>) -> bool {
 mod tests {
     use super::{merge_missing_enrichment, needs_enrichment};
     use crate::proto::qsoripper::domain::{CallsignRecord, QsoRecord, SyncStatus};
+
+    #[test]
+    fn portable_callsign_does_not_receive_lookup_grid() {
+        let record = CallsignRecord {
+            first_name: "Ada".into(),
+            grid_square: Some("FN31".into()),
+            ..Default::default()
+        };
+        for callsign in ["W1AW/P", "W1AW/8", "DX/W1AW"] {
+            let mut qso = QsoRecord {
+                worked_callsign: callsign.into(),
+                ..Default::default()
+            };
+            assert!(merge_missing_enrichment(&mut qso, &record));
+            assert_eq!(qso.worked_grid, None, "{callsign}");
+            assert_eq!(qso.worked_operator_name.as_deref(), Some("Ada"));
+        }
+        let mut manual = QsoRecord {
+            worked_callsign: "W1AW/P".into(),
+            worked_grid: Some("EM10".into()),
+            ..Default::default()
+        };
+        merge_missing_enrichment(&mut manual, &record);
+        assert_eq!(manual.worked_grid.as_deref(), Some("EM10"));
+        let mut normal = QsoRecord {
+            worked_callsign: "W1AW".into(),
+            ..Default::default()
+        };
+        merge_missing_enrichment(&mut normal, &record);
+        assert_eq!(normal.worked_grid.as_deref(), Some("FN31"));
+    }
+
+    #[test]
+    fn portable_missing_grid_alone_is_not_a_backfill_candidate() {
+        let mut qso = QsoRecord {
+            worked_callsign: "W1AW/P".into(),
+            ..Default::default()
+        };
+        let record = CallsignRecord {
+            formatted_name: Some("Ada".into()),
+            country: Some("US".into()),
+            dxcc_entity_id: 291,
+            state: Some("CT".into()),
+            county: Some("Hartford".into()),
+            cq_zone: Some(5),
+            itu_zone: Some(8),
+            dxcc_continent: Some("NA".into()),
+            latitude: Some(1.0),
+            longitude: Some(2.0),
+            ..Default::default()
+        };
+        merge_missing_enrichment(&mut qso, &record);
+        qso.worked_grid = None;
+        assert!(!needs_enrichment(&qso));
+    }
 
     #[test]
     fn merge_fills_blank_fields_without_overwriting_values_or_sync_metadata() {

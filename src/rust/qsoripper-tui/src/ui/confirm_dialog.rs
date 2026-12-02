@@ -101,7 +101,7 @@ pub(super) fn render_purge(frame: &mut Frame) {
     frame.render_widget(paragraph, popup_area);
 }
 
-/// Return a [`Rect`] centered within `area` with the given percentage width and fixed height.
+/// Center the popup while retaining enough width for both actions.
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let vertical = Layout::vertical([
         Constraint::Fill(1),
@@ -113,12 +113,55 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
 
     let mid = vertical.get(1).copied().unwrap_or(area);
 
-    let horizontal = Layout::horizontal([
-        Constraint::Percentage((100 - percent_x) / 2),
-        Constraint::Percentage(percent_x),
-        Constraint::Percentage((100 - percent_x) / 2),
-    ])
-    .split(mid);
+    let width = (mid.width.saturating_mul(percent_x) / 100)
+        .max(50)
+        .min(mid.width);
+    let horizontal = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .split(mid);
 
-    horizontal.get(1).copied().unwrap_or(mid)
+    horizontal.first().copied().unwrap_or(mid)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    use super::*;
+
+    fn render_dialog(purge: bool) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let app = App::new("http://127.0.0.1:1".to_string());
+        terminal
+            .draw(|frame| {
+                if purge {
+                    render_purge(frame);
+                } else {
+                    render(&app, frame);
+                }
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect()
+    }
+
+    #[test]
+    fn minimum_terminal_shows_delete_and_cancel_actions() {
+        let output = render_dialog(false);
+        assert!(output.contains("Y / Enter: Delete"));
+        assert!(output.contains("N / Esc: Cancel"));
+    }
+
+    #[test]
+    fn minimum_terminal_shows_purge_and_cancel_actions() {
+        let output = render_dialog(true);
+        assert!(output.contains("Y / Enter: Confirm"));
+        assert!(output.contains("N / Esc: Cancel"));
+    }
 }

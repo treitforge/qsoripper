@@ -8,6 +8,70 @@ namespace QsoRipper.Gui.Tests;
 
 public sealed class QsoLoggerEnrichmentTests
 {
+    [Theory]
+    [InlineData("W1AW/8")]
+    [InlineData("W1AW/P")]
+    [InlineData("DX/W1AW")]
+    public void SlashCallsignDoesNotReceiveLookupGrid(string callsign)
+    {
+        var qso = new QsoRecord { WorkedCallsign = callsign };
+        QsoLoggerViewModel.EnrichFromLookup(qso, new CallsignRecord { Callsign = callsign, GridSquare = "FN31" });
+        Assert.False(qso.HasWorkedGrid);
+    }
+
+    [Fact]
+    public void LookupDoesNotReplaceManuallyEnteredGrid()
+    {
+        var qso = new QsoRecord { WorkedCallsign = "W1AW", WorkedGrid = "CN87" };
+        QsoLoggerViewModel.EnrichFromLookup(qso, new CallsignRecord { Callsign = "W1AW", GridSquare = "FN31" });
+        Assert.Equal("CN87", qso.WorkedGrid);
+    }
+
+    [Fact]
+    public async Task ChangingCallsignClearsOldLookupBeforeLogging()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "W1AAA" };
+        logger.AcceptLookupRecord(new CallsignRecord { Callsign = "W1AAA", GridSquare = "FN31" });
+
+        logger.Callsign = "W1BBB";
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.Equal("W1BBB", engine.LastLoggedQso.WorkedCallsign);
+        Assert.False(engine.LastLoggedQso.HasWorkedGrid);
+    }
+
+    [Theory]
+    [InlineData("invalid")]
+    [InlineData("0")]
+    [InlineData("-7")]
+    [InlineData("79228162514264337593543950335")]
+    public async Task InvalidFrequencyDoesNotSaveOrClearDraft(string frequency)
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "W1AW", FrequencyMhz = frequency };
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.Null(engine.LastLoggedQso);
+        Assert.Equal("W1AW", logger.Callsign);
+        Assert.Equal(frequency, logger.FrequencyMhz);
+        Assert.Contains("frequency", logger.LogStatusText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task BlankFrequencyRemainsOptional()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "W1AW", FrequencyMhz = " " };
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.False(engine.LastLoggedQso.HasFrequencyHz);
+    }
+
     [Fact]
     public async Task LogCompletionPreservesInputEnteredWhileSaveIsPending()
     {
@@ -359,6 +423,286 @@ public sealed class QsoLoggerEnrichmentTests
 
         Assert.Equal(string.Empty, logger.LookupName);
         Assert.Equal(string.Empty, logger.LookupGrid);
+    }
+
+    [Fact]
+    public async Task ManualLoggingKeepsBandModeAndFrequencyForNextQso()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine);
+        logger.SelectedBandIndex = OperatorOptions.FindBandIndex(Band._40M);
+        logger.SelectedModeIndex = OperatorOptions.FindModeIndex(Mode.Cw, null);
+        logger.FrequencyMhz = "7.031.250";
+        logger.NotifyFrequencyManuallySet();
+        logger.RstSent = "579";
+        logger.NotifyRstManuallySet();
+        logger.Callsign = "W1AW";
+        logger.Comment = "first contact";
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.Equal(Band._40M, logger.SelectedBand.ProtoBand);
+        Assert.Equal(Mode.Cw, logger.SelectedMode.ProtoMode);
+        Assert.Equal("7.031.250", logger.FrequencyMhz);
+        Assert.Equal("599", logger.RstSent);
+        Assert.Empty(logger.Comment);
+        Assert.Empty(logger.Callsign);
+
+        logger.Callsign = "K1ABC";
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.Equal(Band._40M, engine.LastLoggedQso.Band);
+        Assert.Equal(Mode.Cw, engine.LastLoggedQso.Mode);
+        Assert.Equal(7_031_250ul, engine.LastLoggedQso.FrequencyHz);
+    }
+
+    [Fact]
+    public async Task RigSnapshotCanUpdateOperatingSettingsAfterLogging()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine);
+        logger.SelectedBandIndex = OperatorOptions.FindBandIndex(Band._40M);
+        logger.SelectedModeIndex = OperatorOptions.FindModeIndex(Mode.Cw, null);
+        logger.FrequencyMhz = "7.031.250";
+        logger.NotifyFrequencyManuallySet();
+        logger.Callsign = "W1AW";
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            FrequencyHz = 14_250_000,
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        });
+
+        Assert.Equal(Band._20M, logger.SelectedBand.ProtoBand);
+        Assert.Equal(Mode.Ssb, logger.SelectedMode.ProtoMode);
+        Assert.Equal("14.250.000", logger.FrequencyMhz);
+        Assert.Equal("59", logger.RstSent);
+    }
+
+    [Fact]
+    public async Task RigSnapshotsTrackActiveContactAndOverrideEarlierManualSettings()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine);
+        logger.CycleBandForwardCommand.Execute(null);
+        logger.CycleModeForwardCommand.Execute(null);
+        logger.FrequencyMhz = "7.031.250";
+        logger.NotifyFrequencyManuallySet();
+        logger.Callsign = "K1TST";
+        logger.AcknowledgeQsoStartCommand.Execute(null);
+
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._20M,
+            Mode = Mode.Ft8,
+            FrequencyHz = 14_074_123,
+            FrequencyRxHz = 14_075_000,
+            BandRx = Band._20M,
+            TxPowerWatts = 25,
+        });
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.Equal(Band._20M, engine.LastLoggedQso.Band);
+        Assert.Equal(Mode.Ft8, engine.LastLoggedQso.Mode);
+        Assert.Equal(14_074_123ul, engine.LastLoggedQso.FrequencyHz);
+        Assert.Equal(14_075_000ul, engine.LastLoggedQso.FrequencyRxHz);
+        Assert.Equal(Band._20M, engine.LastLoggedQso.BandRx);
+        Assert.Equal("25", engine.LastLoggedQso.TxPower);
+    }
+
+    [Theory]
+    [InlineData(false, "599")]
+    [InlineData(true, "579")]
+    public void RigModeChangesApplyDefaultReportsUnlessManuallyEdited(bool customReport, string expected)
+    {
+        var logger = new QsoLoggerViewModel(new FakeEngineClient()) { Callsign = "K1TST" };
+        if (customReport)
+        {
+            logger.RstSent = "579";
+            logger.NotifyRstManuallySet();
+        }
+
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._40M,
+            Mode = Mode.Cw,
+            FrequencyHz = 7_025_000,
+        });
+
+        Assert.Equal(expected, logger.RstSent);
+    }
+
+    [Fact]
+    public async Task IncompleteUnsupportedAndDisconnectedRigSnapshotsLeavePreviousTupleIntact()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TST" };
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            FrequencyHz = 14_025_000,
+            FrequencyRxHz = 14_026_000,
+            BandRx = Band._20M,
+        });
+
+        logger.ApplyRigSnapshot(new RigSnapshot { Status = RigConnectionStatus.Connected, Band = Band._40M, Mode = Mode.Cw });
+        logger.ApplyRigSnapshot(new RigSnapshot { Status = RigConnectionStatus.Connected, Band = Band._40M, FrequencyHz = 7_025_000 });
+        logger.ApplyRigSnapshot(new RigSnapshot { Status = RigConnectionStatus.Connected, Band = Band._40M, Mode = Mode.Mfsk, Submode = "OTHER", FrequencyHz = 7_025_000 });
+        logger.ApplyRigSnapshot(new RigSnapshot { Status = RigConnectionStatus.Connected, Band = Band._4M, Mode = Mode.Cw, FrequencyHz = 70_100_000 });
+        logger.ApplyRigSnapshot(new RigSnapshot { Status = RigConnectionStatus.Disconnected, Band = Band._40M, Mode = Mode.Cw, FrequencyHz = 7_025_000 });
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.Equal(Band._20M, engine.LastLoggedQso.Band);
+        Assert.Equal(Mode.Cw, engine.LastLoggedQso.Mode);
+        Assert.Equal(14_025_000ul, engine.LastLoggedQso.FrequencyHz);
+        Assert.Equal(14_026_000ul, engine.LastLoggedQso.FrequencyRxHz);
+        Assert.Equal(Band._20M, engine.LastLoggedQso.BandRx);
+    }
+
+    [Fact]
+    public void RigSnapshotsDoNotChangeAnOpenHistoricalQsoCard()
+    {
+        var engine = new FakeEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TST" };
+        using var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "historical",
+            WorkedCallsign = "W1TST",
+            Band = Band._40M,
+            Mode = Mode.Cw,
+            FrequencyHz = 7_025_123,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        });
+        var band = card.SelectedBand;
+        var mode = card.SelectedMode;
+        var frequency = card.FrequencyMhz;
+
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._20M,
+            Mode = Mode.Ft8,
+            FrequencyHz = 14_074_000,
+        });
+
+        Assert.Equal(band, card.SelectedBand);
+        Assert.Equal(mode, card.SelectedMode);
+        Assert.Equal(frequency, card.FrequencyMhz);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingSaveKeepsCapturedRigValuesAndPreservesOnlyOperatorEdits(bool editDraft)
+    {
+        var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TST" };
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            FrequencyHz = 14_025_000,
+            FrequencyRxHz = 14_026_000,
+        });
+        var pending = logger.LogQsoCommand.ExecuteAsync(null);
+        if (editDraft)
+        {
+            logger.Comment = "new draft";
+        }
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._40M,
+            Mode = Mode.Ssb,
+            FrequencyHz = 7_150_000,
+            FrequencyRxHz = 7_151_000,
+        });
+        engine.PendingLog.SetResult(new LogQsoResponse { LocalId = "first" });
+        await pending;
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.Equal(Band._20M, engine.LastLoggedQso.Band);
+        Assert.Equal(Mode.Cw, engine.LastLoggedQso.Mode);
+        Assert.Equal(14_025_000ul, engine.LastLoggedQso.FrequencyHz);
+        Assert.Equal(14_026_000ul, engine.LastLoggedQso.FrequencyRxHz);
+        Assert.Equal(editDraft ? "K1TST" : string.Empty, logger.Callsign);
+        Assert.Equal(editDraft ? "new draft" : string.Empty, logger.Comment);
+        Assert.Equal(Band._40M, logger.SelectedBand.ProtoBand);
+        Assert.Equal("7.150.000", logger.FrequencyMhz);
+    }
+
+    [Fact]
+    public async Task ClearingRigDataKeepsManualOperatingSettingsWithoutSplitData()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TST" };
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            FrequencyHz = 14_025_000,
+            FrequencyRxHz = 14_026_000,
+            BandRx = Band._20M,
+            TxPowerWatts = 50,
+        });
+        logger.ClearRigSnapshotData();
+        logger.FrequencyMhz = "14.030.000";
+        logger.NotifyFrequencyManuallySet();
+
+        await logger.LogQsoCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.Equal(14_030_000ul, engine.LastLoggedQso.FrequencyHz);
+        Assert.False(engine.LastLoggedQso.HasFrequencyRxHz);
+        Assert.Equal(Band.Unspecified, engine.LastLoggedQso.BandRx);
+        Assert.False(engine.LastLoggedQso.HasTxPower);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TurningRigOffDuringSavePreservesOnlyOperatorEdits(bool editDraft)
+    {
+        var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TST" };
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            FrequencyHz = 14_025_000,
+            FrequencyRxHz = 14_026_000,
+            BandRx = Band._20M,
+            TxPowerWatts = 50,
+        });
+        var pending = logger.LogQsoCommand.ExecuteAsync(null);
+        if (editDraft)
+        {
+            logger.Comment = "new draft";
+        }
+        logger.ClearRigSnapshotData();
+        engine.PendingLog.SetResult(new LogQsoResponse { LocalId = "first" });
+        await pending;
+
+        Assert.NotNull(engine.LastLoggedQso);
+        Assert.Equal(14_026_000ul, engine.LastLoggedQso.FrequencyRxHz);
+        Assert.Equal("50", engine.LastLoggedQso.TxPower);
+        Assert.Equal(editDraft ? "K1TST" : string.Empty, logger.Callsign);
+        Assert.Equal(editDraft ? "new draft" : string.Empty, logger.Comment);
     }
 
     [Fact]

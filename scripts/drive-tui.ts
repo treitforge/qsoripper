@@ -458,9 +458,11 @@ async function runAction(context: {
 
     case 'send-text': {
       const delayMsBetweenChars = action.delayMsBetweenChars ?? 0;
-      for (const character of action.text) {
-        context.ptyProcess.write(character);
-        if (delayMsBetweenChars > 0) {
+      if (delayMsBetweenChars <= 0) {
+        context.ptyProcess.write(action.text);
+      } else {
+        for (const character of action.text) {
+          context.ptyProcess.write(character);
           await delay(delayMsBetweenChars);
         }
       }
@@ -504,6 +506,8 @@ async function runAction(context: {
     }
 
     case 'resize':
+      await context.ensureFlushed();
+      context.terminal.resize(action.columns, action.rows);
       context.ptyProcess.resize(action.columns, action.rows);
       if ((action.settleMs ?? 0) > 0) {
         await delay(action.settleMs!);

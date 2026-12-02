@@ -376,10 +376,48 @@ static void test_value_is_boolean(void)
 static void test_escaped_quotes_in_value(void)
 {
     printf("test_escaped_quotes_in_value\n");
-    /* Value contains escaped quotes: "say \"hello\"" */
     char *v = json_get_string("{\"k\":\"say \\\"hello\\\"\"}", "k");
-    /* Raw return (no unescaping): say \"hello\" */
-    ASSERT_STR_EQ("say \\\"hello\\\"", v); free(v);
+    ASSERT_STR_EQ("say \"hello\"", v); free(v);
+}
+
+static void test_json_string_decoding(void)
+{
+    char *v = json_get_string("{\"k\":\"A\\n\\t\\r\\b\\f\\/\\\\B\"}", "k");
+    ASSERT_STR_EQ("A\n\t\r\b\f/\\B", v); free(v);
+
+    v = json_get_string("{\"k\":\"caf\\u00e9 \\u4e2d \\ud83d\\ude80\"}", "k");
+    ASSERT_STR_EQ("caf\xc3\xa9 \xe4\xb8\xad \xf0\x9f\x9a\x80", v); free(v);
+
+    ASSERT_NULL(json_get_string("{\"k\":\"\\u00x0\"}", "k"));
+    ASSERT_NULL(json_get_string("{\"k\":\"\\u123\"}", "k"));
+    ASSERT_NULL(json_get_string("{\"k\":\"\\ud800\"}", "k"));
+    ASSERT_NULL(json_get_string("{\"k\":\"\\ud800\\u1234\"}", "k"));
+    ASSERT_NULL(json_get_string("{\"k\":\"\\udc00\"}", "k"));
+    ASSERT_NULL(json_get_string("{\"k\":\"\\u0000\"}", "k"));
+    ASSERT_NULL(json_get_string("{\"k\":\"\\x41\"}", "k"));
+    ASSERT_NULL(json_get_string("{\"k\":\"unterminated", "k"));
+    ASSERT_NULL(json_get_string("{\"k\":\"raw\ncontrol\"}", "k"));
+}
+
+static void test_json_get_object(void)
+{
+    const char *json = "{\"metadata\":{\"qso\":{\"workedCallsign\":\"WRONG\"}},"
+                       "\"qso\":{\"workedCallsign\":\"N0TEST\",\"comment\":\"}\\\"{\"}}";
+    char *qso = json_get_object(json, "qso");
+    char *call = json_get_string(qso, "workedCallsign");
+    char *comment = json_get_string(qso, "comment");
+    ASSERT_STR_EQ("N0TEST", call);
+    ASSERT_STR_EQ("}\"{", comment);
+    free(call);
+    free(comment);
+    free(qso);
+
+    ASSERT_NULL(json_get_object(json, "workedCallsign"));
+    ASSERT_NULL(json_get_object("{\"qso\":42}", "qso"));
+    ASSERT_NULL(json_get_object("{\"qso\":[{}]}", "qso"));
+    ASSERT_NULL(json_get_object("{\"qso\":{\"a\":1", "qso"));
+    ASSERT_NULL(json_get_object(NULL, "qso"));
+    ASSERT_NULL(json_get_object(json, NULL));
 }
 
 static void test_key_as_substring_of_value(void)
@@ -972,6 +1010,8 @@ int main(void)
     test_numeric_edge_cases();
     test_value_is_boolean();
     test_escaped_quotes_in_value();
+    test_json_string_decoding();
+    test_json_get_object();
     test_key_as_substring_of_value();
     test_top_level_only_string_array_element();
     test_top_level_only_nested_object_key();

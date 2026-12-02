@@ -91,10 +91,10 @@ internal static class LogQsoCommand
     {
         qso = null;
         noEnrich = false;
-        fromRig = args.Any(static a => a is "--from-rig");
+        fromRig = HasFromRigArgument(args);
         error = null;
 
-        if (args.Any(static a => a is "help" or "-?" or "--help"))
+        if (CliCommandMetadata.HasHelpArgument("log", args))
         {
             error = null;
             return false;
@@ -126,7 +126,7 @@ internal static class LogQsoCommand
         }
         else if (!fromRig)
         {
-            error = "Usage: log <callsign> <band> <mode> [--station call] [--at time] [--rst-sent 59] [--rst-rcvd 59] [--freq khz] [--comment text] [--notes text] [--no-enrich] [--from-rig]";
+            error = "Usage: log <callsign> <band> <mode> [--station call] [--at time] [--rst-sent 59] [--rst-rcvd 59] [--freq mhz] [--comment text] [--notes text] [--no-enrich] [--from-rig]";
             return false;
         }
 
@@ -147,6 +147,23 @@ internal static class LogQsoCommand
         }
 
         return TryApplyOptionalArgs(args, qso, optionalArgsStart, ref noEnrich, out error);
+    }
+
+    private static bool HasFromRigArgument(ReadOnlySpan<string> args)
+    {
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (CliCommandMetadata.IsQsoValueOption("log", args[i]))
+            {
+                i++;
+            }
+            else if (args[i] == "--from-rig")
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static RstReport DefaultRst(Mode mode)
@@ -260,6 +277,30 @@ internal static class LogQsoCommand
                     break;
                 case "--name":
                     error = "Missing value for --name.";
+                    return false;
+                case "--grid" when i < args.Length - 1:
+                    qso.WorkedGrid = args[++i].ToUpperInvariant();
+                    break;
+                case "--grid":
+                    error = "Missing value for --grid.";
+                    return false;
+                case "--country" when i < args.Length - 1:
+                    qso.WorkedCountry = args[++i];
+                    break;
+                case "--country":
+                    error = "Missing value for --country.";
+                    return false;
+                case "--cq-zone" when i < args.Length - 1:
+                    if (!TryParseCqZone(args[++i], out var cqZone))
+                    {
+                        error = "Invalid CQ zone. Use a number from 1 through 40.";
+                        return false;
+                    }
+
+                    qso.WorkedCqZone = cqZone;
+                    break;
+                case "--cq-zone":
+                    error = "Missing value for --cq-zone.";
                     return false;
                 case "--time-off" when i < args.Length - 1:
                     var endTs = TimeParser.Parse(args[++i]);
@@ -406,6 +447,12 @@ internal static class LogQsoCommand
         }
 
         return true;
+    }
+
+    internal static bool TryParseCqZone(string value, out uint zone)
+    {
+        return uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out zone)
+            && zone is >= 1 and <= 40;
     }
 
     internal static bool TryParseRst(string value, out RstReport report)

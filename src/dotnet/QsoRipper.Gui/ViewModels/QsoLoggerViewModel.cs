@@ -29,18 +29,16 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     private bool _timerRunning;
     private CancellationTokenSource? _lookupCts;
 
-    // Manual-override tracking: when true the field was explicitly typed by
-    // the operator and should not be overwritten by band/mode defaults or
-    // rig snapshots.
+    // Preserve explicit entries when band or mode defaults change.
     private bool _frequencyManuallySet;
     private bool _rstManuallySet;
-    private bool _bandManuallySet;
-    private bool _modeManuallySet;
+    private bool _applyingRigSnapshot;
     private ulong? _rigFrequencyRxHz;
     private Band _rigBandRx;
     private double? _rigTxPowerWatts;
     private CallsignRecord? _lastLookupRecord;
     private ulong _draftGeneration;
+    private DraftSnapshot? _pendingLogDraft;
 
     private readonly record struct DraftSnapshot(
         string Callsign, int Band, int Mode, string Sent, string Received,
@@ -253,7 +251,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         OnPropertyChanged(nameof(SelectedBand));
         OnPropertyChanged(nameof(BandLabel));
 
-        if (!_frequencyManuallySet)
+        if (!_frequencyManuallySet && !_applyingRigSnapshot)
         {
             FrequencyMhz = FormatDefaultFrequency(OperatorOptions.Bands[value].DefaultFrequencyMhz);
         }
@@ -292,28 +290,24 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     [RelayCommand]
     private void CycleBandForward()
     {
-        _bandManuallySet = true;
         SelectedBandIndex = (SelectedBandIndex + 1) % OperatorOptions.Bands.Length;
     }
 
     [RelayCommand]
     private void CycleBandBackward()
     {
-        _bandManuallySet = true;
         SelectedBandIndex = (SelectedBandIndex - 1 + OperatorOptions.Bands.Length) % OperatorOptions.Bands.Length;
     }
 
     [RelayCommand]
     private void CycleModeForward()
     {
-        _modeManuallySet = true;
         SelectedModeIndex = (SelectedModeIndex + 1) % OperatorOptions.Modes.Length;
     }
 
     [RelayCommand]
     private void CycleModeBackward()
     {
-        _modeManuallySet = true;
         SelectedModeIndex = (SelectedModeIndex - 1 + OperatorOptions.Modes.Length) % OperatorOptions.Modes.Length;
     }
 
@@ -413,7 +407,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         EnrichFromLookup(qso, _lastLookupRecord);
         EnrichFromCwDecoder(qso, utcStart, utcEnd);
 
-        var submittedDraft = CaptureDraft();
+        _pendingLogDraft = CaptureDraft();
 
         LogStatusText = "Logging\u2026";
         IsLogEnabled = false;
@@ -427,7 +421,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             // (if attached) can finalize the episode against the actual QSO.
             var boundaryStart = utcStart;
             var boundaryEnd = utcEnd;
-            if (submittedDraft == CaptureDraft())
+            if (_pendingLogDraft == CaptureDraft())
             {
                 Clear();
                 FocusLogger();
@@ -447,6 +441,10 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         {
             LogStatusText = $"Error: {ex.Status.Detail}";
             UpdateLogEnabled();
+        }
+        finally
+        {
+            _pendingLogDraft = null;
         }
     }
 
@@ -614,8 +612,6 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         ClearLookupFields();
         _frequencyManuallySet = false;
         _rstManuallySet = false;
-        _bandManuallySet = false;
-        _modeManuallySet = false;
 
         // Keep operating settings for the next QSO. A rig snapshot can update them.
         RstSent = SelectedMode.DefaultRst;
@@ -681,37 +677,42 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     // ── Rig integration ──────────────────────────────────────────────────
 
     /// <summary>
-    /// Apply a rig snapshot to untouched fields. Fills logging-relevant fields
-    /// when the callsign is empty (fresh/cleared form) and the
-    /// field has not been manually overridden by the operator.
+    /// Apply a complete, supported rig snapshot to the new-QSO draft.
     /// </summary>
     public void ApplyRigSnapshot(RigSnapshot snapshot)
     {
-        if (snapshot.Status != RigConnectionStatus.Connected)
+        if (snapshot.Status != RigConnectionStatus.Connected || snapshot.FrequencyHz == 0)
         {
             return;
         }
 
-        // Only auto-fill when callsign is empty (fresh form).
-        if (!string.IsNullOrWhiteSpace(Callsign))
+        var bandIndex = Array.FindIndex(OperatorOptions.Bands, option => option.ProtoBand == snapshot.Band);
+        var submode = string.IsNullOrWhiteSpace(snapshot.Submode) ? null : snapshot.Submode;
+        var modeIndex = Array.FindIndex(OperatorOptions.Modes, option =>
+            option.ProtoMode == snapshot.Mode && string.Equals(option.Submode, submode, StringComparison.OrdinalIgnoreCase));
+        if (modeIndex < 0)
+        {
+            modeIndex = Array.FindIndex(OperatorOptions.Modes, option =>
+                option.ProtoMode == snapshot.Mode && option.Submode is null);
+        }
+        if (bandIndex < 0 || modeIndex < 0)
         {
             return;
         }
 
-        if (!_bandManuallySet && snapshot.Band != Band.Unspecified)
+        var pendingDraftUnchanged = _pendingLogDraft is { } pending && pending == CaptureDraft();
+        _applyingRigSnapshot = true;
+        try
         {
-            SelectedBandIndex = OperatorOptions.FindBandIndex(snapshot.Band);
-        }
-
-        if (!_modeManuallySet && snapshot.Mode != Mode.Unspecified)
-        {
-            SelectedModeIndex = OperatorOptions.FindModeIndex(snapshot.Mode, snapshot.Submode);
-        }
-
-        if (!_frequencyManuallySet && snapshot.FrequencyHz > 0)
-        {
+            SelectedBandIndex = bandIndex;
+            SelectedModeIndex = modeIndex;
             FrequencyMhz = FrequencyFormatter.FormatMhz(snapshot.FrequencyHz);
         }
+        finally
+        {
+            _applyingRigSnapshot = false;
+        }
+        _frequencyManuallySet = false;
 
         _rigFrequencyRxHz = snapshot.HasFrequencyRxHz ? snapshot.FrequencyRxHz : null;
         _rigBandRx = snapshot.BandRx;
@@ -720,6 +721,23 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             && snapshot.TxPowerWatts >= 0
                 ? snapshot.TxPowerWatts
                 : null;
+
+        if (pendingDraftUnchanged)
+        {
+            _pendingLogDraft = CaptureDraft();
+        }
+    }
+
+    internal void ClearRigSnapshotData()
+    {
+        var pendingDraftUnchanged = _pendingLogDraft is { } pending && pending == CaptureDraft();
+        _rigFrequencyRxHz = null;
+        _rigBandRx = Band.Unspecified;
+        _rigTxPowerWatts = null;
+        if (pendingDraftUnchanged)
+        {
+            _pendingLogDraft = CaptureDraft();
+        }
     }
 
     /// <summary>Request the view to focus the callsign entry field.</summary>

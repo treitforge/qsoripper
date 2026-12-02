@@ -159,4 +159,24 @@ if(BUILD_TESTING)
         NAME win32-issue-regressions
         COMMAND qsoripper-win32-issue-regressions
     )
+
+    add_executable(qsoripper-win32-cli-fallback-integration
+        tests/cli_fallback_integration.c
+        src/main.c
+        src/json_parser.c
+        src/backend_ffi_gate.c
+    )
+    target_include_directories(qsoripper-win32-cli-fallback-integration PRIVATE ${FFI_INCLUDE} ${WIN32_RES_DIR})
+    target_link_libraries(qsoripper-win32-cli-fallback-integration PRIVATE user32 gdi32 shell32 comctl32)
+    target_compile_definitions(qsoripper-win32-cli-fallback-integration PRIVATE UNICODE _UNICODE QSORIPPER_WIN32_TESTING)
+    if(MSVC)
+        target_compile_options(qsoripper-win32-cli-fallback-integration PRIVATE /W4 /analyze)
+    else()
+        target_compile_options(qsoripper-win32-cli-fallback-integration PRIVATE -Wall -Wextra)
+    endif()
+    add_test(
+        NAME win32-cli-fallback-integration
+        COMMAND qsoripper-win32-cli-fallback-integration
+    )
+    set_tests_properties(win32-cli-fallback-integration PROPERTIES SKIP_RETURN_CODE 77)
 endif()

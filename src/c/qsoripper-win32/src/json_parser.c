@@ -148,6 +148,94 @@ static const char *find_value_start(const char *json, const char *key)
     return value_start;
 }
 
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int read_hex4(const char *p, const char *end, unsigned *value)
+{
+    if ((size_t)(end - p) < 4) return 0;
+    unsigned result = 0;
+    for (int i = 0; i < 4; i++) {
+        int digit = hex_digit(p[i]);
+        if (digit < 0) return 0;
+        result = result * 16 + (unsigned)digit;
+    }
+    *value = result;
+    return 1;
+}
+
+static char *decode_json_string(const char *p, const char *end)
+{
+    size_t len = (size_t)(end - p);
+    char *value = (char *)malloc(len + 1);
+    if (!value) return NULL;
+
+    size_t out = 0;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p++;
+        if (c < 0x20) goto invalid;
+        if (c != '\\') {
+            value[out++] = (char)c;
+            continue;
+        }
+        if (p == end) goto invalid;
+        c = (unsigned char)*p++;
+        switch (c) {
+        case '"': case '\\': case '/': value[out++] = (char)c; break;
+        case 'b': value[out++] = '\b'; break;
+        case 'f': value[out++] = '\f'; break;
+        case 'n': value[out++] = '\n'; break;
+        case 'r': value[out++] = '\r'; break;
+        case 't': value[out++] = '\t'; break;
+        case 'u': {
+            unsigned cp;
+            if (!read_hex4(p, end, &cp)) goto invalid;
+            p += 4;
+            if (cp >= 0xd800 && cp <= 0xdbff) {
+                unsigned low;
+                if ((size_t)(end - p) < 6 || p[0] != '\\' || p[1] != 'u' ||
+                    !read_hex4(p + 2, end, &low) || low < 0xdc00 || low > 0xdfff)
+                    goto invalid;
+                p += 6;
+                cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+            } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                goto invalid;
+            }
+            /* A NUL cannot be represented in the returned C string. */
+            if (cp == 0) goto invalid;
+            if (cp < 0x80) {
+                value[out++] = (char)cp;
+            } else if (cp < 0x800) {
+                value[out++] = (char)(0xc0 | (cp >> 6));
+                value[out++] = (char)(0x80 | (cp & 0x3f));
+            } else if (cp < 0x10000) {
+                value[out++] = (char)(0xe0 | (cp >> 12));
+                value[out++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                value[out++] = (char)(0x80 | (cp & 0x3f));
+            } else {
+                value[out++] = (char)(0xf0 | (cp >> 18));
+                value[out++] = (char)(0x80 | ((cp >> 12) & 0x3f));
+                value[out++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                value[out++] = (char)(0x80 | (cp & 0x3f));
+            }
+            break;
+        }
+        default: goto invalid;
+        }
+    }
+    value[out] = '\0';
+    return value;
+
+invalid:
+    free(value);
+    return NULL;
+}
+
 char *json_get_string(const char *json, const char *key)
 {
     const char *p = find_value_start(json, key);
@@ -160,12 +248,8 @@ char *json_get_string(const char *json, const char *key)
             if (*end == '\\' && *(end + 1)) end++;
             end++;
         }
-        size_t len = (size_t)(end - p);
-        char *val = (char *)malloc(len + 1);
-        if (!val) return NULL;
-        memcpy(val, p, len);
-        val[len] = 0;
-        return val;
+        if (*end != '"') return NULL;
+        return decode_json_string(p, end);
     }
     const char *end = p;
     while (*end && *end != ',' && *end != '}' && *end != ']' && *end != '\n') end++;
@@ -176,6 +260,12 @@ char *json_get_string(const char *json, const char *key)
     memcpy(val, p, len);
     val[len] = 0;
     return val;
+}
+
+char *json_get_object(const char *json, const char *key)
+{
+    const char *value = find_value_start(json, key);
+    return json_extract_object(value);
 }
 
 static const char *locate_value(const char *json, const char *key, size_t *out_len)

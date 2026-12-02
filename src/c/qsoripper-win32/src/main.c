@@ -182,7 +182,7 @@ static const char *AdvancedFieldLabel(enum Field f)
 
 static const int FIELD_MAX_LEN[] = {
     30, 0, 0,  /* callsign, band(cycle), mode(cycle) */
-    6,  6,      /* rst sent, rst rcvd */
+    8,  8,      /* rst sent, rst rcvd */
     250, 250,   /* comment, notes */
     14, 14, 14, /* freq, date, time */
     /* Advanced max lengths */
@@ -316,9 +316,11 @@ typedef struct {
     char comment[256];
     char notes[256];
     char freq_mhz[16];
-    int frequency_manual;
+    char original_freq_mhz[16];
     int rst_sent_manual;
     int rst_rcvd_manual;
+    uint64_t rst_sent_revision;
+    uint64_t rst_rcvd_revision;
     int lookup_field_manual[FIELD_COUNT];
     char date[16];
     char time_str[16];
@@ -484,6 +486,7 @@ typedef struct {
 
 static AppState g_state;
 static AppState g_submitted_form;
+static AppState g_loaded_form;
 static int FormMatchesSubmitted(AppState *submitted);
 
 /* ── Backend mode ──────────────────────────────────────────────────────── */
@@ -496,6 +499,10 @@ typedef void (*fn_qsr_disconnect)(struct QsrClient *);
 typedef const char *(*fn_qsr_last_error)(void);
 typedef int32_t (*fn_qsr_log_qso)(struct QsrClient *, const struct QsrLogQsoRequest *, struct QsrLogQsoResult *);
 typedef int32_t (*fn_qsr_update_qso)(struct QsrClient *, const struct QsrUpdateQsoRequest *);
+typedef int32_t (*fn_qsr_log_qso_hz)(struct QsrClient *, const struct QsrLogQsoRequest *, struct QsrLogQsoResult *, uint64_t);
+typedef int32_t (*fn_qsr_update_qso_hz)(struct QsrClient *, const struct QsrUpdateQsoRequest *, uint64_t);
+typedef int32_t (*fn_qsr_log_qso_hz_reports)(struct QsrClient *, const struct QsrLogQsoRequest *, struct QsrLogQsoResult *, uint64_t, const char *, const char *);
+typedef int32_t (*fn_qsr_update_qso_hz_reports)(struct QsrClient *, const struct QsrUpdateQsoRequest *, uint64_t, const char *, const char *, uint32_t);
 typedef int32_t (*fn_qsr_get_qso)(struct QsrClient *, const char *, struct QsrQsoDetail *);
 typedef int32_t (*fn_qsr_delete_qso)(struct QsrClient *, const char *);
 typedef int32_t (*fn_qsr_list_qsos)(struct QsrClient *, struct QsrQsoList *);
@@ -515,6 +522,10 @@ static struct {
     fn_qsr_last_error       pf_last_error;
     fn_qsr_log_qso          pf_log_qso;
     fn_qsr_update_qso       pf_update_qso;
+    fn_qsr_log_qso_hz       pf_log_qso_hz;
+    fn_qsr_update_qso_hz    pf_update_qso_hz;
+    fn_qsr_log_qso_hz_reports pf_log_qso_hz_reports;
+    fn_qsr_update_qso_hz_reports pf_update_qso_hz_reports;
     fn_qsr_get_qso          pf_get_qso;
     fn_qsr_delete_qso       pf_delete_qso;
     fn_qsr_list_qsos        pf_list_qsos;
@@ -544,6 +555,8 @@ static int LookupDebounceReady(ULONGLONG now);
 static void ClearLookupDisplay(void);
 static int FieldIsEngineManaged(enum Field f);
 static int FfiReportsSupported(void);
+static int ReportInputAllowed(enum Field f, WPARAM ch);
+static uint32_t ReportChanges(void);
 static void SetStatus(const char *msg, int is_error);
 static void LogQso(void);
 static void RefreshQsoList(void);
@@ -655,7 +668,6 @@ static double freq_parse_mhz(const char *s)
     return atof(s);
 }
 
-/* The FFI accepts whole kHz, so a nonblank value must round to at least 1 kHz. */
 static int frequency_is_valid(const char *s)
 {
     while (isspace((unsigned char)*s)) s++;
@@ -677,9 +689,15 @@ static int frequency_is_valid(const char *s)
     while (isspace((unsigned char)*p)) p++;
     if (*p || digits[0] + digits[1] + digits[2] == 0) return 0;
     if (dots == 2 && (!digits[0] || !digits[1] || !digits[2] || digits[1] > 3 || digits[2] > 3)) return 0;
+    if (dots == 1 && digits[1] > 6) return 0;
 
     double mhz = freq_parse_mhz(s);
-    return mhz >= 0.0005 && mhz <= 1000000000.0;
+    return mhz >= 0.000001 && mhz <= 1000000000.0;
+}
+
+static uint64_t frequency_hz(const char *text)
+{
+    return (uint64_t)(freq_parse_mhz(text) * 1000000.0 + 0.5);
 }
 
 /* ── CLI runner: execute `qr <args>` and capture stdout ────────────────── */
@@ -700,6 +718,9 @@ static int TryCliCandidate(const WCHAR *base, const WCHAR *config, int versioned
 
 static void FindCliPath(void)
 {
+    DWORD path_len = GetEnvironmentVariableW(L"QSORIPPER_CLI_PATH", g_cli_path, MAX_PATH);
+    if (path_len > 0 && path_len < MAX_PATH && GetFileAttributesW(g_cli_path) != INVALID_FILE_ATTRIBUTES)
+        return;
     /* Try to find QsoRipper.Cli.exe relative to our own exe:
        We're at: .../artifacts/publish/qsoripper-win32/Release/qsoripper-win32.exe
        CLI is at: .../artifacts/publish/qsoripper-cli/{Debug|Release}[/net10.0]/QsoRipper.Cli.exe */
@@ -710,22 +731,17 @@ static void FindCliPath(void)
     WCHAR *p = wcsrchr(module, L'\\');
     if (p) *p = 0; /* strip exe name */
     p = wcsrchr(module, L'\\');
+    int is_debug = p && _wcsicmp(p + 1, L"Debug") == 0;
     if (p) *p = 0; /* strip Release|Debug */
     p = wcsrchr(module, L'\\');
     if (p) *p = 0; /* strip qsoripper-win32 */
 
-    /* Probe sibling directory — Debug first (more likely during development),
-       then Release.  For each configuration try both the versioned TFM
-       sub-directory (net10.0) and the unversioned output path. */
-    if (TryCliCandidate(module, L"Debug",   1)) return;
-    if (TryCliCandidate(module, L"Debug",   0)) return;
-    if (TryCliCandidate(module, L"Release", 1)) return;
-    if (TryCliCandidate(module, L"Release", 0)) return;
-
-    /* Try QSORIPPER_CLI_PATH env var */
-    if (GetEnvironmentVariableW(L"QSORIPPER_CLI_PATH", g_cli_path, MAX_PATH) > 0)
-        if (GetFileAttributesW(g_cli_path) != INVALID_FILE_ATTRIBUTES)
-            return;
+    const WCHAR *preferred = is_debug ? L"Debug" : L"Release";
+    const WCHAR *alternate = is_debug ? L"Release" : L"Debug";
+    if (TryCliCandidate(module, preferred, 1)) return;
+    if (TryCliCandidate(module, preferred, 0)) return;
+    if (TryCliCandidate(module, alternate, 1)) return;
+    if (TryCliCandidate(module, alternate, 0)) return;
 
     /* Fallback: assume on PATH — log a diagnostic so developers can tell
        the launcher didn't find a local build artifact. */
@@ -734,7 +750,7 @@ static void FindCliPath(void)
     wcscpy_s(g_cli_path, MAX_PATH, L"QsoRipper.Cli.exe");
 }
 
-static char *RunQrCommand(const char *args)
+static char *RunQrCommandWithExit(const char *args, DWORD *exit_code_out)
 {
     SECURITY_ATTRIBUTES sa = {0};
     sa.nLength = sizeof(sa);
@@ -763,8 +779,12 @@ static char *RunQrCommand(const char *args)
         return NULL;
     }
     /* Convert the narrow args to wide and append */
-    MultiByteToWideChar(CP_UTF8, 0, args, -1,
-                        wcmdline + pos, CMD_CHARS - pos);
+    if (!MultiByteToWideChar(CP_UTF8, 0, args, -1, wcmdline + pos, CMD_CHARS - pos)) {
+        free(wcmdline);
+        CloseHandle(hReadPipe);
+        CloseHandle(hWritePipe);
+        return NULL;
+    }
     wcmdline[CMD_CHARS - 1] = L'\0';
 
     STARTUPINFOW si = {0};
@@ -828,11 +848,19 @@ static char *RunQrCommand(const char *args)
     CloseHandle(pi.hThread);
     CloseHandle(hReadPipe);
 
-    if (!got_exit_code || exit_code != 0) {
+    if (!got_exit_code) {
         free(output);
         return NULL;
     }
+    if (exit_code_out) *exit_code_out = exit_code;
+    return output;
+}
 
+static char *RunQrCommand(const char *args)
+{
+    DWORD exit_code = 1;
+    char *output = RunQrCommandWithExit(args, &exit_code);
+    if (exit_code != 0) { free(output); return NULL; }
     return output;
 }
 
@@ -878,6 +906,13 @@ void qsr_test_set_backend_ffi(struct QsrClient *client,
     backend_ffi_gate_init(&g_backend.ffi_gate, client);
 }
 
+void qsr_test_set_report_exports(fn_qsr_log_qso_hz_reports log_fn,
+                                 fn_qsr_update_qso_hz_reports update_fn)
+{
+    g_backend.pf_log_qso_hz_reports = log_fn;
+    g_backend.pf_update_qso_hz_reports = update_fn;
+}
+
 void qsr_test_set_log_in_progress(int active) { g_state.log_in_progress = active; }
 
 void qsr_test_set_backend_ffi_get_delete_weather(struct QsrClient *client,
@@ -921,6 +956,8 @@ void qsr_test_insert_char(enum Field field, char ch)
 {
     InsertChar(field, ch);
 }
+int qsr_test_report_input_allowed(enum Field field, WPARAM ch) { return ReportInputAllowed(field, ch); }
+uint32_t qsr_test_report_changes(void) { return ReportChanges(); }
 
 void qsr_test_select_all_field(enum Field field)
 {
@@ -985,9 +1022,14 @@ const char *qsr_test_get_freq_field(void)
 {
     return g_state.freq_mhz;
 }
+const char *qsr_test_get_band(void) { return BANDS[g_state.band_idx]; }
+const char *qsr_test_get_mode(void) { return MODES[g_state.mode_idx]; }
 
 const char *qsr_test_get_rst_sent(void) { return g_state.rst_sent; }
+void qsr_test_set_rst_sent(const char *report) { safe_strcpy(g_state.rst_sent, sizeof(g_state.rst_sent), report); }
+void qsr_test_set_rst_rcvd(const char *report) { safe_strcpy(g_state.rst_rcvd, sizeof(g_state.rst_rcvd), report); }
 const char *qsr_test_get_worked_grid(void) { return g_state.worked_grid; }
+const char *qsr_test_get_qth(void) { return g_state.qth; }
 void qsr_test_clear_lookup(void) { ClearLookupDisplay(); }
 void qsr_test_load_report(const char *report)
 {
@@ -1007,6 +1049,16 @@ void qsr_test_load_detail_values(const char *band, const char *mode)
     safe_strcpy((char *)detail.callsign, sizeof(detail.callsign), "K1ABC");
     safe_strcpy((char *)detail.band, sizeof(detail.band), band);
     safe_strcpy((char *)detail.mode, sizeof(detail.mode), mode);
+    ApplyLoadedQsoDetail("test-id", &detail);
+}
+void qsr_test_load_frequency(const char *frequency)
+{
+    QsrQsoDetail detail;
+    ZeroMemory(&detail, sizeof(detail));
+    safe_strcpy((char *)detail.callsign, sizeof(detail.callsign), "K1ABC");
+    safe_strcpy((char *)detail.band, sizeof(detail.band), "20M");
+    safe_strcpy((char *)detail.mode, sizeof(detail.mode), "SSB");
+    safe_strcpy((char *)detail.freq_mhz, sizeof(detail.freq_mhz), frequency);
     ApplyLoadedQsoDetail("test-id", &detail);
 }
 const char *qsr_test_get_rst_rcvd(void) { return g_state.rst_rcvd; }
@@ -1139,9 +1191,12 @@ int qsr_test_qso_duration_seconds(const char *time_on, const char *time_off)
      - Before each " (including the closing one), double any immediately
        preceding run of backslashes so they are not mis-parsed as escapes.
    See: https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments */
-static void AppendArg(char *cmd, size_t cmd_sz, const char *flag, const char *val)
+static int AppendArg(char *cmd, size_t cmd_sz, const char *flag, const char *val)
 {
-    if (!val || !val[0]) return;
+    if (!val || strlen(cmd) + strlen(flag) + strlen(val) * 2 + 5 >= cmd_sz) {
+        SetStatus("Command is too long", 1);
+        return 0;
+    }
     safe_strcat(cmd, cmd_sz, " ");
     safe_strcat(cmd, cmd_sz, flag);
     safe_strcat(cmd, cmd_sz, " \"");
@@ -1176,6 +1231,7 @@ static void AppendArg(char *cmd, size_t cmd_sz, const char *flag, const char *va
     cmd[cur] = '\0';
 
     safe_strcat(cmd, cmd_sz, "\"");
+    return 1;
 }
 
 /* ── Field buffer accessor ─────────────────────────────────────────────── */
@@ -1256,6 +1312,131 @@ static char *FieldBufferForState(AppState *state, enum Field f)
 static char *FieldBuffer(enum Field f)
 {
     return FieldBufferForState(&g_state, f);
+}
+
+static const char *CliFieldOption(enum Field field, int is_update)
+{
+    (void)is_update;
+    switch (field) {
+    case FIELD_RST_SENT: return "--rst-sent";
+    case FIELD_RST_RCVD: return "--rst-rcvd";
+    case FIELD_COMMENT: return "--comment";
+    case FIELD_NOTES: return "--notes";
+    case FIELD_WORKED_NAME: return "--name";
+    case FIELD_WORKED_GRID: return "--grid";
+    case FIELD_WORKED_COUNTRY: return "--country";
+    case FIELD_WORKED_CQ_ZONE: return "--cq-zone";
+    case FIELD_TX_POWER: return "--tx-power";
+    case FIELD_SUBMODE: return "--submode";
+    case FIELD_CONTEST_ID: return "--contest-id";
+    case FIELD_SERIAL_SENT: return "--serial-sent";
+    case FIELD_SERIAL_RCVD: return "--serial-rcvd";
+    case FIELD_EXCHANGE_SENT: return "--exchange-sent";
+    case FIELD_EXCHANGE_RCVD: return "--exchange-rcvd";
+    case FIELD_PROP_MODE: return "--prop-mode";
+    case FIELD_SAT_NAME: return "--sat-name";
+    case FIELD_SAT_MODE: return "--sat-mode";
+    case FIELD_IOTA: return "--iota";
+    case FIELD_ARRL_SECTION: return "--arrl-section";
+    case FIELD_WORKED_STATE: return "--state";
+    case FIELD_WORKED_COUNTY: return "--worked-county";
+    case FIELD_SKCC: return "--skcc";
+    default: return NULL;
+    }
+}
+
+static int CliReportSupported(const char *report)
+{
+    size_t length = strlen(report);
+    if (length < 2 || length > 3) return 0;
+    for (size_t i = 0; i < length; i++)
+        if (report[i] < '0' || report[i] > '9') return 0;
+    return 1;
+}
+
+static int CliEndTimestamp(char *buffer, size_t size)
+{
+    unsigned year, month, day;
+    if (sscanf(g_state.date, "%u-%u-%u", &year, &month, &day) != 3 ||
+        year > 9999 || month > 12 || day > 31) return 0;
+    if (strcmp(g_state.time_off, g_state.time_str) < 0) {
+        SYSTEMTIME date = {0}; FILETIME filetime;
+        date.wYear = (WORD)year; date.wMonth = (WORD)month; date.wDay = (WORD)day;
+        if (!SystemTimeToFileTime(&date, &filetime)) return 0;
+        ULARGE_INTEGER ticks;
+        ticks.LowPart = filetime.dwLowDateTime; ticks.HighPart = filetime.dwHighDateTime;
+        ticks.QuadPart += 864000000000ULL;
+        filetime.dwLowDateTime = ticks.LowPart; filetime.dwHighDateTime = ticks.HighPart;
+        if (!FileTimeToSystemTime(&filetime, &date)) return 0;
+        year = date.wYear; month = date.wMonth; day = date.wDay;
+    }
+    return snprintf(buffer, size, "%04u-%02u-%02uT%s:00Z", year, month, day, g_state.time_off) > 0;
+}
+
+static int BuildCliSaveCommand(char *cmd, size_t size, int is_update)
+{
+    safe_strcpy(cmd, size, is_update ? "update" : "log");
+    if (is_update && strcmp(g_state.editing_local_id, g_loaded_form.editing_local_id) != 0) {
+        SetStatus("Load the QSO before editing", 1); return 0;
+    }
+    if (!AppendArg(cmd, size, "", is_update ? g_state.editing_local_id : g_state.callsign)) return 0;
+    size_t base_length = strlen(cmd);
+    if (!is_update) {
+        if (!AppendArg(cmd, size, "", BANDS[g_state.band_idx]) ||
+            !AppendArg(cmd, size, "", MODES[g_state.mode_idx])) return 0;
+        safe_strcat(cmd, size, " --no-enrich");
+    } else {
+        if (strcmp(g_state.callsign, g_loaded_form.callsign) != 0 &&
+            !AppendArg(cmd, size, "--call", g_state.callsign)) return 0;
+        if (g_state.band_idx != g_loaded_form.band_idx &&
+            !AppendArg(cmd, size, "--band", BANDS[g_state.band_idx])) return 0;
+        if (g_state.mode_idx != g_loaded_form.mode_idx &&
+            !AppendArg(cmd, size, "--mode", MODES[g_state.mode_idx])) return 0;
+    }
+
+    if (!is_update || strcmp(g_state.date, g_loaded_form.date) != 0 ||
+        strcmp(g_state.time_str, g_loaded_form.time_str) != 0) {
+        char timestamp[64];
+        snprintf(timestamp, sizeof(timestamp), "%sT%s:00Z", g_state.date, g_state.time_str);
+        if (!AppendArg(cmd, size, "--at", timestamp)) return 0;
+    }
+    if ((!is_update && g_state.time_off[0]) ||
+        (is_update && strcmp(g_state.time_off, g_loaded_form.time_off) != 0)) {
+        char timestamp[64];
+        if (!g_state.time_off[0]) { SetStatus("This backend cannot clear end time", 1); return 0; }
+        if (!CliEndTimestamp(timestamp, sizeof(timestamp))) { SetStatus("Invalid end date", 1); return 0; }
+        if (!AppendArg(cmd, size, "--time-off", timestamp)) return 0;
+    }
+    if ((!is_update && g_state.freq_mhz[0]) ||
+        (is_update && strcmp(g_state.freq_mhz, g_loaded_form.freq_mhz) != 0)) {
+        if (!g_state.freq_mhz[0]) { SetStatus("This backend cannot clear frequency", 1); return 0; }
+        if (!AppendArg(cmd, size, "--freq", g_state.freq_mhz)) return 0;
+    }
+
+    if (g_state.lookup_field_manual[FIELD_QTH] &&
+        (is_update ? strcmp(g_state.qth, g_loaded_form.qth) != 0 : g_state.qth[0] != 0)) {
+        SetStatus("This backend cannot save QTH", 1); return 0;
+    }
+    for (int i = 0; i < FIELD_COUNT; i++) {
+        enum Field field = (enum Field)i;
+        if (field == FIELD_CALLSIGN || field == FIELD_BAND || field == FIELD_MODE ||
+            field == FIELD_DATE || field == FIELD_TIME || field == FIELD_TIME_OFF ||
+            field == FIELD_FREQ || field == FIELD_QTH || FieldIsEngineManaged(field)) continue;
+        const char *value = FieldBufferForState(&g_state, field);
+        const char *original = FieldBufferForState(&g_loaded_form, field);
+        if (!value || !original || (is_update ? strcmp(value, original) == 0 : !value[0])) continue;
+        const char *option = CliFieldOption(field, is_update);
+        if (!option) { SetStatus("This backend cannot save that field", 1); return 0; }
+        if ((field == FIELD_RST_SENT || field == FIELD_RST_RCVD) && !CliReportSupported(value)) {
+            SetStatus("This backend cannot save that report", 1); return 0;
+        }
+        if (!AppendArg(cmd, size, option, value)) return 0;
+    }
+    if (!is_update && (!CliReportSupported(g_state.rst_sent) || !CliReportSupported(g_state.rst_rcvd))) {
+        SetStatus("This backend cannot save that report", 1); return 0;
+    }
+    if (is_update && strlen(cmd) == base_length) { SetStatus("No changes to save", 0); return 0; }
+    return 1;
 }
 
 static int FieldMaxLen(enum Field f)
@@ -1515,9 +1696,10 @@ static void InitState(void)
 
 static void ClearForm(void)
 {
-    g_state.frequency_manual = 0;
     g_state.rst_sent_manual = 0;
     g_state.rst_rcvd_manual = 0;
+    g_state.rst_sent_revision = 0;
+    g_state.rst_rcvd_revision = 0;
     memset(g_state.lookup_field_manual, 0, sizeof(g_state.lookup_field_manual));
     g_state.callsign[0] = 0;
     g_state.comment[0] = 0;
@@ -1539,6 +1721,7 @@ static void ClearForm(void)
     g_state.mode_requires_selection = 0;
     g_state.original_rst_sent[0] = 0;
     g_state.original_rst_rcvd[0] = 0;
+    g_state.original_freq_mhz[0] = 0;
     g_state.qso_timer_active = 0;
     g_state.qso_started_at = 0;
     g_state.last_looked_up[0] = 0;
@@ -1585,10 +1768,9 @@ static void ClearForm(void)
 static void ClearFormAfterSave(void)
 {
     char frequency[sizeof(g_state.freq_mhz)];
-    int keep_frequency = !g_state.rig_enabled || !g_state.rig_connected;
     safe_strcpy(frequency, sizeof(frequency), g_state.freq_mhz);
     ClearForm();
-    if (keep_frequency) safe_strcpy(g_state.freq_mhz, sizeof(g_state.freq_mhz), frequency);
+    safe_strcpy(g_state.freq_mhz, sizeof(g_state.freq_mhz), frequency);
 }
 
 static void ApplyModeDefaults(void)
@@ -1631,15 +1813,15 @@ static void fill_log_request(QsrLogQsoRequest *req)
     /* Parse RST strings into components */
     int len = (int)strlen(g_state.rst_sent);
     if (len >= 2) {
-        req->rst_sent.readability = g_state.rst_sent[0] - '0';
-        req->rst_sent.strength    = g_state.rst_sent[1] - '0';
-        if (len >= 3) req->rst_sent.tone = g_state.rst_sent[2] - '0';
+        req->rst_sent.readability = (unsigned char)g_state.rst_sent[0] - '0';
+        req->rst_sent.strength    = (unsigned char)g_state.rst_sent[1] - '0';
+        if (len >= 3) req->rst_sent.tone = (unsigned char)g_state.rst_sent[2] - '0';
     }
     len = (int)strlen(g_state.rst_rcvd);
     if (len >= 2) {
-        req->rst_rcvd.readability = g_state.rst_rcvd[0] - '0';
-        req->rst_rcvd.strength    = g_state.rst_rcvd[1] - '0';
-        if (len >= 3) req->rst_rcvd.tone = g_state.rst_rcvd[2] - '0';
+        req->rst_rcvd.readability = (unsigned char)g_state.rst_rcvd[0] - '0';
+        req->rst_rcvd.strength    = (unsigned char)g_state.rst_rcvd[1] - '0';
+        if (len >= 3) req->rst_rcvd.tone = (unsigned char)g_state.rst_rcvd[2] - '0';
     }
 
     if (g_state.freq_mhz[0]) {
@@ -1708,6 +1890,10 @@ static void fill_log_request(QsrLogQsoRequest *req)
     }
 }
 
+#ifdef QSORIPPER_WIN32_TESTING
+void qsr_test_fill_log_request(QsrLogQsoRequest *req) { fill_log_request(req); }
+#endif
+
 static int AcquireFfiClient(struct QsrClient **client_out)
 {
     if (g_backend.mode != BACKEND_FFI) return 0;
@@ -1724,6 +1910,10 @@ typedef struct {
     int is_update;
     QsrLogQsoRequest req;
     QsrUpdateQsoRequest ureq;
+    uint64_t frequency_hz;
+    char rst_sent[8];
+    char rst_rcvd[8];
+    uint32_t report_changes;
     char callsign[32];
     int band_idx;
     int mode_idx;
@@ -1743,6 +1933,8 @@ static int FormMatchesSubmitted(AppState *submitted)
         g_state.mode_idx != submitted->mode_idx ||
         g_state.qso_timer_active != submitted->qso_timer_active ||
         g_state.qso_started_at != submitted->qso_started_at ||
+        g_state.rst_sent_revision != submitted->rst_sent_revision ||
+        g_state.rst_rcvd_revision != submitted->rst_rcvd_revision ||
         g_state.lookup_generation != submitted->lookup_generation ||
         strcmp(g_state.editing_local_id, submitted->editing_local_id) != 0)
         return 0;
@@ -1791,6 +1983,38 @@ void qsr_test_complete_log(int success)
 }
 #endif
 
+static int SaveQsoWithFfi(struct QsrClient *ffi_client, const LogQsoThreadArg *arg)
+{
+    if (arg->is_update) {
+        if (g_backend.pf_update_qso_hz_reports)
+            return g_backend.pf_update_qso_hz_reports(ffi_client, &arg->ureq, arg->frequency_hz, arg->rst_sent, arg->rst_rcvd, arg->report_changes) == 0;
+        if (g_backend.pf_update_qso_hz)
+            return g_backend.pf_update_qso_hz(ffi_client, &arg->ureq, arg->frequency_hz) == 0;
+        return g_backend.pf_update_qso(ffi_client, &arg->ureq) == 0;
+    }
+    QsrLogQsoResult log_res;
+    memset(&log_res, 0, sizeof(log_res));
+    if (g_backend.pf_log_qso_hz_reports)
+        return g_backend.pf_log_qso_hz_reports(ffi_client, &arg->req, &log_res, arg->frequency_hz, arg->rst_sent, arg->rst_rcvd) == 0;
+    if (g_backend.pf_log_qso_hz)
+        return g_backend.pf_log_qso_hz(ffi_client, &arg->req, &log_res, arg->frequency_hz) == 0;
+    return g_backend.pf_log_qso(ffi_client, &arg->req, &log_res) == 0;
+}
+
+#ifdef QSORIPPER_WIN32_TESTING
+int qsr_test_dispatch_report_save(int is_update, uint64_t hz, const char *sent, const char *received, uint32_t changes)
+{
+    LogQsoThreadArg arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.is_update = is_update;
+    arg.frequency_hz = hz;
+    arg.report_changes = changes;
+    safe_strcpy(arg.rst_sent, sizeof(arg.rst_sent), sent);
+    safe_strcpy(arg.rst_rcvd, sizeof(arg.rst_rcvd), received);
+    return SaveQsoWithFfi((struct QsrClient *)1, &arg);
+}
+#endif
+
 static unsigned __stdcall LogQsoThread(void *param)
 {
     LogQsoThreadArg *arg = (LogQsoThreadArg *)param;
@@ -1807,13 +2031,7 @@ static unsigned __stdcall LogQsoThread(void *param)
 
     struct QsrClient *ffi_client = NULL;
     if (AcquireFfiClient(&ffi_client)) {
-        if (arg->is_update) {
-            res->success = (g_backend.pf_update_qso(ffi_client, &arg->ureq) == 0);
-        } else {
-            QsrLogQsoResult log_res;
-            memset(&log_res, 0, sizeof(log_res));
-            res->success = (g_backend.pf_log_qso(ffi_client, &arg->req, &log_res) == 0);
-        }
+        res->success = SaveQsoWithFfi(ffi_client, arg);
         ReleaseFfiClient();
     }
 
@@ -1824,22 +2042,53 @@ static unsigned __stdcall LogQsoThread(void *param)
     return 0;
 }
 
-static int FfiReportSupported(const char *report, const char *original)
+static int FfiReportSupported(const char *report, const char *original, int dirty)
 {
-    if (g_state.editing_local_id[0] && strcmp(report, original) == 0) return 1;
+    if (g_state.editing_local_id[0] && strcmp(report, original) == 0) return !dirty;
     size_t len = strlen(report);
-    if (len == 0) return 1;
+    size_t original_len = strlen(original);
+    if (len == 0) {
+        if (!g_state.editing_local_id[0]) return 1;
+        /* The legacy update compares the first three display bytes to zero. */
+        if (original_len < 2 ||
+            (original[0] == '0' && original[1] == '0' &&
+             (original_len == 2 || original[2] == '0'))) return 0;
+        return 1;
+    }
     if (len != 2 && len != 3) return 0;
     for (size_t i = 0; i < len; i++) {
         if (report[i] < '0' || report[i] > '9') return 0;
     }
+    /* The legacy request cannot represent zero readability or a zero tone. */
+    if (report[0] == '0' || (len == 3 && report[2] == '0')) return 0;
+    if (g_state.editing_local_id[0] && original_len >= 2 &&
+        report[0] == original[0] && report[1] == original[1] &&
+        (len == 3 ? report[2] - '0' : 0) ==
+            (original_len >= 3 ? original[2] - '0' : 0)) return 0;
     return 1;
 }
 
 static int FfiReportsSupported(void)
 {
-    return FfiReportSupported(g_state.rst_sent, g_state.original_rst_sent) &&
-           FfiReportSupported(g_state.rst_rcvd, g_state.original_rst_rcvd);
+    return FfiReportSupported(g_state.rst_sent, g_state.original_rst_sent, g_state.rst_sent_revision != 0) &&
+           FfiReportSupported(g_state.rst_rcvd, g_state.original_rst_rcvd, g_state.rst_rcvd_revision != 0);
+}
+
+static uint32_t ReportChanges(void)
+{
+    uint32_t changes = 0;
+    if (g_state.rst_sent_revision || strcmp(g_state.rst_sent, g_state.original_rst_sent)) changes |= 1;
+    if (g_state.rst_rcvd_revision || strcmp(g_state.rst_rcvd, g_state.original_rst_rcvd)) changes |= 2;
+    return changes;
+}
+
+static int ReportInputAllowed(enum Field f, WPARAM ch)
+{
+    if ((f == FIELD_RST_SENT || f == FIELD_RST_RCVD) && ch > 127) {
+        SetStatus("Reports support ASCII characters only", 1);
+        return 0;
+    }
+    return 1;
 }
 
 static int OptionalU32IsValid(const char *text)
@@ -1895,8 +2144,11 @@ static void LogQso(void)
         return;
     }
 
-    if (g_backend.mode == BACKEND_FFI && !FfiReportsSupported()) {
-        SetStatus("Use a 2- or 3-digit report, or leave it blank", 1);
+    int is_update = g_state.editing_local_id[0] != 0;
+    int reports_available = is_update ? g_backend.pf_update_qso_hz_reports != NULL
+                                      : g_backend.pf_log_qso_hz_reports != NULL;
+    if (g_backend.mode == BACKEND_FFI && !reports_available && !FfiReportsSupported()) {
+        SetStatus("This backend cannot save that report", 1);
         return;
     }
 
@@ -1906,7 +2158,18 @@ static void LogQso(void)
     }
 
     /* Auto-fill time_off with current UTC when logging a new QSO, only if timer was started */
-    int is_update = g_state.editing_local_id[0] != 0;
+    uint64_t hz = frequency_hz(g_state.freq_mhz);
+    if (g_backend.mode == BACKEND_FFI &&
+        !reports_available &&
+        !(is_update ? g_backend.pf_update_qso_hz != NULL : g_backend.pf_log_qso_hz != NULL)) {
+        uint64_t original_hz = is_update ? frequency_hz(g_state.original_freq_mhz) : 0;
+        if ((hz % 1000 != 0 && hz != original_hz) ||
+            (is_update && original_hz % 1000 != 0 && hz != original_hz &&
+             (original_hz + 500) / 1000 == hz / 1000)) {
+            SetStatus("This backend cannot save that frequency", 1);
+            return;
+        }
+    }
     if (!is_update && g_state.qso_timer_active && !g_state.time_off[0]) {
         SYSTEMTIME st;
         GetSystemTime(&st);
@@ -1927,6 +2190,10 @@ static void LogQso(void)
 
         arg->hwnd = g_state.hwnd;
         arg->is_update = is_update;
+        arg->frequency_hz = hz;
+        safe_strcpy(arg->rst_sent, sizeof(arg->rst_sent), g_state.rst_sent);
+        safe_strcpy(arg->rst_rcvd, sizeof(arg->rst_rcvd), g_state.rst_rcvd);
+        arg->report_changes = ReportChanges();
         g_submitted_form = g_state;
         arg->band_idx = g_state.band_idx;
         arg->mode_idx = g_state.mode_idx;
@@ -1953,57 +2220,8 @@ static void LogQso(void)
         return;
     } else {
         /* CLI path */
-        char cmd[4096];
-        if (is_update)
-            snprintf(cmd, sizeof(cmd), "update --id \"%s\"", g_state.editing_local_id);
-        else
-            safe_strcpy(cmd, sizeof(cmd), "log");
-
-        AppendArg(cmd, sizeof(cmd), "--call",      g_state.callsign);
-        AppendArg(cmd, sizeof(cmd), "--band",      BANDS[g_state.band_idx]);
-        AppendArg(cmd, sizeof(cmd), "--mode",      MODES[g_state.mode_idx]);
-
-        char dt[64];
-        snprintf(dt, sizeof(dt), "%s %s", g_state.date, g_state.time_str);
-        AppendArg(cmd, sizeof(cmd), "--datetime",  dt);
-
-        AppendArg(cmd, sizeof(cmd), "--rst-sent",  g_state.rst_sent);
-        AppendArg(cmd, sizeof(cmd), "--rst-rcvd",  g_state.rst_rcvd);
-
-        if (g_state.freq_mhz[0]) {
-            char freq_arg[32];
-            unsigned long long freq_khz =
-                (unsigned long long)(freq_parse_mhz(g_state.freq_mhz) * 1000.0 + 0.5);
-            snprintf(freq_arg, sizeof(freq_arg), "%llu", freq_khz);
-            AppendArg(cmd, sizeof(cmd), "--freq", freq_arg);
-        }
-
-        AppendArg(cmd, sizeof(cmd), "--comment",        g_state.comment);
-        AppendArg(cmd, sizeof(cmd), "--notes",           g_state.notes);
-        AppendArg(cmd, sizeof(cmd), "--name",            g_state.worked_name);
-        AppendArg(cmd, sizeof(cmd), "--power",           g_state.tx_power);
-        AppendArg(cmd, sizeof(cmd), "--submode",         g_state.submode);
-        AppendArg(cmd, sizeof(cmd), "--contest",         g_state.contest_id);
-        AppendArg(cmd, sizeof(cmd), "--serial-sent",     g_state.serial_sent);
-        AppendArg(cmd, sizeof(cmd), "--serial-rcvd",     g_state.serial_rcvd);
-        AppendArg(cmd, sizeof(cmd), "--exchange-sent",   g_state.exchange_sent);
-        AppendArg(cmd, sizeof(cmd), "--exchange-rcvd",   g_state.exchange_rcvd);
-        AppendArg(cmd, sizeof(cmd), "--prop-mode",       g_state.prop_mode);
-        AppendArg(cmd, sizeof(cmd), "--sat-name",        g_state.sat_name);
-        AppendArg(cmd, sizeof(cmd), "--sat-mode",        g_state.sat_mode);
-        AppendArg(cmd, sizeof(cmd), "--iota",            g_state.iota);
-        AppendArg(cmd, sizeof(cmd), "--arrl-section",    g_state.arrl_section);
-        AppendArg(cmd, sizeof(cmd), "--state",           g_state.worked_state);
-        AppendArg(cmd, sizeof(cmd), "--county",          g_state.worked_county);
-        AppendArg(cmd, sizeof(cmd), "--skcc",            g_state.skcc);
-
-        if (g_state.time_off[0] && g_state.date[0]) {
-            char off[64];
-            snprintf(off, sizeof(off), "%s %s", g_state.date, g_state.time_off);
-            AppendArg(cmd, sizeof(cmd), "--time-off", off);
-        }
-
-        safe_strcat(cmd, sizeof(cmd), " --json");
+        char cmd[8192];
+        if (!BuildCliSaveCommand(cmd, sizeof(cmd), is_update)) return;
 
         char *out = RunQrCommand(cmd);
         if (out) {
@@ -2038,6 +2256,157 @@ typedef struct {
     int count;
     int capacity;
 } QsoLoadResult;
+
+static void CopyJsonField(const char *json, const char *key, void *destination, size_t size)
+{
+    char *value = json_get_string(json, key);
+    if (value) { safe_strcpy((char *)destination, size, value); free(value); }
+}
+
+static void CopyJsonEnum(const char *json, const char *key, const char *prefix, void *destination, size_t size)
+{
+    char *value = json_get_string(json, key);
+    if (value) {
+        const char *display = strncmp(value, prefix, strlen(prefix)) == 0 ? value + strlen(prefix) : value;
+        safe_strcpy((char *)destination, size, display);
+        for (char *p = (char *)destination; *p; p++) if (*p == '_') *p = '.';
+        free(value);
+    }
+}
+
+static void CopyJsonTimestamp(const char *json, const char *key, void *date, size_t date_size,
+                              void *time, size_t time_size)
+{
+    char *value = json_get_string(json, key);
+    if (!value) return;
+    if (strlen(value) >= 16) {
+        if (date && date_size > 10) { memcpy(date, value, 10); ((char *)date)[10] = 0; }
+        if (time && time_size > 5) { memcpy(time, value + 11, 5); ((char *)time)[5] = 0; }
+    }
+    free(value);
+}
+
+static void CopyJsonReport(const char *json, const char *key, void *destination, size_t size)
+{
+    char *report = json_get_object(json, key);
+    if (!report) return;
+    char *raw = json_get_string(report, "raw");
+    if (raw) { safe_strcpy((char *)destination, size, raw); free(raw); }
+    else {
+        int readability = json_get_int(report, "readability", 0);
+        int strength = json_get_int(report, "strength", 0);
+        int tone = json_get_int(report, "tone", 0);
+        if (readability > 0 && strength > 0) {
+            if (tone > 0) snprintf((char *)destination, size, "%d%d%d", readability, strength, tone);
+            else snprintf((char *)destination, size, "%d%d", readability, strength);
+        }
+    }
+    free(report);
+}
+
+static void CopyJsonQsl(const char *json, const char *key, void *destination, size_t size)
+{
+    char *value = json_get_string(json, key);
+    if (!value) return;
+    const char *display = "";
+    if (strcmp(value, "QSL_STATUS_YES") == 0) display = "Y";
+    else if (strcmp(value, "QSL_STATUS_NO") == 0) display = "N";
+    else if (strcmp(value, "QSL_STATUS_REQUESTED") == 0) display = "R";
+    else if (strcmp(value, "QSL_STATUS_QUEUED") == 0) display = "Q";
+    else if (strcmp(value, "QSL_STATUS_IGNORE") == 0) display = "I";
+    safe_strcpy((char *)destination, size, display);
+    free(value);
+}
+
+static void CopyJsonBool(const char *json, const char *key, void *destination, size_t size)
+{
+    char *value = json_get_string(json, key);
+    if (!value) return;
+    if (strcmp(value, "true") == 0) safe_strcpy((char *)destination, size, "Y");
+    else if (strcmp(value, "false") == 0) safe_strcpy((char *)destination, size, "N");
+    free(value);
+}
+
+static int ParseCliQso(const char *json, QsrQsoDetail *detail)
+{
+    if (!json || !detail) return 0;
+    memset(detail, 0, sizeof(*detail));
+#define COPY_QSO(key, field) CopyJsonField(json, key, detail->field, sizeof(detail->field))
+    COPY_QSO("localId", local_id); COPY_QSO("workedCallsign", callsign);
+    if (!detail->local_id[0] || !detail->callsign[0]) return 0;
+    CopyJsonEnum(json, "band", "BAND_", detail->band, sizeof(detail->band));
+    CopyJsonEnum(json, "mode", "MODE_", detail->mode, sizeof(detail->mode));
+    CopyJsonTimestamp(json, "utcTimestamp", detail->date, sizeof(detail->date), detail->time, sizeof(detail->time));
+    CopyJsonTimestamp(json, "utcEndTimestamp", NULL, 0, detail->time_off, sizeof(detail->time_off));
+    char *hz = json_get_string(json, "frequencyHz");
+    if (!hz) {
+        hz = json_get_string(json, "frequencyKhz");
+        if (hz) {
+            unsigned long long value = strtoull(hz, NULL, 10) * 1000ULL;
+            snprintf((char *)detail->freq_mhz, sizeof(detail->freq_mhz), "%llu.%06llu", value / 1000000ULL, value % 1000000ULL);
+        }
+    } else {
+        unsigned long long value = strtoull(hz, NULL, 10);
+        snprintf((char *)detail->freq_mhz, sizeof(detail->freq_mhz), "%llu.%06llu", value / 1000000ULL, value % 1000000ULL);
+    }
+    free(hz);
+    CopyJsonReport(json, "rstSent", detail->rst_sent, sizeof(detail->rst_sent));
+    CopyJsonReport(json, "rstReceived", detail->rst_rcvd, sizeof(detail->rst_rcvd));
+    COPY_QSO("stationCallsign", station_callsign); COPY_QSO("comment", comment); COPY_QSO("notes", notes);
+    COPY_QSO("workedOperatorCallsign", worked_operator_callsign); COPY_QSO("workedOperatorName", worked_name);
+    COPY_QSO("workedGrid", worked_grid); COPY_QSO("workedCountry", worked_country); COPY_QSO("workedDxcc", worked_dxcc);
+    COPY_QSO("workedCqZone", worked_cq_zone); COPY_QSO("workedItuZone", worked_itu_zone); COPY_QSO("workedContinent", worked_continent);
+    COPY_QSO("txPower", tx_power); COPY_QSO("submode", submode); COPY_QSO("contestId", contest_id);
+    COPY_QSO("serialSent", serial_sent); COPY_QSO("serialReceived", serial_rcvd);
+    COPY_QSO("exchangeSent", exchange_sent); COPY_QSO("exchangeReceived", exchange_rcvd);
+    COPY_QSO("propMode", prop_mode); COPY_QSO("satName", sat_name); COPY_QSO("satMode", sat_mode);
+    COPY_QSO("workedIota", iota); COPY_QSO("workedArrlSection", arrl_section); COPY_QSO("workedState", worked_state);
+    COPY_QSO("workedCounty", worked_county); COPY_QSO("skcc", skcc);
+    COPY_QSO("qrzLogid", qrz_log_id); COPY_QSO("qrzBookid", qrz_book_id);
+    COPY_QSO("cwDecodeRxWpm", cw_rx_wpm); COPY_QSO("cwDecodeTranscript", cw_transcript);
+    COPY_QSO("syncStatus", sync_status); COPY_QSO("createdAt", created_at); COPY_QSO("updatedAt", updated_at);
+#undef COPY_QSO
+    CopyJsonQsl(json, "qslSentStatus", detail->qsl_sent_status, sizeof(detail->qsl_sent_status));
+    CopyJsonQsl(json, "qslReceivedStatus", detail->qsl_rcvd_status, sizeof(detail->qsl_rcvd_status));
+    CopyJsonTimestamp(json, "qslSentDate", detail->qsl_sent_date, sizeof(detail->qsl_sent_date), NULL, 0);
+    CopyJsonTimestamp(json, "qslReceivedDate", detail->qsl_rcvd_date, sizeof(detail->qsl_rcvd_date), NULL, 0);
+    CopyJsonBool(json, "lotwSent", detail->lotw_sent, sizeof(detail->lotw_sent));
+    CopyJsonBool(json, "lotwReceived", detail->lotw_rcvd, sizeof(detail->lotw_rcvd));
+    CopyJsonBool(json, "eqslSent", detail->eqsl_sent, sizeof(detail->eqsl_sent));
+    CopyJsonBool(json, "eqslReceived", detail->eqsl_rcvd, sizeof(detail->eqsl_rcvd));
+    char *extra = json_get_object(json, "extraFields");
+    if (extra) { safe_strcpy((char *)detail->extra_fields, sizeof(detail->extra_fields), extra); free(extra); }
+    char *snapshot = json_get_object(json, "stationSnapshot");
+    if (snapshot) {
+#define COPY_SNAPSHOT(key, field) CopyJsonField(snapshot, key, detail->field, sizeof(detail->field))
+        COPY_SNAPSHOT("stationCallsign", snapshot_station_callsign); COPY_SNAPSHOT("operatorCallsign", snapshot_operator_callsign);
+        COPY_SNAPSHOT("profileName", snapshot_profile); COPY_SNAPSHOT("operatorName", snapshot_operator_name);
+        COPY_SNAPSHOT("grid", snapshot_grid); COPY_SNAPSHOT("country", snapshot_country); COPY_SNAPSHOT("state", snapshot_state);
+        COPY_SNAPSHOT("county", snapshot_county); COPY_SNAPSHOT("arrlSection", snapshot_arrl_section);
+        COPY_SNAPSHOT("dxcc", snapshot_dxcc); COPY_SNAPSHOT("cqZone", snapshot_cq_zone); COPY_SNAPSHOT("ituZone", snapshot_itu_zone);
+        COPY_SNAPSHOT("latitude", snapshot_latitude); COPY_SNAPSHOT("longitude", snapshot_longitude);
+#undef COPY_SNAPSHOT
+        free(snapshot);
+    }
+    return 1;
+}
+
+static int ParseCliSummary(const char *json, RecentQso *summary)
+{
+    char date[16] = {0}, time[16] = {0};
+    CopyJsonField(json, "localId", summary->local_id, sizeof(summary->local_id));
+    CopyJsonField(json, "workedCallsign", summary->callsign, sizeof(summary->callsign));
+    if (!summary->local_id[0] || !summary->callsign[0]) return 0;
+    CopyJsonTimestamp(json, "utcTimestamp", date, sizeof(date), time, sizeof(time));
+    snprintf(summary->utc, sizeof(summary->utc), "%s %s", date, time);
+    CopyJsonEnum(json, "band", "BAND_", summary->band, sizeof(summary->band));
+    CopyJsonEnum(json, "mode", "MODE_", summary->mode, sizeof(summary->mode));
+    CopyJsonReport(json, "rstSent", summary->rst_sent, sizeof(summary->rst_sent));
+    CopyJsonReport(json, "rstReceived", summary->rst_rcvd, sizeof(summary->rst_rcvd));
+    CopyJsonField(json, "workedCountry", summary->country, sizeof(summary->country));
+    CopyJsonField(json, "workedGrid", summary->grid, sizeof(summary->grid));
+    return 1;
+}
 
 static unsigned __stdcall QsoLoadThread(void *param)
 {
@@ -2096,28 +2465,7 @@ static unsigned __stdcall QsoLoadThread(void *param)
                         if (!elem) break;
                         char *obj = json_extract_object(elem);
                         if (!obj) continue;
-                        RecentQso *q = &res->qsos[i];
-
-                        char *v;
-                        v = json_get_string(obj, "utc");
-                        if (v) { safe_strcpy(q->utc, sizeof(q->utc), v); free(v); }
-                        v = json_get_string(obj, "callsign");
-                        if (v) { safe_strcpy(q->callsign, sizeof(q->callsign), v); free(v); }
-                        v = json_get_string(obj, "band");
-                        if (v) { safe_strcpy(q->band, sizeof(q->band), v); free(v); }
-                        v = json_get_string(obj, "mode");
-                        if (v) { safe_strcpy(q->mode, sizeof(q->mode), v); free(v); }
-                        v = json_get_string(obj, "rstSent");
-                        if (v) { safe_strcpy(q->rst_sent, sizeof(q->rst_sent), v); free(v); }
-                        v = json_get_string(obj, "rstRcvd");
-                        if (v) { safe_strcpy(q->rst_rcvd, sizeof(q->rst_rcvd), v); free(v); }
-                        v = json_get_string(obj, "country");
-                        if (v) { safe_strcpy(q->country, sizeof(q->country), v); free(v); }
-                        v = json_get_string(obj, "grid");
-                        if (v) { safe_strcpy(q->grid, sizeof(q->grid), v); free(v); }
-                        v = json_get_string(obj, "localId");
-                        if (v) { safe_strcpy(q->local_id, sizeof(q->local_id), v); free(v); }
-
+                        ParseCliSummary(obj, &res->qsos[i]);
                         free(obj);
                     }
                 }
@@ -2292,6 +2640,38 @@ static void PerformFfiLookup(const char *callsign, LookupResultMsg *res)
     ReleaseFfiClient();
 }
 
+static void ParseCliLookup(const char *json, LookupResultMsg *res)
+{
+    char *result = json_get_object(json, "result");
+    if (!result) { safe_strcpy(res->error_msg, sizeof(res->error_msg), "Callsign lookup failed"); return; }
+    char *state = json_get_string(result, "state");
+    if (state && strcmp(state, "LOOKUP_STATE_FOUND") == 0) {
+        char *record = json_get_object(result, "record");
+        if (record) {
+            res->has_data = 1;
+            CopyJsonField(record, "formattedName", res->name, sizeof(res->name));
+            if (!res->name[0]) {
+                char *first = json_get_string(record, "firstName");
+                char *last = json_get_string(record, "lastName");
+                if (first) safe_strcpy(res->name, sizeof(res->name), first);
+                if (last) { if (res->name[0]) safe_strcat(res->name, sizeof(res->name), " "); safe_strcat(res->name, sizeof(res->name), last); }
+                free(first); free(last);
+            }
+            CopyJsonField(record, "addr2", res->qth, sizeof(res->qth));
+            CopyJsonField(record, "gridSquare", res->grid, sizeof(res->grid));
+            CopyJsonField(record, "country", res->country, sizeof(res->country));
+            res->cq_zone = json_get_int(record, "cqZone", 0);
+            free(record);
+        }
+    } else if (state && strcmp(state, "LOOKUP_STATE_NOT_FOUND") == 0) {
+        res->not_found = 1;
+    }
+    if (!res->has_data && !res->not_found)
+        safe_strcpy(res->error_msg, sizeof(res->error_msg), "Callsign lookup failed");
+    free(state);
+    free(result);
+}
+
 static unsigned __stdcall LookupThread(void *param)
 {
     LookupThreadArg *arg = (LookupThreadArg *)param;
@@ -2306,31 +2686,19 @@ static unsigned __stdcall LookupThread(void *param)
     } else {
         /* CLI path */
         char cmd[256];
-        snprintf(cmd, sizeof(cmd), "lookup \"%s\" --json", arg->callsign);
-        char *out = RunQrCommand(cmd);
-        if (out) {
-            char *v = json_get_string(out, "notFound");
-            if (v && (strcmp(v, "true") == 0 || strcmp(v, "1") == 0)) {
-                res->not_found = 1;
-                free(v);
-            } else {
-                free(v);
-                v = json_get_string(out, "name");
-                if (v) {
-                    res->has_data = 1;
-                    safe_strcpy(res->name, sizeof(res->name), v);
-                    free(v);
-                }
-                v = json_get_string(out, "qth");
-                if (v) { safe_strcpy(res->qth, sizeof(res->qth), v); free(v); }
-                v = json_get_string(out, "grid");
-                if (v) { safe_strcpy(res->grid, sizeof(res->grid), v); free(v); }
-                v = json_get_string(out, "country");
-                if (v) { safe_strcpy(res->country, sizeof(res->country), v); free(v); }
-                res->cq_zone = json_get_int(out, "cqZone", 0);
-            }
-            free(out);
+        safe_strcpy(cmd, sizeof(cmd), "lookup");
+        if (!AppendArg(cmd, sizeof(cmd), "", arg->callsign)) {
+            safe_strcpy(res->error_msg, sizeof(res->error_msg), "Callsign lookup failed");
+            if (!PostMessage(arg->hwnd, WM_APP_LOOKUP_DONE, 0, (LPARAM)res)) free(res);
+            free(arg);
+            return 0;
         }
+        safe_strcat(cmd, sizeof(cmd), " --json");
+        DWORD exit_code = 1;
+        char *out = RunQrCommandWithExit(cmd, &exit_code);
+        if (out && (exit_code == 0 || exit_code == 1)) ParseCliLookup(out, res);
+        else safe_strcpy(res->error_msg, sizeof(res->error_msg), "Callsign lookup failed");
+        free(out);
     }
 
     if (!PostMessage(arg->hwnd, WM_APP_LOOKUP_DONE, 0, (LPARAM)res))
@@ -2341,6 +2709,23 @@ static unsigned __stdcall LookupThread(void *param)
 }
 
 /* ── FFI integration: Rig snapshot poll ────────────────────────────────── */
+
+static void ParseCliRigStatus(const char *json, RigPollResult *res)
+{
+    char *status = json_get_string(json, "status");
+    if (status && strcmp(status, "connected") == 0) {
+        res->connected = 1;
+        char *frequency = json_get_string(json, "frequencyMhz");
+        if (frequency) {
+            safe_strcpy(res->freq_mhz, sizeof(res->freq_mhz), frequency);
+            freq_to_radio_style(frequency, res->freq_display, sizeof(res->freq_display));
+            free(frequency);
+        }
+        CopyJsonField(json, "band", res->band, sizeof(res->band));
+        CopyJsonField(json, "mode", res->mode, sizeof(res->mode));
+    }
+    free(status);
+}
 
 static unsigned __stdcall RigPollThread(void *param)
 {
@@ -2368,21 +2753,7 @@ static unsigned __stdcall RigPollThread(void *param)
         /* CLI path */
         char *out = RunQrCommand("rig-status --json");
         if (out) {
-            char *v = json_get_string(out, "connected");
-            if (v && (strcmp(v, "true") == 0 || strcmp(v, "1") == 0)) {
-                res->connected = 1;
-                free(v);
-                v = json_get_string(out, "freqDisplay");
-                if (v) { safe_strcpy(res->freq_display, sizeof(res->freq_display), v); free(v); }
-                v = json_get_string(out, "freqMhz");
-                if (v) { safe_strcpy(res->freq_mhz, sizeof(res->freq_mhz), v); free(v); }
-                v = json_get_string(out, "band");
-                if (v) { safe_strcpy(res->band, sizeof(res->band), v); free(v); }
-                v = json_get_string(out, "mode");
-                if (v) { safe_strcpy(res->mode, sizeof(res->mode), v); free(v); }
-            } else {
-                free(v);
-            }
+            ParseCliRigStatus(out, res);
             free(out);
         }
     }
@@ -2405,24 +2776,37 @@ static void ApplyRigPollResult(const RigPollResult *res)
             safe_strcpy(g_state.rig_freq_mhz, sizeof(g_state.rig_freq_mhz), res->freq_mhz);
             safe_strcpy(g_state.rig_band, sizeof(g_state.rig_band), res->band);
             safe_strcpy(g_state.rig_mode, sizeof(g_state.rig_mode), res->mode);
-            /* Auto-fill band/mode defaults when callsign is empty */
-            if (g_state.callsign[0] == 0) {
+            if (!g_state.editing_local_id[0]) {
+                int band_idx = -1, mode_idx = -1;
                 for (int bi = 0; bi < NUM_BANDS; bi++) {
                     if (_stricmp(BANDS[bi], res->band) == 0) {
-                        g_state.band_idx = bi;
+                        band_idx = bi;
                         break;
                     }
                 }
                 for (int mi = 0; mi < NUM_MODES; mi++) {
                     if (_stricmp(MODES[mi], res->mode) == 0) {
-                        g_state.mode_idx = mi;
-                        ApplyModeDefaults();
+                        mode_idx = mi;
                         break;
                     }
                 }
+                int complete = res->freq_display[0] && res->freq_mhz[0] &&
+                    res->band[0] && res->mode[0] &&
+                    strlen(res->freq_display) < sizeof(g_state.freq_mhz) &&
+                    frequency_is_valid(res->freq_display) && frequency_is_valid(res->freq_mhz) &&
+                    frequency_hz(res->freq_display) == frequency_hz(res->freq_mhz);
+                if (complete && band_idx >= 0 && mode_idx >= 0) {
+                    g_state.band_idx = band_idx;
+                    if (g_state.mode_idx != mode_idx) {
+                        g_state.mode_idx = mode_idx;
+                        ApplyModeDefaults();
+                    }
+                    if (strcmp(g_state.freq_mhz, res->freq_display) != 0) {
+                        safe_strcpy(g_state.freq_mhz, sizeof(g_state.freq_mhz), res->freq_display);
+                        g_state.cursor_pos[FIELD_FREQ] = (int)strlen(g_state.freq_mhz);
+                    }
+                }
             }
-            if (res->freq_display[0] && !g_state.frequency_manual && g_state.focused_field != FIELD_FREQ)
-                safe_strcpy(g_state.freq_mhz, sizeof(g_state.freq_mhz), res->freq_display);
         }
     }
     if (submitted_unchanged) g_submitted_form = g_state;
@@ -2458,6 +2842,14 @@ static unsigned __stdcall SpaceWeatherThread(void *param)
     return 0;
 }
 
+static void ApplyCliWeather(const char *json)
+{
+    g_state.k_index = json_get_double(json, "planetaryKIndex", 0.0);
+    g_state.solar_flux = json_get_double(json, "solarFluxIndex", 0.0);
+    g_state.sunspot_number = json_get_int(json, "sunspotNumber", 0);
+    if (g_state.solar_flux > 0 || g_state.k_index > 0) g_state.has_weather = 1;
+}
+
 static void FetchSpaceWeather(void)
 {
     if (g_backend.mode == BACKEND_FFI) {
@@ -2482,11 +2874,7 @@ static void FetchSpaceWeather(void)
         /* CLI path */
         char *out = RunQrCommand("space-weather --json");
         if (out) {
-            g_state.k_index = json_get_double(out, "kIndex", 0.0);
-            g_state.solar_flux = json_get_double(out, "solarFlux", 0.0);
-            g_state.sunspot_number = json_get_int(out, "sunspotNumber", 0);
-            if (g_state.solar_flux > 0 || g_state.k_index > 0)
-                g_state.has_weather = 1;
+            ApplyCliWeather(out);
             free(out);
         }
     }
@@ -2553,6 +2941,7 @@ static void ApplyLoadedQsoDetail(const char *local_id, const QsrQsoDetail *detai
     if (detail->freq_mhz[0])
         freq_to_radio_style((const char *)detail->freq_mhz, g_state.freq_mhz, sizeof(g_state.freq_mhz));
     else g_state.freq_mhz[0] = 0;
+    safe_strcpy(g_state.original_freq_mhz, sizeof(g_state.original_freq_mhz), g_state.freq_mhz);
 
     if (detail->rst_sent[0])
         safe_strcpy(g_state.rst_sent, sizeof(g_state.rst_sent), (const char *)detail->rst_sent);
@@ -2562,13 +2951,13 @@ static void ApplyLoadedQsoDetail(const char *local_id, const QsrQsoDetail *detai
         safe_strcpy(g_state.rst_rcvd, sizeof(g_state.rst_rcvd), (const char *)detail->rst_rcvd);
     else g_state.rst_rcvd[0] = 0;
 
-    if (detail->time_off[0])
-        safe_strcpy(g_state.time_off, sizeof(g_state.time_off), (const char *)detail->time_off);
+    safe_strcpy(g_state.time_off, sizeof(g_state.time_off), (const char *)detail->time_off);
 
     safe_strcpy(g_state.comment,       sizeof(g_state.comment),       (const char *)detail->comment);
     safe_strcpy(g_state.notes,          sizeof(g_state.notes),          (const char *)detail->notes);
     safe_strcpy(g_state.worked_operator_callsign, sizeof(g_state.worked_operator_callsign), (const char *)detail->worked_operator_callsign);
     safe_strcpy(g_state.worked_name,    sizeof(g_state.worked_name),    (const char *)detail->worked_name);
+    g_state.qth[0] = 0;
     safe_strcpy(g_state.worked_grid,    sizeof(g_state.worked_grid),    (const char *)detail->worked_grid);
     safe_strcpy(g_state.worked_country, sizeof(g_state.worked_country), (const char *)detail->worked_country);
     safe_strcpy(g_state.worked_dxcc,    sizeof(g_state.worked_dxcc),    (const char *)detail->worked_dxcc);
@@ -2625,7 +3014,8 @@ static void ApplyLoadedQsoDetail(const char *local_id, const QsrQsoDetail *detai
     safe_strcpy(g_state.editing_local_id, sizeof(g_state.editing_local_id), local_id);
     safe_strcpy(g_state.original_rst_sent, sizeof(g_state.original_rst_sent), g_state.rst_sent);
     safe_strcpy(g_state.original_rst_rcvd, sizeof(g_state.original_rst_rcvd), g_state.rst_rcvd);
-    g_state.frequency_manual = 1;
+    g_state.rst_sent_revision = 0;
+    g_state.rst_rcvd_revision = 0;
     g_state.rst_sent_manual = 1;
     g_state.rst_rcvd_manual = 1;
     g_state.lookup_field_manual[FIELD_WORKED_NAME] = 1;
@@ -2644,6 +3034,7 @@ static void ApplyLoadedQsoDetail(const char *local_id, const QsrQsoDetail *detai
     g_state.qso_list_focused = 0;
     SetFocusField(FIELD_CALLSIGN);
     SetStatus("QSO loaded for editing", 0);
+    g_loaded_form = g_state;
 }
 
 static void LoadSelectedQso(void)
@@ -2687,66 +3078,13 @@ static void LoadSelectedQso(void)
     } else {
         /* CLI path */
         char cmd[256];
-        snprintf(cmd, sizeof(cmd), "get \"%s\" --json", q->local_id);
+        safe_strcpy(cmd, sizeof(cmd), "get");
+        if (!AppendArg(cmd, sizeof(cmd), "", q->local_id)) return;
+        safe_strcat(cmd, sizeof(cmd), " --json");
         char *out = RunQrCommand(cmd);
         if (out) {
-            char *v;
-            v = json_get_string(out, "callsign");
-            if (v) { safe_strcpy((char *)detail.callsign, sizeof(detail.callsign), v); free(v); }
-            v = json_get_string(out, "band");
-            if (v) { safe_strcpy((char *)detail.band, sizeof(detail.band), v); free(v); }
-            v = json_get_string(out, "mode");
-            if (v) { safe_strcpy((char *)detail.mode, sizeof(detail.mode), v); free(v); }
-            v = json_get_string(out, "date");
-            if (v) { safe_strcpy((char *)detail.date, sizeof(detail.date), v); free(v); }
-            v = json_get_string(out, "time");
-            if (v) { safe_strcpy((char *)detail.time, sizeof(detail.time), v); free(v); }
-            v = json_get_string(out, "freqMhz");
-            if (v) { safe_strcpy((char *)detail.freq_mhz, sizeof(detail.freq_mhz), v); free(v); }
-            v = json_get_string(out, "rstSent");
-            if (v) { safe_strcpy((char *)detail.rst_sent, sizeof(detail.rst_sent), v); free(v); }
-            v = json_get_string(out, "rstRcvd");
-            if (v) { safe_strcpy((char *)detail.rst_rcvd, sizeof(detail.rst_rcvd), v); free(v); }
-            v = json_get_string(out, "timeOff");
-            if (v) { safe_strcpy((char *)detail.time_off, sizeof(detail.time_off), v); free(v); }
-            v = json_get_string(out, "comment");
-            if (v) { safe_strcpy((char *)detail.comment, sizeof(detail.comment), v); free(v); }
-            v = json_get_string(out, "notes");
-            if (v) { safe_strcpy((char *)detail.notes, sizeof(detail.notes), v); free(v); }
-            v = json_get_string(out, "workedName");
-            if (v) { safe_strcpy((char *)detail.worked_name, sizeof(detail.worked_name), v); free(v); }
-            v = json_get_string(out, "txPower");
-            if (v) { safe_strcpy((char *)detail.tx_power, sizeof(detail.tx_power), v); free(v); }
-            v = json_get_string(out, "submode");
-            if (v) { safe_strcpy((char *)detail.submode, sizeof(detail.submode), v); free(v); }
-            v = json_get_string(out, "contestId");
-            if (v) { safe_strcpy((char *)detail.contest_id, sizeof(detail.contest_id), v); free(v); }
-            v = json_get_string(out, "serialSent");
-            if (v) { safe_strcpy((char *)detail.serial_sent, sizeof(detail.serial_sent), v); free(v); }
-            v = json_get_string(out, "serialRcvd");
-            if (v) { safe_strcpy((char *)detail.serial_rcvd, sizeof(detail.serial_rcvd), v); free(v); }
-            v = json_get_string(out, "exchangeSent");
-            if (v) { safe_strcpy((char *)detail.exchange_sent, sizeof(detail.exchange_sent), v); free(v); }
-            v = json_get_string(out, "exchangeRcvd");
-            if (v) { safe_strcpy((char *)detail.exchange_rcvd, sizeof(detail.exchange_rcvd), v); free(v); }
-            v = json_get_string(out, "propMode");
-            if (v) { safe_strcpy((char *)detail.prop_mode, sizeof(detail.prop_mode), v); free(v); }
-            v = json_get_string(out, "satName");
-            if (v) { safe_strcpy((char *)detail.sat_name, sizeof(detail.sat_name), v); free(v); }
-            v = json_get_string(out, "satMode");
-            if (v) { safe_strcpy((char *)detail.sat_mode, sizeof(detail.sat_mode), v); free(v); }
-            v = json_get_string(out, "iota");
-            if (v) { safe_strcpy((char *)detail.iota, sizeof(detail.iota), v); free(v); }
-            v = json_get_string(out, "arrlSection");
-            if (v) { safe_strcpy((char *)detail.arrl_section, sizeof(detail.arrl_section), v); free(v); }
-            v = json_get_string(out, "workedState");
-            if (v) { safe_strcpy((char *)detail.worked_state, sizeof(detail.worked_state), v); free(v); }
-            v = json_get_string(out, "workedCounty");
-            if (v) { safe_strcpy((char *)detail.worked_county, sizeof(detail.worked_county), v); free(v); }
-            v = json_get_string(out, "skcc");
-            if (v) { safe_strcpy((char *)detail.skcc, sizeof(detail.skcc), v); free(v); }
-
-            loaded = 1;
+            char *qso = json_get_object(out, "qso");
+            if (qso) { loaded = ParseCliQso(qso, &detail); free(qso); }
             free(out);
         }
     }
@@ -2821,7 +3159,9 @@ static void DeleteSelectedQso(void)
         return;
     } else {
         char cmd[256];
-        snprintf(cmd, sizeof(cmd), "delete \"%s\" --json", q->local_id);
+        safe_strcpy(cmd, sizeof(cmd), "delete");
+        if (!AppendArg(cmd, sizeof(cmd), "", q->local_id)) return;
+        safe_strcat(cmd, sizeof(cmd), " --json");
         char *out = RunQrCommand(cmd);
         if (out) { ok = 1; free(out); }
     }
@@ -3897,7 +4237,6 @@ static void InsertChar(enum Field f, char c)
         return;
     }
     g_state.lookup_field_manual[f] = 1;
-    if (f == FIELD_FREQ) g_state.frequency_manual = 1;
     if (f == FIELD_RST_SENT) g_state.rst_sent_manual = 1;
     if (f == FIELD_RST_RCVD) g_state.rst_rcvd_manual = 1;
     int starting_callsign =
@@ -3924,7 +4263,14 @@ static void InsertChar(enum Field f, char c)
     if (!buf) return;
     int maxlen = FieldMaxLen(f);
     int len = (int)strlen(buf);
-    if (len >= maxlen - 1) return;
+    if (len >= maxlen - 1) {
+        if (f == FIELD_RST_SENT || f == FIELD_RST_RCVD)
+            SetStatus("Report is limited to 7 characters", 1);
+        return;
+    }
+
+    if (f == FIELD_RST_SENT) g_state.rst_sent_revision++;
+    if (f == FIELD_RST_RCVD) g_state.rst_rcvd_revision++;
 
     int pos = g_state.cursor_pos[f];
     if (pos > len) pos = len;
@@ -3948,10 +4294,11 @@ static void DeleteChar(enum Field f)
         return;
     }
     g_state.lookup_field_manual[f] = 1;
-    if (f == FIELD_FREQ) g_state.frequency_manual = 1;
     if (f == FIELD_RST_SENT) g_state.rst_sent_manual = 1;
     if (f == FIELD_RST_RCVD) g_state.rst_rcvd_manual = 1;
     if (g_state.field_all_selected) {
+        if (f == FIELD_RST_SENT) g_state.rst_sent_revision++;
+        if (f == FIELD_RST_RCVD) g_state.rst_rcvd_revision++;
         if (f == FIELD_DATE || f == FIELD_TIME) {
             g_state.timestamp_automatic = 0;
         }
@@ -3966,6 +4313,8 @@ static void DeleteChar(enum Field f)
     if (!buf) return;
     int pos = g_state.cursor_pos[f];
     if (pos <= 0) return;
+    if (f == FIELD_RST_SENT) g_state.rst_sent_revision++;
+    if (f == FIELD_RST_RCVD) g_state.rst_rcvd_revision++;
     if (f == FIELD_DATE || f == FIELD_TIME) {
         g_state.timestamp_automatic = 0;
     }
@@ -4456,6 +4805,10 @@ static void OnChar(HWND hwnd, WPARAM ch)
     }
 
     /* Normal field input */
+    if (!ReportInputAllowed(g_state.focused_field, ch)) {
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
     InsertChar(g_state.focused_field, (char)ch);
 
     /* Callsign lookup debounce */
@@ -5049,6 +5402,11 @@ static int InitFFIBackend(void)
     RESOLVE(get_space_weather)
     #undef RESOLVE
 
+    g_backend.pf_log_qso_hz = (fn_qsr_log_qso_hz)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_log_qso_hz");
+    g_backend.pf_update_qso_hz = (fn_qsr_update_qso_hz)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_update_qso_hz");
+    g_backend.pf_log_qso_hz_reports = (fn_qsr_log_qso_hz_reports)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_log_qso_hz_reports");
+    g_backend.pf_update_qso_hz_reports = (fn_qsr_update_qso_hz_reports)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_update_qso_hz_reports");
+
     /* Try to connect */
     g_backend.ffi_client = g_backend.pf_connect("http://127.0.0.1:50051");
     if (!g_backend.ffi_client) {
@@ -5110,6 +5468,129 @@ static void ShutdownBackend(void)
 }
 
 /* ── Entry point ───────────────────────────────────────────────────────── */
+
+#ifdef QSORIPPER_WIN32_TESTING
+void qsr_test_cli_set_sample(void)
+{
+    InitState();
+    safe_strcpy(g_state.callsign, sizeof(g_state.callsign), "N0TEST");
+    safe_strcpy(g_state.date, sizeof(g_state.date), "2026-01-02");
+    safe_strcpy(g_state.time_str, sizeof(g_state.time_str), "03:04");
+    safe_strcpy(g_state.freq_mhz, sizeof(g_state.freq_mhz), "14.225.123");
+}
+
+void qsr_test_cli_prepare_new_qso(void)
+{
+    qsr_test_cli_set_sample();
+    g_backend.mode = BACKEND_CLI;
+    safe_strcpy(g_state.callsign, sizeof(g_state.callsign), "N0TST");
+    safe_strcpy(g_state.date, sizeof(g_state.date), "2026-11-30");
+    safe_strcpy(g_state.time_str, sizeof(g_state.time_str), "23:50");
+    safe_strcpy(g_state.time_off, sizeof(g_state.time_off), "00:10");
+}
+
+int qsr_test_cli_set_field(const char *name, const char *value)
+{
+    if (!name || !value) return 0;
+#define SET_FIELD(label, field) if (strcmp(name, label) == 0) { safe_strcpy(g_state.field, sizeof(g_state.field), value); return 1; }
+    SET_FIELD("callsign", callsign)
+    SET_FIELD("comment", comment)
+    SET_FIELD("notes", notes)
+    SET_FIELD("frequency", freq_mhz)
+    SET_FIELD("grid", worked_grid)
+    SET_FIELD("country", worked_country)
+    SET_FIELD("cq_zone", worked_cq_zone)
+    SET_FIELD("time_off", time_off)
+    SET_FIELD("rst_sent", rst_sent)
+    SET_FIELD("rst_received", rst_rcvd)
+#undef SET_FIELD
+    if (strcmp(name, "qth") == 0) {
+        safe_strcpy(g_state.qth, sizeof(g_state.qth), value);
+        g_state.lookup_field_manual[FIELD_QTH] = 1;
+        return 1;
+    }
+    return 0;
+}
+
+void qsr_test_cli_set_comment(const char *value) { safe_strcpy(g_state.comment, sizeof(g_state.comment), value); }
+void qsr_test_cli_set_notes(const char *value) { safe_strcpy(g_state.notes, sizeof(g_state.notes), value); }
+int qsr_test_cli_build(char *cmd, size_t size, int is_update) { return BuildCliSaveCommand(cmd, size, is_update); }
+
+int qsr_test_cli_load_qso_json(const char *json)
+{
+    char *qso = json_get_object(json, "qso");
+    if (!qso) return 0;
+    QsrQsoDetail *detail = (QsrQsoDetail *)calloc(1, sizeof(*detail));
+    if (!detail) { free(qso); return 0; }
+    int ok = ParseCliQso(qso, detail);
+    if (ok) ApplyLoadedQsoDetail((const char *)detail->local_id, detail);
+    free(detail);
+    free(qso);
+    return ok;
+}
+
+int qsr_test_cli_parse_list(const char *json, const char *local_id)
+{
+    for (int i = 0; ; i++) {
+        const char *element = json_array_nth(json, i);
+        if (!element) break;
+        char *object = json_extract_object(element);
+        if (!object) continue;
+        RecentQso row = {0};
+        int match = ParseCliSummary(object, &row) && strcmp(row.local_id, local_id) == 0;
+        free(object);
+        if (match) return row.callsign[0] && row.utc[0] && row.band[0] && row.mode[0];
+    }
+    return 0;
+}
+
+int qsr_test_cli_parse_summary(const char *json, QsrQsoSummary *output)
+{
+    if (!output) return 0;
+    RecentQso row = {0};
+    if (!ParseCliSummary(json, &row)) return 0;
+    memset(output, 0, sizeof(*output));
+#define COPY_ROW(field) safe_strcpy((char *)output->field, sizeof(output->field), row.field)
+    COPY_ROW(utc); COPY_ROW(callsign); COPY_ROW(band); COPY_ROW(mode); COPY_ROW(rst_sent);
+    COPY_ROW(rst_rcvd); COPY_ROW(country); COPY_ROW(grid); COPY_ROW(local_id);
+#undef COPY_ROW
+    return 1;
+}
+
+int qsr_test_cli_parse_lookup(const char *json, QsrLookupResult *output)
+{
+    if (!output) return 0;
+    LookupResultMsg result = {0};
+    ParseCliLookup(json, &result);
+    memset(output, 0, sizeof(*output));
+    output->has_data = result.has_data; output->not_found = result.not_found; output->cq_zone = result.cq_zone;
+#define COPY_LOOKUP(field) safe_strcpy((char *)output->field, sizeof(output->field), result.field)
+    COPY_LOOKUP(name); COPY_LOOKUP(qth); COPY_LOOKUP(grid); COPY_LOOKUP(country); COPY_LOOKUP(error_msg);
+#undef COPY_LOOKUP
+    return result.has_data || result.not_found;
+}
+
+void qsr_test_cli_parse_rig(const char *json, QsrRigStatus *output)
+{
+    RigPollResult result = {0};
+    ParseCliRigStatus(json, &result);
+    memset(output, 0, sizeof(*output));
+    output->connected = result.connected;
+#define COPY_RIG(field) safe_strcpy((char *)output->field, sizeof(output->field), result.field)
+    COPY_RIG(freq_mhz); COPY_RIG(freq_display); COPY_RIG(band); COPY_RIG(mode);
+#undef COPY_RIG
+}
+
+void qsr_test_cli_parse_weather(const char *json, QsrSpaceWeather *output)
+{
+    ApplyCliWeather(json);
+    memset(output, 0, sizeof(*output));
+    output->has_data = g_state.has_weather;
+    output->k_index = g_state.k_index;
+    output->solar_flux = g_state.solar_flux;
+    output->sunspot_number = g_state.sunspot_number;
+}
+#endif
 
 _Use_decl_annotations_
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,

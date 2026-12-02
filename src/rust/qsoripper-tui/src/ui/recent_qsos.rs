@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Cell, Paragraph, Row, Table, TableState},
+    widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, TableState},
     Frame,
 };
 
@@ -172,7 +172,7 @@ fn render_table(
         .height(1)
     });
 
-    let widths = [
+    let wide_widths = [
         Constraint::Length(10),
         Constraint::Length(5),
         Constraint::Length(10),
@@ -184,6 +184,23 @@ fn render_table(
         Constraint::Length(7),
         Constraint::Fill(1),
     ];
+    let compact_widths = [
+        Constraint::Length(10),
+        Constraint::Length(5),
+        Constraint::Length(9),
+        Constraint::Length(4),
+        Constraint::Length(5),
+        Constraint::Length(4),
+        Constraint::Length(4),
+        Constraint::Length(8),
+        Constraint::Length(6),
+        Constraint::Fill(1),
+    ];
+    let widths = if area.width < 98 {
+        compact_widths
+    } else {
+        wide_widths
+    };
 
     let highlight_style = if app.qso_list_focused {
         Style::default()
@@ -196,6 +213,8 @@ fn render_table(
 
     let table = Table::new(rows, widths)
         .header(header)
+        .highlight_symbol("> ")
+        .highlight_spacing(HighlightSpacing::Always)
         .row_highlight_style(highlight_style);
 
     let mut state = TableState::default();
@@ -231,6 +250,70 @@ mod tests {
         }
 
         out
+    }
+
+    fn sample_qso(callsign: &str, comment: &str) -> RecentQso {
+        RecentQso {
+            local_id: callsign.to_string(),
+            date: "2026-07-08".to_string(),
+            utc: "14:32".to_string(),
+            callsign: callsign.to_string(),
+            band: "20M".to_string(),
+            mode: "SSB".to_string(),
+            rst_sent: "59".to_string(),
+            rst_rcvd: "59".to_string(),
+            country: Some("United States".to_string()),
+            grid: Some("CN87".to_string()),
+            name: None,
+            source_record: QsoRecord {
+                comment: Some(comment.to_string()),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn compact_table_shows_comment_heading_and_content() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut app = App::new("http://localhost:50051".to_string());
+        app.recent_qsos.push(sample_qso("N0CALL", "Test comment"));
+
+        terminal
+            .draw(|frame| render(&app, frame, frame.area()))
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Comment"), "comment heading missing:\n{text}");
+        assert!(text.contains("Test comment"), "comment missing:\n{text}");
+    }
+
+    #[test]
+    fn selected_row_has_text_marker_after_filter_and_focus_changes() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut app = App::new("http://localhost:50051".to_string());
+        app.recent_qsos.push(sample_qso("N0ONE", "First"));
+        app.recent_qsos.push(sample_qso("N0TWO", "Second"));
+        app.search_text = "TWO".to_string();
+        app.qso_list_focused = true;
+        app.qso_selected = Some(0);
+
+        terminal
+            .draw(|frame| render(&app, frame, frame.area()))
+            .unwrap();
+        let text = screen_text(&terminal);
+        let selected_line = text.lines().find(|line| line.contains("N0TWO")).unwrap();
+        assert!(
+            selected_line.contains("> "),
+            "selection marker missing:\n{text}"
+        );
+        assert!(!text.contains("N0ONE"), "filter did not apply:\n{text}");
+
+        app.qso_list_focused = false;
+        terminal
+            .draw(|frame| render(&app, frame, frame.area()))
+            .unwrap();
+        let text = screen_text(&terminal);
+        let row = text.lines().find(|line| line.contains("N0TWO")).unwrap();
+        assert!(!row.contains("> "), "inactive row marked:\n{text}");
     }
 
     #[test]

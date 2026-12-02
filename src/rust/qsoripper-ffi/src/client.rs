@@ -125,13 +125,36 @@ impl QsrClient {
 
     /// Log a new QSO. Returns 0 on success.
     pub(crate) fn log_qso(&self, req: &QsrLogQsoRequest, out: &mut QsrLogQsoResult) -> i32 {
-        let qso = match build_qso_record(req) {
+        self.log_qso_with_frequency(req, out, None)
+    }
+
+    pub(crate) fn log_qso_with_frequency(
+        &self,
+        req: &QsrLogQsoRequest,
+        out: &mut QsrLogQsoResult,
+        frequency_hz: Option<u64>,
+    ) -> i32 {
+        self.log_qso_with_reports(req, out, frequency_hz, None)
+    }
+
+    pub(crate) fn log_qso_with_reports(
+        &self,
+        req: &QsrLogQsoRequest,
+        out: &mut QsrLogQsoResult,
+        frequency_hz: Option<u64>,
+        reports: Option<(&str, &str)>,
+    ) -> i32 {
+        let mut qso = match build_qso_record_inner(req, false, frequency_hz) {
             Ok(q) => q,
             Err(e) => {
                 set_error(e);
                 return -1;
             }
         };
+        if let Some((sent, received)) = reports {
+            qso.rst_sent = report_from_text(sent);
+            qso.rst_received = report_from_text(received);
+        }
 
         let mut logbook = self.logbook.clone();
         match self.runtime.block_on(logbook.log_qso(LogQsoRequest {
@@ -152,6 +175,23 @@ impl QsrClient {
 
     /// Update an existing QSO. Returns 0 on success.
     pub(crate) fn update_qso(&self, req: &QsrUpdateQsoRequest) -> i32 {
+        self.update_qso_with_frequency(req, None)
+    }
+
+    pub(crate) fn update_qso_with_frequency(
+        &self,
+        req: &QsrUpdateQsoRequest,
+        frequency_hz: Option<u64>,
+    ) -> i32 {
+        self.update_qso_with_reports(req, frequency_hz, None)
+    }
+
+    pub(crate) fn update_qso_with_reports(
+        &self,
+        req: &QsrUpdateQsoRequest,
+        frequency_hz: Option<u64>,
+        reports: Option<(&str, &str, u32)>,
+    ) -> i32 {
         let local_id = buf_to_str(&req.local_id).to_string();
         let mut logbook = self.logbook.clone();
         let existing = match self.runtime.block_on(logbook.get_qso(GetQsoRequest {
@@ -169,13 +209,22 @@ impl QsrClient {
                 return -1;
             }
         };
-        let mut qso = match build_qso_update(&req.qso, existing) {
+        let previous_reports =
+            reports.map(|_| (existing.rst_sent.clone(), existing.rst_received.clone()));
+        let mut qso = match build_qso_update_with_frequency(&req.qso, existing, frequency_hz) {
             Ok(qso) => qso,
             Err(error) => {
                 set_error(error);
                 return -1;
             }
         };
+        if let (Some((sent, received, changes)), Some((previous_sent, previous_received))) =
+            (reports, previous_reports)
+        {
+            qso.rst_sent = update_report_from_text(sent, previous_sent, changes & 1 != 0);
+            qso.rst_received =
+                update_report_from_text(received, previous_received, changes & 2 != 0);
+        }
         qso.local_id = local_id;
 
         match self.runtime.block_on(logbook.update_qso(UpdateQsoRequest {
@@ -348,11 +397,50 @@ impl QsrClient {
 
 // ── Conversion helpers ──────────────────────────────────────────────────
 
+#[allow(deprecated)]
+fn apply_exact_frequency(qso: &mut QsoRecord, hz: u64) {
+    qso.frequency_hz = (hz != 0).then_some(hz);
+    qso.frequency_khz = (hz != 0).then_some(hz.saturating_add(500) / 1000);
+}
+
+fn build_qso_update_with_frequency(
+    req: &QsrLogQsoRequest,
+    existing: QsoRecord,
+    frequency_hz: Option<u64>,
+) -> Result<QsoRecord, String> {
+    let old_frequency_hz = existing.frequency_hz;
+    #[allow(deprecated)]
+    let old_frequency_khz = existing.frequency_khz;
+    let old_frequency = old_frequency_hz.or(old_frequency_khz.map(|khz| khz.saturating_mul(1000)));
+    let mut qso = build_qso_update_inner(req, existing, frequency_hz)?;
+    if let Some(hz) = frequency_hz {
+        if old_frequency == (hz != 0).then_some(hz) {
+            qso.frequency_hz = old_frequency_hz;
+            #[allow(deprecated)]
+            {
+                qso.frequency_khz = old_frequency_khz;
+            }
+        } else {
+            apply_exact_frequency(&mut qso, hz);
+        }
+    }
+    Ok(qso)
+}
+
+#[cfg(test)]
 fn build_qso_update(req: &QsrLogQsoRequest, existing: QsoRecord) -> Result<QsoRecord, String> {
+    build_qso_update_inner(req, existing, None)
+}
+
+fn build_qso_update_inner(
+    req: &QsrLogQsoRequest,
+    existing: QsoRecord,
+    frequency_hz: Option<u64>,
+) -> Result<QsoRecord, String> {
     let mut detail = QsrQsoDetail::default();
     populate_qso_detail(&existing, &mut detail);
     let preserve_extra = buf_to_str(&req.extra_fields) == buf_to_str(&detail.extra_fields);
-    let edited = build_qso_record_inner(req, preserve_extra)?;
+    let edited = build_qso_record_inner(req, preserve_extra, frequency_hz)?;
     let mut merged = apply_ffi_edit(existing.clone(), edited);
     macro_rules! preserve_unchanged {
         ($request:ident, $display:ident, $field:ident) => {
@@ -512,11 +600,16 @@ fn apply_ffi_edit(mut existing: QsoRecord, edited: QsoRecord) -> QsoRecord {
 }
 
 /// Build a `QsoRecord` proto from the FFI request struct.
+#[cfg(test)]
 fn build_qso_record(req: &QsrLogQsoRequest) -> Result<QsoRecord, String> {
-    build_qso_record_inner(req, false)
+    build_qso_record_inner(req, false, None)
 }
 
-fn build_qso_record_inner(req: &QsrLogQsoRequest, skip_extra: bool) -> Result<QsoRecord, String> {
+fn build_qso_record_inner(
+    req: &QsrLogQsoRequest,
+    skip_extra: bool,
+    frequency_hz: Option<u64>,
+) -> Result<QsoRecord, String> {
     let callsign = buf_to_str(&req.callsign);
     let station_callsign = buf_to_str(&req.station_callsign);
     let band_str = buf_to_str(&req.band);
@@ -553,8 +646,14 @@ fn build_qso_record_inner(req: &QsrLogQsoRequest, skip_extra: bool) -> Result<Qs
         qso.rst_received = Some(build_rst_report(&req.rst_rcvd));
     }
 
-    if req.freq_khz > 0 {
-        qso.frequency_hz = Some(req.freq_khz * 1000);
+    if let Some(hz) = frequency_hz {
+        apply_exact_frequency(&mut qso, hz);
+    } else if req.freq_khz > 0 {
+        qso.frequency_hz = Some(
+            req.freq_khz
+                .checked_mul(1000)
+                .ok_or("Frequency is too large")?,
+        );
         #[allow(deprecated)]
         {
             qso.frequency_khz = Some(req.freq_khz);
@@ -826,6 +925,37 @@ fn build_rst_report(rst: &QsrRstReport) -> RstReport {
         strength: Some(s),
         tone: if t > 0 { Some(t) } else { None },
         raw,
+    }
+}
+
+fn report_from_text(text: &str) -> Option<RstReport> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut report = RstReport {
+        raw: text.to_owned(),
+        ..Default::default()
+    };
+    let bytes = text.as_bytes();
+    if matches!(bytes.len(), 2 | 3) && bytes.iter().all(u8::is_ascii_digit) {
+        report.readability = Some(u32::from(bytes[0] - b'0'));
+        report.strength = Some(u32::from(bytes[1] - b'0'));
+        if bytes.len() == 3 {
+            report.tone = Some(u32::from(bytes[2] - b'0'));
+        }
+    }
+    Some(report)
+}
+
+fn update_report_from_text(
+    text: &str,
+    previous: Option<RstReport>,
+    changed: bool,
+) -> Option<RstReport> {
+    if changed {
+        report_from_text(text)
+    } else {
+        previous
     }
 }
 
@@ -1463,13 +1593,226 @@ mod tests {
     }
 
     use super::{
-        apply_ffi_edit, buf_to_str, build_qso_record, build_qso_update, format_freq_mhz,
+        apply_exact_frequency, apply_ffi_edit, buf_to_str, build_qso_record,
+        build_qso_record_inner, build_qso_update, build_qso_update_with_frequency, format_freq_mhz,
         format_freq_radio_style, parse_datetime, qso_to_summary,
     };
     use crate::types::{str_to_buf, QsrLogQsoRequest, QsrRstReport};
     use qsoripper_core::proto::qsoripper::domain::{
         QslStatus, QsoCompletion, QsoRecord, StationSnapshot,
     };
+
+    fn disconnected_test_client() -> super::QsrClient {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let channel = {
+            let _guard = runtime.enter();
+            tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy()
+        };
+        super::QsrClient {
+            runtime,
+            logbook: super::LogbookServiceClient::new(channel.clone()),
+            lookup: super::LookupServiceClient::new(channel.clone()),
+            rig: super::RigControlServiceClient::new(channel.clone()),
+            weather: super::SpaceWeatherServiceClient::new(channel),
+        }
+    }
+
+    #[test]
+    fn frequency_exports_reject_null_arguments_before_using_the_client() {
+        let mut client = disconnected_test_client();
+        // SAFETY: These C ABI records contain only integer values and byte arrays.
+        let request: crate::types::QsrUpdateQsoRequest = unsafe { std::mem::zeroed() };
+        let mut result = crate::types::QsrLogQsoResult { local_id: [42; 64] };
+        let empty = std::ffi::CString::new("").unwrap();
+
+        // SAFETY: Non-null pointers refer to live ABI objects and C strings.
+        unsafe {
+            assert_eq!(
+                -1,
+                crate::qsr_log_qso_hz(
+                    std::ptr::null_mut(),
+                    &raw const request.qso,
+                    &raw mut result,
+                    0
+                )
+            );
+            assert_eq!(
+                -1,
+                crate::qsr_log_qso_hz(&raw mut client, std::ptr::null(), &raw mut result, 0)
+            );
+            assert_eq!(
+                -1,
+                crate::qsr_log_qso_hz(
+                    &raw mut client,
+                    &raw const request.qso,
+                    std::ptr::null_mut(),
+                    0
+                )
+            );
+            assert_eq!(
+                -1,
+                crate::qsr_update_qso_hz(std::ptr::null_mut(), &raw const request, 0)
+            );
+            assert_eq!(
+                -1,
+                crate::qsr_update_qso_hz(&raw mut client, std::ptr::null(), 0)
+            );
+            assert_eq!(
+                -1,
+                crate::qsr_log_qso_hz_reports(
+                    std::ptr::null_mut(),
+                    &raw const request.qso,
+                    &raw mut result,
+                    0,
+                    empty.as_ptr(),
+                    empty.as_ptr()
+                )
+            );
+            assert_eq!(
+                -1,
+                crate::qsr_log_qso_hz_reports(
+                    &raw mut client,
+                    std::ptr::null(),
+                    &raw mut result,
+                    0,
+                    empty.as_ptr(),
+                    empty.as_ptr()
+                )
+            );
+            assert_eq!(
+                -1,
+                crate::qsr_log_qso_hz_reports(
+                    &raw mut client,
+                    &raw const request.qso,
+                    std::ptr::null_mut(),
+                    0,
+                    empty.as_ptr(),
+                    empty.as_ptr()
+                )
+            );
+            assert_eq!(
+                -1,
+                crate::qsr_update_qso_hz_reports(
+                    std::ptr::null_mut(),
+                    &raw const request,
+                    0,
+                    empty.as_ptr(),
+                    empty.as_ptr(),
+                    0
+                )
+            );
+            assert_eq!(
+                -1,
+                crate::qsr_update_qso_hz_reports(
+                    &raw mut client,
+                    std::ptr::null(),
+                    0,
+                    empty.as_ptr(),
+                    empty.as_ptr(),
+                    0
+                )
+            );
+        }
+        assert_eq!(result.local_id, [42; 64]);
+    }
+
+    #[test]
+    fn report_exports_reject_invalid_input_without_sending_a_request() {
+        let mut client = disconnected_test_client();
+        // SAFETY: This C ABI record contains only integer values and byte arrays.
+        let request: crate::types::QsrUpdateQsoRequest = unsafe { std::mem::zeroed() };
+        let mut result = crate::types::QsrLogQsoResult { local_id: [42; 64] };
+        let empty = std::ffi::CString::new("").unwrap();
+        let invalid_utf8 = [0xff_u8, 0];
+        let too_long = std::ffi::CString::new("x".repeat(256)).unwrap();
+        let cases = [
+            (
+                std::ptr::null(),
+                empty.as_ptr(),
+                "Report pointers must not be null",
+            ),
+            (
+                empty.as_ptr(),
+                std::ptr::null(),
+                "Report pointers must not be null",
+            ),
+            (
+                invalid_utf8.as_ptr().cast(),
+                empty.as_ptr(),
+                "Reports must be UTF-8",
+            ),
+            (
+                empty.as_ptr(),
+                invalid_utf8.as_ptr().cast(),
+                "Reports must be UTF-8",
+            ),
+            (too_long.as_ptr(), empty.as_ptr(), "Report text is too long"),
+            (empty.as_ptr(), too_long.as_ptr(), "Report text is too long"),
+        ];
+        for (sent, received, expected) in cases {
+            // SAFETY: Non-null pointers refer to live ABI objects and terminated byte strings.
+            unsafe {
+                assert_eq!(
+                    -1,
+                    crate::qsr_log_qso_hz_reports(
+                        &raw mut client,
+                        &raw const request.qso,
+                        &raw mut result,
+                        0,
+                        sent,
+                        received
+                    )
+                );
+                assert_eq!(
+                    std::ffi::CStr::from_ptr(crate::qsr_last_error())
+                        .to_str()
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    -1,
+                    crate::qsr_update_qso_hz_reports(
+                        &raw mut client,
+                        &raw const request,
+                        0,
+                        sent,
+                        received,
+                        3
+                    )
+                );
+                assert_eq!(
+                    std::ffi::CStr::from_ptr(crate::qsr_last_error())
+                        .to_str()
+                        .unwrap(),
+                    expected
+                );
+            }
+        }
+        // SAFETY: All pointers refer to live ABI objects and terminated UTF-8 strings.
+        unsafe {
+            assert_eq!(
+                -1,
+                crate::qsr_update_qso_hz_reports(
+                    &raw mut client,
+                    &raw const request,
+                    0,
+                    empty.as_ptr(),
+                    empty.as_ptr(),
+                    4
+                )
+            );
+            assert_eq!(
+                std::ffi::CStr::from_ptr(crate::qsr_last_error())
+                    .to_str()
+                    .unwrap(),
+                "Unknown report change flags"
+            );
+        }
+        assert_eq!(result.local_id, [42; 64]);
+    }
 
     #[test]
     fn ffi_edit_preserves_fields_not_exposed_by_the_abi() {
@@ -1549,6 +1892,52 @@ mod tests {
     }
 
     #[test]
+    fn exact_frequency_updates_and_clears_without_rounding() {
+        let mut req = baseline_request();
+        req.freq_khz = 14_225;
+        let existing = QsoRecord {
+            frequency_hz: Some(14_225_150),
+            ..Default::default()
+        };
+        let changed =
+            build_qso_update_with_frequency(&req, existing.clone(), Some(14_225_400)).unwrap();
+        assert_eq!(changed.frequency_hz, Some(14_225_400));
+        let unchanged =
+            build_qso_update_with_frequency(&req, existing.clone(), Some(14_225_150)).unwrap();
+        assert_eq!(unchanged.frequency_hz, Some(14_225_150));
+        let cleared = build_qso_update_with_frequency(&req, existing, Some(0)).unwrap();
+        assert_eq!(cleared.frequency_hz, None);
+        #[allow(deprecated)]
+        {
+            assert_eq!(cleared.frequency_khz, None);
+        }
+        let mut created = build_qso_record(&req).unwrap();
+        apply_exact_frequency(&mut created, 14_074_123);
+        assert_eq!(created.frequency_hz, Some(14_074_123));
+
+        req.freq_khz = u64::MAX;
+        let unchanged = build_qso_update_with_frequency(
+            &req,
+            QsoRecord {
+                frequency_hz: Some(14_225_150),
+                ..Default::default()
+            },
+            Some(14_225_150),
+        )
+        .unwrap();
+        assert_eq!(unchanged.frequency_hz, Some(14_225_150));
+        let cleared = build_qso_update_with_frequency(&req, QsoRecord::default(), Some(0)).unwrap();
+        assert_eq!(cleared.frequency_hz, None);
+        #[allow(deprecated)]
+        {
+            assert_eq!(cleared.frequency_khz, None);
+        }
+        let created = build_qso_record_inner(&req, false, Some(14_074_123)).unwrap();
+        assert_eq!(created.frequency_hz, Some(14_074_123));
+        assert!(build_qso_record(&req).is_err());
+    }
+
+    #[test]
     fn unchanged_multiline_extra_fields_survive_ffi_edit() {
         let mut req = baseline_request();
         str_to_buf("APP_TEST=  hello\nworld  \n", &mut req.extra_fields);
@@ -1621,6 +2010,51 @@ mod tests {
         super::populate_qso_detail(&qso, &mut detail);
         assert_eq!(buf_to_str(&detail.rst_sent), "-10");
         assert_eq!(buf_to_str(&qso_to_summary(&qso).rst_sent), "-10");
+    }
+
+    #[test]
+    fn report_text_supports_raw_and_numeric_values() {
+        let raw = super::report_from_text("-12").unwrap();
+        assert_eq!(raw.raw, "-12");
+        assert_eq!(raw.readability, None);
+        assert_eq!(raw.strength, None);
+        let numeric = super::report_from_text("590").unwrap();
+        assert_eq!(numeric.raw, "590");
+        assert_eq!(numeric.readability, Some(5));
+        assert_eq!(numeric.strength, Some(9));
+        assert_eq!(numeric.tone, Some(0));
+        assert_eq!(super::report_from_text(""), None);
+    }
+
+    #[test]
+    fn report_update_preserves_hidden_data_and_allows_clear() {
+        let previous = qsoripper_core::proto::qsoripper::domain::RstReport {
+            raw: "599LONGVALUE".into(),
+            readability: Some(5),
+            strength: Some(9),
+            tone: Some(9),
+        };
+        assert_eq!(
+            super::update_report_from_text("599LONG", Some(previous.clone()), false),
+            Some(previous.clone())
+        );
+        assert_eq!(
+            super::update_report_from_text("599LONG", Some(previous.clone()), true)
+                .unwrap()
+                .raw,
+            "599LONG"
+        );
+        assert_eq!(
+            super::update_report_from_text("", Some(previous), true),
+            None
+        );
+        assert_eq!(super::update_report_from_text("", None, false), None);
+        assert_eq!(
+            super::update_report_from_text("-11", None, true)
+                .unwrap()
+                .raw,
+            "-11"
+        );
     }
 
     #[test]

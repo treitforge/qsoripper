@@ -75,12 +75,64 @@ public sealed class CommandHelperTests
     [InlineData("--freq", "Missing value for --freq.")]
     [InlineData("--comment", "Missing value for --comment.")]
     [InlineData("--notes", "Missing value for --notes.")]
+    [InlineData("--grid", "Missing value for --grid.")]
+    [InlineData("--country", "Missing value for --country.")]
+    [InlineData("--cq-zone", "Missing value for --cq-zone.")]
     public void TryBuildQso_rejects_missing_option_values(string option, string expectedError)
     {
         var success = LogQsoCommand.TryBuildQso("W1AW", ["20m", "FT8", option], out _, out _, out var error);
 
         Assert.False(success);
         Assert.Equal(expectedError, error);
+    }
+
+    [Fact]
+    public void TryBuildQso_keeps_station_details_and_literal_help_text()
+    {
+        var success = LogQsoCommand.TryBuildQso(
+            "K7TST", ["20m", "SSB", "--grid", "cn87", "--country", "United States", "--cq-zone", "3", "--comment", "help"],
+            out var qso, out _, out var error);
+
+        Assert.True(success);
+        Assert.Null(error);
+        Assert.NotNull(qso);
+        Assert.Equal("CN87", qso.WorkedGrid);
+        Assert.Equal("United States", qso.WorkedCountry);
+        Assert.Equal(3u, qso.WorkedCqZone);
+        Assert.Equal("help", qso.Comment);
+    }
+
+    [Fact]
+    public void TryBuildQso_keeps_literal_from_rig_text_without_requesting_a_snapshot()
+    {
+        var success = LogQsoCommand.TryBuildQso(
+            "W1AW",
+            ["20m", "CW", "--freq", "14.025123", "--comment", "--from-rig", "--notes", "--from-rig"],
+            out var qso,
+            out _,
+            out var fromRig,
+            out var error);
+
+        Assert.True(success);
+        Assert.Null(error);
+        Assert.False(fromRig);
+        Assert.NotNull(qso);
+        Assert.Equal(14_025_123ul, qso.FrequencyHz);
+        Assert.Equal("--from-rig", qso.Comment);
+        Assert.Equal("--from-rig", qso.Notes);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("41")]
+    [InlineData("west")]
+    public void TryBuildQso_rejects_invalid_cq_zone(string zone)
+    {
+        var success = LogQsoCommand.TryBuildQso(
+            "K7TST", ["20m", "SSB", "--cq-zone", zone], out _, out _, out var error);
+
+        Assert.False(success);
+        Assert.Equal("Invalid CQ zone. Use a number from 1 through 40.", error);
     }
 
     [Fact]
@@ -388,6 +440,34 @@ public sealed class CommandHelperTests
     }
 
     [Fact]
+    public void TryApplyUpdates_changes_worked_callsign_and_keeps_other_fields()
+    {
+        var qso = new QsoRecord { WorkedCallsign = "K7TST", WorkedGrid = "CN87" };
+        var enrich = false;
+
+        var success = UpdateQsoCommand.TryApplyUpdates(["--call", "w1tst"], qso, ref enrich, out var error);
+
+        Assert.True(success);
+        Assert.Null(error);
+        Assert.Equal("W1TST", qso.WorkedCallsign);
+        Assert.Equal("CN87", qso.WorkedGrid);
+    }
+
+    [Fact]
+    public void TryApplyUpdates_changes_then_clears_the_cq_zone()
+    {
+        var qso = new QsoRecord { WorkedCqZone = 3 };
+        var enrich = false;
+
+        Assert.True(UpdateQsoCommand.TryApplyUpdates(["--cq-zone", "40"], qso, ref enrich, out _));
+        Assert.Equal(40u, qso.WorkedCqZone);
+        Assert.False(UpdateQsoCommand.TryApplyUpdates(["--cq-zone", "41"], qso, ref enrich, out _));
+        Assert.Equal(40u, qso.WorkedCqZone);
+        Assert.True(UpdateQsoCommand.TryApplyUpdates(["--cq-zone", ""], qso, ref enrich, out _));
+        Assert.False(qso.HasWorkedCqZone);
+    }
+
+    [Fact]
     public void TryApplyUpdates_sets_enrich_flag()
     {
         var qso = new QsoRecord { WorkedCallsign = "W1AW" };
@@ -501,6 +581,8 @@ public sealed class CommandHelperTests
 
     [Theory]
     [InlineData("--at", "Missing value for --at.")]
+    [InlineData("--call", "Missing value for --call.")]
+    [InlineData("--cq-zone", "Missing value for --cq-zone.")]
     [InlineData("--grid", "Missing value for --grid.")]
     [InlineData("--country", "Missing value for --country.")]
     [InlineData("--state", "Missing value for --state.")]

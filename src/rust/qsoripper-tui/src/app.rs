@@ -211,12 +211,8 @@ pub(crate) struct App {
     pub(crate) space_weather: Option<SpaceWeatherInfo>,
     /// Current rig control snapshot.
     pub(crate) rig_info: Option<RigInfo>,
-    /// Last frequency value written into the form from rig control.
-    ///
-    /// If the form still contains this value, later rig snapshots may keep it in sync even
-    /// after the operator starts typing a callsign. A manual frequency edit breaks that match.
-    pub(crate) last_auto_rig_frequency_mhz: Option<String>,
-    pub(crate) manual_frequency: bool,
+    /// Split values from the last accepted operating snapshot.
+    pub(crate) last_rig_split: Option<(Option<u64>, Option<String>)>,
     /// Last transmitter power value written into the form from rig control.
     pub(crate) last_auto_rig_tx_power: Option<String>,
     /// Whether rig control polling is enabled (default: `true`).
@@ -279,8 +275,7 @@ impl App {
             filtered_qso_cache: RefCell::new(FilterCache::default()),
             space_weather: None,
             rig_info: None,
-            last_auto_rig_frequency_mhz: None,
-            manual_frequency: false,
+            last_rig_split: None,
             last_auto_rig_tx_power: None,
             rig_control_enabled: true,
             status_message: None,
@@ -405,6 +400,16 @@ impl App {
         self.rig_control_enabled = !self.rig_control_enabled;
         if !self.rig_control_enabled {
             self.rig_info = None;
+            if let Some((frequency_rx_hz, band_rx)) = self.last_rig_split.take() {
+                if self.editing_local_id.is_none() {
+                    if self.form.rig_frequency_rx_hz == frequency_rx_hz {
+                        self.form.rig_frequency_rx_hz = None;
+                    }
+                    if self.form.rig_band_rx == band_rx {
+                        self.form.rig_band_rx = None;
+                    }
+                }
+            }
         }
     }
 
@@ -714,10 +719,39 @@ mod tests {
             status: RigStatus::Connected,
             error_message: None,
         });
+        app.form.rig_frequency_rx_hz = Some(14_226_000);
+        app.form.rig_band_rx = Some("20M".into());
+        app.form.tx_power = "25".into();
+        app.last_rig_split = Some((Some(14_226_000), Some("20M".into())));
         assert!(app.rig_control_enabled);
         app.toggle_rig_control();
         assert!(!app.rig_control_enabled);
         assert!(app.rig_info.is_none());
+        assert!(app.last_rig_split.is_none());
+        assert!(app.form.rig_frequency_rx_hz.is_none());
+        assert!(app.form.rig_band_rx.is_none());
+        assert_eq!(app.form.tx_power, "25");
+    }
+
+    #[test]
+    fn toggle_rig_control_preserves_historical_or_manual_split_fields() {
+        for editing in [false, true] {
+            let mut app = App::new("http://localhost:50051".to_string());
+            app.form.rig_frequency_rx_hz = Some(7_030_000);
+            app.form.rig_band_rx = Some("40M".into());
+            app.last_rig_split = Some((Some(14_226_000), Some("20M".into())));
+            if editing {
+                app.editing_local_id = Some("stored-qso".into());
+                app.form.rig_frequency_rx_hz = Some(14_226_000);
+                app.form.rig_band_rx = Some("20M".into());
+            }
+
+            app.toggle_rig_control();
+
+            assert!(app.form.rig_frequency_rx_hz.is_some());
+            assert!(app.form.rig_band_rx.is_some());
+            assert!(app.last_rig_split.is_none());
+        }
     }
 
     #[test]

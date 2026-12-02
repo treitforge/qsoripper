@@ -33,6 +33,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
     private readonly DispatcherTimer _utcTimer;
     private readonly DispatcherTimer _rigTimer;
     private bool _rigTickInFlight;
+    private ulong _rigTrackingGeneration;
     private readonly DispatcherTimer _spaceWeatherTimer;
     private readonly DispatcherTimer _engineHealthTimer;
     private bool _engineHealthProbeInFlight;
@@ -809,6 +810,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
     [RelayCommand]
     private void ToggleRigControl()
     {
+        _rigTrackingGeneration++;
         IsRigEnabled = !IsRigEnabled;
         if (IsRigEnabled)
         {
@@ -818,6 +820,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         else
         {
             _rigTimer.Stop();
+            Logger.ClearRigSnapshotData();
             RigStatusText = "Rig: OFF";
         }
     }
@@ -1485,6 +1488,11 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
 
     private async void OnRigTimerTick(object? sender, EventArgs e)
     {
+        await PollRigAsync();
+    }
+
+    internal async Task PollRigAsync()
+    {
         // The tick is async void, so it returns at the first await and the timer
         // can fire again before the previous poll completes. If the engine ever
         // stalls, overlapping polls would pile up; guard against reentrancy.
@@ -1494,9 +1502,14 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         }
 
         _rigTickInFlight = true;
+        var generation = _rigTrackingGeneration;
         try
         {
             var response = await _engine.GetRigSnapshotAsync();
+            if (!IsRigEnabled || generation != _rigTrackingGeneration)
+            {
+                return;
+            }
             if (response.Snapshot is { } snapshot)
             {
                 if (snapshot.Status == QsoRipper.Domain.RigConnectionStatus.Connected)
@@ -1513,12 +1526,18 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         }
         catch (Grpc.Core.RpcException)
         {
-            RigStatusText = "Rig: error";
-            MarkEngineUnreachable();
+            if (IsRigEnabled && generation == _rigTrackingGeneration)
+            {
+                RigStatusText = "Rig: error";
+                MarkEngineUnreachable();
+            }
         }
         catch (ObjectDisposedException)
         {
-            RigStatusText = "Rig: unavailable";
+            if (IsRigEnabled && generation == _rigTrackingGeneration)
+            {
+                RigStatusText = "Rig: unavailable";
+            }
         }
         finally
         {

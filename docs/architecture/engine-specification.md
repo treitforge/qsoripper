@@ -679,6 +679,18 @@ Returns the most recent normalized logging snapshot from the rig.
 **Error semantics:**
 - This RPC must always succeed. The engine reports rig errors in the snapshot `status` and `error_message` fields.
 
+#### Client logging behavior
+
+- With rig tracking on, a new QSO uses the latest complete, supported rig snapshot.
+- The client updates transmit frequency, band, and mode together. Callsign entry does not stop tracking.
+- An incomplete or unsupported snapshot does not change these three values.
+- If the rig disconnects, the draft keeps its current values.
+- With rig tracking off, the operator can set these values manually.
+- The client does not apply rig updates to a historical QSO during an edit.
+- The save request keeps the values from the start of the save.
+
+If the client records split receive values, it uses the same snapshot for the receive and transmit values.
+
 #### TestRigConnection
 
 Tests TCP connectivity to a rigctld instance, including unpersisted setup values.

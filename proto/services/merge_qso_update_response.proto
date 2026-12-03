@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/qso_record.proto";
+import "services/qso_merge_conflict.proto";
+
+message MergeQsoUpdateResponse {
+  oneof result {
+    // The stored QSO after the update and any requested sync operations.
+    qsoripper.domain.QsoRecord qso = 1;
+    // The update did not commit because these fields conflict.
+    QsoMergeConflict conflict = 6;
+  }
+  bool sync_success = 2;
+  optional string sync_error = 3;
+  bool lotw_sync_success = 4;
+  optional string lotw_sync_error = 5;
+}

@@ -1,0 +1,46 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:QsoRipper.Gui.ViewModels"
+        x:Class="QsoRipper.Gui.Views.QsoConflictResolutionWindow"
+        x:DataType="vm:QsoConflictResolutionViewModel"
+        x:CompileBindings="True"
+        Title="Resolve QSO conflicts"
+        Width="1000" Height="650" MinWidth="620" MinHeight="360"
+        WindowStartupLocation="CenterOwner">
+  <Grid RowDefinitions="Auto,*,Auto" Margin="12" RowSpacing="8">
+    <TextBlock Text="Another client changed this QSO. Choose which values to keep for each group."
+               TextWrapping="Wrap" />
+    <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+      <ItemsControl ItemsSource="{Binding Groups}">
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="vm:QsoConflictResolutionGroup">
+            <Border BorderThickness="1" BorderBrush="Gray" Padding="8" Margin="0,0,0,8">
+              <Grid RowDefinitions="Auto,Auto,Auto,Auto" ColumnDefinitions="*,*,*" RowSpacing="4" ColumnSpacing="8">
+                <TextBlock Grid.ColumnSpan="3" Text="{Binding Label}" FontWeight="Bold" TextWrapping="Wrap" />
+                <TextBlock Grid.Row="1" Text="Original" />
+                <TextBlock Grid.Row="1" Grid.Column="1" Text="Current" />
+                <TextBlock Grid.Row="1" Grid.Column="2" Text="Yours" />
+                <TextBox Grid.Row="2" Text="{Binding OriginalText}" IsReadOnly="True" AcceptsReturn="True"
+                         TextWrapping="Wrap" MinHeight="64" MaxHeight="180" />
+                <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding CurrentText}" IsReadOnly="True" AcceptsReturn="True"
+                         TextWrapping="Wrap" MinHeight="64" MaxHeight="180" />
+                <TextBox Grid.Row="2" Grid.Column="2" Text="{Binding DraftText}" IsReadOnly="True" AcceptsReturn="True"
+                         TextWrapping="Wrap" MinHeight="64" MaxHeight="180" />
+                <ComboBox Grid.Row="3" Grid.ColumnSpan="3" SelectedIndex="{Binding ChoiceIndex, Mode=TwoWay}"
+                          PlaceholderText="Choose which values to keep" HorizontalAlignment="Left"
+                          AutomationProperties.Name="{Binding Label}">
+                  <ComboBoxItem Content="Keep yours" />
+                  <ComboBoxItem Content="Use current" />
+                </ComboBox>
+              </Grid>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </ScrollViewer>
+    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+      <Button Content="Cancel" Click="OnCancel" IsCancel="True" />
+      <Button x:Name="ApplyChoicesButton" Content="Apply choices" Click="OnApply" IsDefault="True" IsEnabled="{Binding CanResolve}" />
+    </StackPanel>
+  </Grid>
+</Window>

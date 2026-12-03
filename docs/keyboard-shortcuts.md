@@ -28,6 +28,13 @@ shortcuts across surfaces.
 | Jump to mode | Alt+M | Alt+M | Alt+M | Consistent across all surfaces |
 | Open QSO Card | Alt+A or Ctrl+L | - | - | GUI only (overlay form). TUI/Win32 show fields inline |
 
+### Frequency entry
+
+All three surfaces accept decimal MHz and radio-style frequency values.
+For radio-style values, the digits after the second period give the fractional kHz.
+For example, `14.225.1` is 14.225100 MHz, `14.225.12` is 14.225120 MHz,
+and `14.225.123` is 14.225123 MHz.
+
 ## Grid / QSO List
 
 | Action | GUI | TUI | Win32 | Notes |

@@ -12,18 +12,28 @@ import "services/export_adif_request.proto";
 import "services/export_adif_response.proto";
 import "services/get_qso_request.proto";
 import "services/get_qso_response.proto";
+import "services/get_logbook_identity_request.proto";
+import "services/get_logbook_identity_response.proto";
 import "services/get_sync_status_request.proto";
 import "services/get_sync_status_response.proto";
 import "services/import_adif_request.proto";
 import "services/import_adif_response.proto";
 import "services/list_qsos_request.proto";
 import "services/list_qsos_response.proto";
+import "services/list_unresolved_uploads_request.proto";
+import "services/list_unresolved_uploads_response.proto";
 import "services/log_qso_request.proto";
 import "services/log_qso_response.proto";
+import "services/log_qso_once_request.proto";
+import "services/log_qso_once_response.proto";
+import "services/merge_qso_update_request.proto";
+import "services/merge_qso_update_response.proto";
 import "services/purge_deleted_qsos_request.proto";
 import "services/purge_deleted_qsos_response.proto";
 import "services/restore_qso_request.proto";
 import "services/restore_qso_response.proto";
+import "services/resolve_unresolved_upload_request.proto";
+import "services/resolve_unresolved_upload_response.proto";
 import "services/sync_with_qrz_request.proto";
 import "services/sync_with_qrz_response.proto";
 import "services/sync_with_lotw_request.proto";
@@ -55,9 +65,24 @@ service LogbookService {
   // Log a new QSO. Returns the engine-assigned local_id and optional QRZ sync result.
   rpc LogQso(LogQsoRequest) returns (LogQsoResponse);
 
+  // Get the identity of the active logbook before starting a protected save.
+  rpc GetLogbookIdentity(GetLogbookIdentityRequest) returns (GetLogbookIdentityResponse);
+
+  // Atomically check the active logbook identity, create the QSO, and record
+  // the operation ID. An exact replay returns the original ID without
+  // repeating remote sync, even after the QSO is edited, deleted, or purged.
+  // INVALID_ARGUMENT means a required value is invalid. ALREADY_EXISTS means
+  // the operation ID was used for different input. FAILED_PRECONDITION means
+  // the active logbook identity does not match the request.
+  rpc LogQsoOnce(LogQsoOnceRequest) returns (LogQsoOnceResponse);
+
   // Update an existing QSO identified by QsoRecord.local_id.
   // Returns NOT_FOUND if local_id does not exist.
   rpc UpdateQso(UpdateQsoRequest) returns (UpdateQsoResponse);
+
+  // Merge an edit with changes made after the client read the QSO.
+  // Returns ABORTED if the same field has conflicting changes.
+  rpc MergeQsoUpdate(MergeQsoUpdateRequest) returns (MergeQsoUpdateResponse);
 
   // Delete a QSO from the local logbook.
   //
@@ -112,6 +137,13 @@ service LogbookService {
 
   // Get current sync/logbook statistics (counts, last sync time, logbook owner).
   rpc GetSyncStatus(GetSyncStatusRequest) returns (GetSyncStatusResponse);
+
+  // List upload attempts that are in flight or have an unknown result.
+  rpc ListUnresolvedUploads(ListUnresolvedUploadsRequest) returns (ListUnresolvedUploadsResponse);
+
+  // Record the operator's decision for one stopped upload attempt.
+  // This operation does not send a request to the remote service.
+  rpc ResolveUnresolvedUpload(ResolveUnresolvedUploadRequest) returns (ResolveUnresolvedUploadResponse);
 
   // --- ADIF Import/Export ---
 

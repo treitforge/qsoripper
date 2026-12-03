@@ -1,15 +1,27 @@
 # Build the CLI and both engines before this test.
+param([switch]$EnforceOffline)
+
 $ErrorActionPreference = 'Stop'
+if ($EnforceOffline) {
+    & (Join-Path $PSScriptRoot 'OfflineContainerEntry.ps1') -VerifyOnly
+}
 $repo = Split-Path -Parent $PSScriptRoot
 $runRoot = Join-Path ([IO.Path]::GetTempPath()) ('qsoripper-gui-integration-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $runRoot
 $env:XDG_CONFIG_HOME = Join-Path $runRoot 'xdg-config'
 $env:XDG_DATA_HOME = Join-Path $runRoot 'xdg-data'
+$null = New-Item -ItemType Directory -Path $env:XDG_CONFIG_HOME, $env:XDG_DATA_HOME
+if ($IsWindows) {
+    $env:APPDATA = Join-Path $runRoot 'appdata'
+    $env:LOCALAPPDATA = Join-Path $runRoot 'localappdata'
+    $null = New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA
+}
 foreach ($key in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'QSORIPPER_*' } | ForEach-Object Name)) {
     [Environment]::SetEnvironmentVariable($key, $null, 'Process')
 }
 $cli = Join-Path $repo 'src/dotnet/QsoRipper.Cli/bin/Release/net10.0/QsoRipper.Cli.dll'
-$project = Join-Path $repo 'src/dotnet/QsoRipper.Gui.Tests/QsoRipper.Gui.Tests.csproj'
+$testAssembly = Join-Path $repo 'src/dotnet/QsoRipper.Gui.Tests/bin/Release/net10.0/QsoRipper.Gui.Tests.dll'
+if (-not (Test-Path -LiteralPath $testAssembly -PathType Leaf)) { throw 'The Release GUI test assembly is missing.' }
 foreach ($profile in @('local-dotnet', 'local-rust')) {
     $scenario = Join-Path $runRoot $profile
     $runtime = Join-Path $scenario 'run'
@@ -40,7 +52,7 @@ foreach ($profile in @('local-dotnet', 'local-rust')) {
         $env:QSORIPPER_GUI_TEST_CONFIG = $config
         $env:QSORIPPER_GUI_TEST_ROOT = $runRoot
         Write-Host "Running GUI integration with $profile"
-        & dotnet test $project --filter FullyQualifiedName~IsolatedEngineGuiTests --no-restore
+        & dotnet vstest $testAssembly --TestCaseFilter:FullyQualifiedName~IsolatedEngineGuiTests
         if ($LASTEXITCODE -ne 0) { throw "GUI integration failed: $profile" }
     }
     finally {

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -9,9 +10,31 @@ using Grpc.Core;
 using QsoRipper.Domain;
 using QsoRipper.Gui.Services;
 using QsoRipper.Gui.Utilities;
+using QsoRipper.Services;
 using QsoRipper.Shared.Formatting;
 
 namespace QsoRipper.Gui.ViewModels;
+
+internal sealed partial class ExtraFieldEntryViewModel : ObservableObject
+{
+    private readonly Action<ExtraFieldEntryViewModel> _remove;
+
+    internal ExtraFieldEntryViewModel(string key, string value, Action<ExtraFieldEntryViewModel> remove)
+    {
+        _key = key;
+        _value = value;
+        _remove = remove;
+    }
+
+    [ObservableProperty]
+    private string _key;
+
+    [ObservableProperty]
+    private string _value;
+
+    [RelayCommand]
+    private void Remove() => _remove(this);
+}
 
 internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposable
 {
@@ -43,7 +66,15 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private readonly IEngineClient _engine;
     private readonly QsoLoggerViewModel? _logger;
-    private readonly QsoRecord? _sourceQso;
+    private QsoRecord? _sourceQso;
+    private QsoRecord? _newQsoSeed;
+    private QsoRecord? _nextMergeBase;
+    private readonly QsoLoggerViewModel.DraftSnapshot? _loggerDraft;
+    private PendingQsoOperation? _pendingCreate;
+    private PendingQsoOperation? _rejectedCreate;
+    private QsoRecord? _pendingDisplayedSubmission;
+    private bool _createFinished;
+    internal QsoRecord? LastCommittedQso { get; private set; }
     private string _lastAutoWorkedOperatorCallsign = string.Empty;
     private CancellationTokenSource? _lookupCts;
     private CallsignRecord? _lastLookupRecord;
@@ -54,15 +85,18 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private string _lookupCallsign = string.Empty;
     private long _lookupGeneration;
 
-    private FullQsoCardViewModel(IEngineClient engine, QsoLoggerViewModel? logger, QsoRecord? sourceQso, StationProfile? activeStationProfile)
+    private FullQsoCardViewModel(IEngineClient engine, QsoLoggerViewModel? logger, QsoRecord? sourceQso, StationProfile? activeStationProfile, bool restoreAsNew = false)
     {
         _engine = engine;
         _logger = logger;
-        _sourceQso = sourceQso?.Clone();
+        _loggerDraft = restoreAsNew ? null : logger?.CaptureDraft();
+        _sourceQso = restoreAsNew ? null : sourceQso?.Clone();
+        _newQsoSeed = restoreAsNew ? sourceQso?.Clone() : null;
+        _rejectedCreate = sourceQso is null ? logger?.RejectedCurrentDraft : null;
 
-        if (_sourceQso is not null)
+        if (_sourceQso is not null || _newQsoSeed is not null)
         {
-            SeedFromQso(_sourceQso);
+            SeedFromQso((_sourceQso ?? _newQsoSeed)!);
             InitializeStationTabState();
             _initialized = true;
             return;
@@ -80,11 +114,15 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     public static FullQsoCardViewModel ForEdit(IEngineClient engine, QsoRecord qso) =>
         new(engine, null, qso, null);
 
+    internal static FullQsoCardViewModel ForRestoredNew(IEngineClient engine, QsoLoggerViewModel logger, PendingQsoOperation operation) =>
+        new(engine, logger, operation.Request.Qso, null, restoreAsNew: true) { _rejectedCreate = operation };
+
     public IReadOnlyList<string> BandOptions { get; } = BandLabels;
     public IReadOnlyList<string> ModeOptions { get; } = ModeLabels;
     public IReadOnlyList<string> QslStatusOptions { get; } = QslStatusLabels;
 
     public bool IsEditingExisting => _sourceQso is not null;
+    public bool HasPendingCreate => _pendingCreate is not null;
     public string CardTitle => IsEditingExisting ? "QSO Card - Edit" : "QSO Card - New";
     public string CardSubtitle => IsEditingExisting
         ? "Editing the selected QSO. Ctrl+Enter saves, Esc closes."
@@ -304,11 +342,16 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     [ObservableProperty]
     private string _updatedAtText = string.Empty;
 
-    [ObservableProperty]
-    private string _extraFieldsText = string.Empty;
+    public ObservableCollection<ExtraFieldEntryViewModel> ExtraFields { get; } = [];
+
+    [RelayCommand]
+    private void AddExtraField() => ExtraFields.Add(new ExtraFieldEntryViewModel(string.Empty, string.Empty, RemoveExtraField));
+
+    private void RemoveExtraField(ExtraFieldEntryViewModel field) => ExtraFields.Remove(field);
 
     public event EventHandler? CloseRequested;
     public event EventHandler? Saved;
+    internal QsoConflictPresenter? ConflictPresenter { get; set; }
 
     partial void OnWorkedCallsignChanged(string value)
     {
@@ -350,7 +393,14 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     }
 
     partial void OnWorkedOperatorNameChanged(string value) => TrackManualLookupField(nameof(WorkedOperatorName));
-    partial void OnWorkedGridChanged(string value) => TrackManualLookupField(nameof(WorkedGrid));
+    public bool IsWorkedGridUnverified => _sourceQso is { WorkedGridUnverified: true }
+        && string.Equals(WorkedGrid.Trim(), _sourceQso.WorkedGrid.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    partial void OnWorkedGridChanged(string value)
+    {
+        TrackManualLookupField(nameof(WorkedGrid));
+        OnPropertyChanged(nameof(IsWorkedGridUnverified));
+    }
     partial void OnWorkedCountryChanged(string value) => TrackManualLookupField(nameof(WorkedCountry));
     partial void OnWorkedStateChanged(string value) => TrackManualLookupField(nameof(WorkedState));
     partial void OnWorkedCountyChanged(string value) => TrackManualLookupField(nameof(WorkedCounty));
@@ -468,11 +518,33 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return;
         }
 
+        if (_pendingCreate is not null || _createFinished)
+        {
+            StatusText = _pendingCreate is not null
+                ? "QSO status UNKNOWN. Use Retry in the logger to check this QSO."
+                : "This QSO is no longer active. Open a new card to log another QSO.";
+            return;
+        }
+
+        if (!IsEditingExisting && _logger?.HasPendingForCurrentDraft == true)
+        {
+            StatusText = "This draft has a pending QSO. Retry the original save in the logger.";
+            return;
+        }
+
         if (!TryBuildQso(out var qso, out var error))
         {
             StatusText = error ?? "Unable to build QSO.";
             return;
         }
+
+        if (!IsEditingExisting && _logger?.PendingOperations.HasPendingCallsign(qso.WorkedCallsign) == true)
+        {
+            StatusText = "This callsign has a pending QSO. Retry the original save first.";
+            return;
+        }
+
+        var displayedSubmission = qso.Clone();
 
         IsSaving = true;
         StatusText = IsEditingExisting ? "Saving changes..." : "Logging QSO...";
@@ -481,12 +553,33 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         {
             if (IsEditingExisting)
             {
-                var response = await _engine.UpdateQsoAsync(qso);
-                if (!response.Success)
+                if (_sourceQso is null)
                 {
-                    StatusText = string.IsNullOrWhiteSpace(response.Error)
-                        ? $"Update failed for {qso.WorkedCallsign}."
-                        : $"Update failed: {response.Error}";
+                    StatusText = "The original QSO is not available. Reopen this record to edit it.";
+                    return;
+                }
+                var response = await QsoProtectedUpdate.SaveAsync(
+                    _engine, (_nextMergeBase ?? _sourceQso).Clone(), qso, ConflictPresenter);
+                if (response.Conflict is not null)
+                {
+                    StatusText = response.Conflict.Groups.Count == 0
+                        ? "The QSO changed while resolving. Your changes are still here. Save again to review."
+                        : "Update conflict. Your changes are still here.";
+                    return;
+                }
+                if (response.Qso is null)
+                {
+                    StatusText = "The engine did not return the saved QSO. Check the record before retrying.";
+                    return;
+                }
+
+                LastCommittedQso = response.Qso.Clone();
+                if (!TryBuildQso(out var laterDraft, out _) || !qso.Equals(laterDraft))
+                {
+                    // Later edits were made against the submitted values, not unseen remote values.
+                    _nextMergeBase = qso.Clone();
+                    StatusText = "Saved earlier changes. Your newer edits are still here.";
+                    Saved?.Invoke(this, EventArgs.Empty);
                     return;
                 }
 
@@ -502,28 +595,157 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
                 var cwEnd = qso.UtcEndTimestamp?.ToDateTimeOffset() ?? DateTimeOffset.UtcNow;
                 _logger?.EnrichFromCwDecoder(qso, cwStart, cwEnd);
 
-                var response = await _engine.LogQsoAsync(qso);
-                LocalId = response.LocalId;
-                StatusText = $"Logged {qso.WorkedCallsign}.";
-
-                if (_logger is not null)
+                if (_logger is null)
                 {
-                    _logger.ClearCommand.Execute(null);
-                    _logger.LogStatusText = StatusText;
+                    throw new InvalidOperationException("The logger is not available.");
                 }
+                _pendingDisplayedSubmission = displayedSubmission;
+                var (operation, response) = await _logger.PendingOperations.SubmitAsync(qso, stagedOperation =>
+                {
+                    _pendingCreate = stagedOperation;
+                    _logger.PendingOperations.RetireRejectedAfterStaging(_rejectedCreate);
+                    _rejectedCreate = null;
+                    if (_loggerDraft is { } loggerDraft)
+                    {
+                        _logger.TrackCardPending(stagedOperation, loggerDraft);
+                    }
+                    OnPropertyChanged(nameof(HasPendingCreate));
+                });
+                _pendingCreate = null;
+                OnPropertyChanged(nameof(HasPendingCreate));
+                CompleteCreate(operation, displayedSubmission, response);
+                return;
             }
 
             Saved?.Invoke(this, EventArgs.Empty);
             CloseRequested?.Invoke(this, EventArgs.Empty);
         }
+        catch (RpcException ex) when (!IsEditingExisting)
+        {
+            StatusText = _pendingCreate is not null
+                ? "QSO status UNKNOWN. Use Retry in the logger to check this QSO."
+                : ex.StatusCode == StatusCode.Unimplemented
+                    ? "This engine does not support safe QSO logging. No QSO was sent."
+                    : "Could not start QSO logging. No QSO was sent.";
+            WatchPendingCreate();
+        }
         catch (RpcException ex)
         {
-            StatusText = $"Error: {ex.Status.Detail}";
+            StatusText = ex.StatusCode switch
+            {
+                StatusCode.Aborted when IsEditingExisting => "Update conflict. Your changes are still here. Review the latest QSO before retrying.",
+                StatusCode.Unimplemented when IsEditingExisting => "This engine does not support protected QSO edits. No update was sent.",
+                _ => IsEditingExisting ? $"Update failed: {ex.Status.Detail}" : $"Error: {ex.Status.Detail}",
+            };
+        }
+        catch (Exception ex) when (!IsEditingExisting && ex is InvalidOperationException or IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            StatusText = _pendingCreate is not null
+                ? "QSO status UNKNOWN. Use Retry in the logger to check this QSO."
+                : "Could not start QSO logging. No QSO was sent.";
+            WatchPendingCreate();
+        }
+        catch (InvalidOperationException)
+        {
+            StatusText = "Unable to confirm the QSO update. Your changes are still here.";
         }
         finally
         {
             IsSaving = false;
         }
+    }
+
+    private void WatchPendingCreate()
+    {
+        if (_pendingCreate is not null && _logger is not null)
+        {
+            _logger.PendingOperations.Resolved -= OnPendingCreateResolved;
+            _logger.PendingOperations.Resolved += OnPendingCreateResolved;
+        }
+    }
+
+    [RelayCommand]
+    private async Task RetryPendingCreateAsync()
+    {
+        if (_pendingCreate is not { } operation || _logger is null || IsSaving)
+        {
+            return;
+        }
+        IsSaving = true;
+        try
+        {
+            await _logger.PendingOperations.RetryAsync(operation);
+        }
+        catch (Exception ex) when (ex is RpcException or InvalidOperationException or IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            StatusText = ex is InvalidOperationException
+                ? "The current logbook does not match the pending QSO."
+                : "QSO status UNKNOWN. Retry this QSO when the engine is available.";
+        }
+        finally
+        {
+            IsSaving = false;
+        }
+    }
+
+    private void OnPendingCreateResolved(PendingQsoOperation operation, LogQsoOnceResponse response)
+    {
+        if (!ReferenceEquals(_pendingCreate, operation) || _pendingDisplayedSubmission is null)
+        {
+            return;
+        }
+        _logger!.PendingOperations.Resolved -= OnPendingCreateResolved;
+        _pendingCreate = null;
+        OnPropertyChanged(nameof(HasPendingCreate));
+        CompleteCreate(operation, _pendingDisplayedSubmission, response);
+    }
+
+    private void CompleteCreate(PendingQsoOperation operation, QsoRecord displayedSubmission, LogQsoOnceResponse response)
+    {
+        if (response.Disposition == LogQsoOnceDisposition.Rejected)
+        {
+            if (TryBuildQso(out var draft, out _) && displayedSubmission.Equals(draft))
+            {
+                _rejectedCreate = operation;
+            }
+            StatusText = "QSO validation failed. Correct the draft and save again.";
+            return;
+        }
+        if (response.QsoState != LogQsoOnceQsoState.Active)
+        {
+            _createFinished = true;
+            StatusText = response.QsoState == LogQsoOnceQsoState.Deleted
+                ? "This QSO was logged and is now deleted."
+                : "This QSO was logged and is now purged.";
+            return;
+        }
+
+        var laterEdits = !TryBuildQso(out var laterDraft, out _) || !displayedSubmission.Equals(laterDraft);
+        LocalId = response.LocalId;
+        if (laterEdits)
+        {
+            _sourceQso = displayedSubmission.Clone();
+            _sourceQso.LocalId = response.LocalId;
+            _nextMergeBase = _sourceQso.Clone();
+            OnPropertyChanged(nameof(IsEditingExisting));
+            OnPropertyChanged(nameof(CardTitle));
+            OnPropertyChanged(nameof(CardSubtitle));
+            OnPropertyChanged(nameof(SaveButtonText));
+            OnPropertyChanged(nameof(ModeBadgeText));
+            StatusText = $"Logged {displayedSubmission.WorkedCallsign}. Your newer edits are still here.{PendingQsoOperations.SyncNotice(response)}";
+            Saved?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
+        StatusText = $"Logged {displayedSubmission.WorkedCallsign}.{PendingQsoOperations.SyncNotice(response)}";
+        if (_logger is not null && _loggerDraft is { } original)
+        {
+            _logger.ClearIfUnchanged(original);
+            _logger.LogStatusText = StatusText;
+        }
+        _createFinished = true;
+        Saved?.Invoke(this, EventArgs.Empty);
+        CloseRequested?.Invoke(this, EventArgs.Empty);
     }
 
     [RelayCommand]
@@ -557,18 +779,18 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
         }
-        catch (RpcException ex)
+        catch (RpcException)
         {
             if (IsCurrentLookup(lookupCallsign, generation, ct))
             {
-                LookupStatusText = $"Lookup error: {ex.Status.Detail}";
+                LookupStatusText = "Lookup error";
             }
         }
-        catch (InvalidOperationException ex)
+        catch (InvalidOperationException)
         {
             if (IsCurrentLookup(lookupCallsign, generation, ct))
             {
-                LookupStatusText = $"Lookup error: {ex.Message}";
+                LookupStatusText = "Lookup error";
             }
         }
         finally
@@ -712,7 +934,10 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         SyncStatusText = BuildSyncStatus(qso.SyncStatus);
         CreatedAtText = FormatTimestamp(qso.CreatedAt);
         UpdatedAtText = FormatTimestamp(qso.UpdatedAt);
-        ExtraFieldsText = FormatExtraFields(qso.ExtraFields);
+        foreach (var pair in qso.ExtraFields.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+        {
+            ExtraFields.Add(new ExtraFieldEntryViewModel(pair.Key, pair.Value, RemoveExtraField));
+        }
 
         if (qso.StationSnapshot is { } snapshot)
         {
@@ -866,7 +1091,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return updateStatusText ? $"Callsign '{lookupCallsign}' not found." : "Not found";
         }
 
-        return result.ErrorMessage ?? $"Lookup failed ({result.State}).";
+        return "Lookup error";
     }
 
     private void PrepareForLookup(string lookupCallsign)
@@ -919,6 +1144,10 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     public void Dispose()
     {
+        if (_logger is not null)
+        {
+            _logger.PendingOperations.Resolved -= OnPendingCreateResolved;
+        }
         DisposeLookupCts();
         GC.SuppressFinalize(this);
     }
@@ -953,7 +1182,8 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private bool TryBuildQso(out QsoRecord qso, out string? error)
     {
         error = null;
-        var working = _sourceQso?.Clone() ?? new QsoRecord();
+        var source = _sourceQso ?? _newQsoSeed;
+        var working = source?.Clone() ?? new QsoRecord();
 
         if (!TryParseTimestamp(UtcStartText, required: true, out var utcStart))
         {
@@ -970,8 +1200,8 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return false;
         }
 
-        var band = _sourceQso?.Band ?? Band.Unspecified;
-        if ((_sourceQso is null || !StringComparer.Ordinal.Equals(SelectedBand, ProtoEnumDisplay.ForBand(_sourceQso.Band)))
+        var band = source?.Band ?? Band.Unspecified;
+        if ((source is null || !StringComparer.Ordinal.Equals(SelectedBand, ProtoEnumDisplay.ForBand(source.Band)))
             && !ProtoEnumDisplay.TryParseBand(SelectedBand, out band))
         {
             qso = new QsoRecord();
@@ -979,8 +1209,8 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return false;
         }
 
-        var mode = _sourceQso?.Mode ?? Mode.Unspecified;
-        if ((_sourceQso is null || !StringComparer.Ordinal.Equals(SelectedMode, ProtoEnumDisplay.ForMode(_sourceQso.Mode)))
+        var mode = source?.Mode ?? Mode.Unspecified;
+        if ((source is null || !StringComparer.Ordinal.Equals(SelectedMode, ProtoEnumDisplay.ForMode(source.Mode)))
             && !ProtoEnumDisplay.TryParseMode(SelectedMode, out mode))
         {
             qso = new QsoRecord();
@@ -990,14 +1220,14 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
         working.WorkedCallsign = workedCallsign;
         working.StationCallsign = NormalizeToken(StationCallsign, uppercase: true);
-        if (_sourceQso is null || !StringComparer.Ordinal.Equals(UtcStartText, FormatTimestamp(_sourceQso.UtcTimestamp)))
+        if (source is null || !StringComparer.Ordinal.Equals(UtcStartText, FormatTimestamp(source.UtcTimestamp)))
         {
             working.UtcTimestamp = Timestamp.FromDateTimeOffset(utcStart);
         }
         working.Band = band;
         working.Mode = mode;
 
-        if ((_sourceQso is null || !StringComparer.Ordinal.Equals(UtcEndText, FormatTimestamp(_sourceQso.UtcEndTimestamp)))
+        if ((source is null || !StringComparer.Ordinal.Equals(UtcEndText, FormatTimestamp(source.UtcEndTimestamp)))
             && !TryApplyOptionalTimestamp(
                 UtcEndText,
                 required: false,
@@ -1005,7 +1235,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
                 () => working.UtcEndTimestamp = null,
                 "UTC end",
                 out error)
-            || ((_sourceQso is null || !StringComparer.Ordinal.Equals(FrequencyMhz, FormatSourceFrequency(_sourceQso))) && !TryApplyFrequency(
+            || ((source is null || !StringComparer.Ordinal.Equals(FrequencyMhz, FormatSourceFrequency(source))) && !TryApplyFrequency(
                 FrequencyMhz,
                 hz =>
                 {
@@ -1022,26 +1252,26 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 #pragma warning restore CS0612
                 },
                 out error))
-            || ((_sourceQso is null || !StringComparer.Ordinal.Equals(RstSent, FormatRst(_sourceQso.RstSent))) && !TryApplyOptionalRst(
+            || ((source is null || !StringComparer.Ordinal.Equals(RstSent, FormatRst(source.RstSent))) && !TryApplyOptionalRst(
                 RstSent,
                 value => working.RstSent = value,
                 () => working.RstSent = null,
                 "RST sent",
                 out error))
-            || ((_sourceQso is null || !StringComparer.Ordinal.Equals(RstReceived, FormatRst(_sourceQso.RstReceived))) && !TryApplyOptionalRst(
+            || ((source is null || !StringComparer.Ordinal.Equals(RstReceived, FormatRst(source.RstReceived))) && !TryApplyOptionalRst(
                 RstReceived,
                 value => working.RstReceived = value,
                 () => working.RstReceived = null,
                 "RST received",
                 out error))
-            || ((_sourceQso is null || !StringComparer.Ordinal.Equals(QslSentDateText, FormatDate(_sourceQso.QslSentDate))) && !TryApplyOptionalTimestamp(
+            || ((source is null || !StringComparer.Ordinal.Equals(QslSentDateText, FormatDate(source.QslSentDate))) && !TryApplyOptionalTimestamp(
                 QslSentDateText,
                 required: false,
                 value => working.QslSentDate = Timestamp.FromDateTimeOffset(value),
                 () => working.QslSentDate = null,
                 "QSL sent date",
                 out error))
-            || ((_sourceQso is null || !StringComparer.Ordinal.Equals(QslReceivedDateText, FormatDate(_sourceQso.QslReceivedDate))) && !TryApplyOptionalTimestamp(
+            || ((source is null || !StringComparer.Ordinal.Equals(QslReceivedDateText, FormatDate(source.QslReceivedDate))) && !TryApplyOptionalTimestamp(
                 QslReceivedDateText,
                 required: false,
                 value => working.QslReceivedDate = Timestamp.FromDateTimeOffset(value),
@@ -1056,44 +1286,44 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return false;
         }
 
-        if (_sourceQso is not null && mode != _sourceQso.Mode && StringComparer.Ordinal.Equals(Submode, _sourceQso.Submode ?? string.Empty))
+        if (source is not null && mode != source.Mode && StringComparer.Ordinal.Equals(Submode, source.Submode ?? string.Empty))
         {
             working.ClearSubmode();
         }
         else
         {
-            ApplyEditedOptionalString(Submode, _sourceQso?.Submode, value => working.Submode = value, working.ClearSubmode, uppercase: true);
+            ApplyEditedOptionalString(Submode, source?.Submode, value => working.Submode = value, working.ClearSubmode, uppercase: true);
         }
-        ApplyEditedOptionalString(TxPower, _sourceQso?.TxPower, value => working.TxPower = value, working.ClearTxPower);
-        if (_sourceQso is null || _sourceQso.HasWorkedOperatorCallsign || _lookupManualFields.Contains(nameof(WorkedOperatorCallsign)))
+        ApplyEditedOptionalString(TxPower, source?.TxPower, value => working.TxPower = value, working.ClearTxPower);
+        if (source is null || source.HasWorkedOperatorCallsign || _lookupManualFields.Contains(nameof(WorkedOperatorCallsign)))
         {
-            ApplyEditedOptionalString(WorkedOperatorCallsign, _sourceQso is null ? null : FirstNonBlank(_sourceQso.WorkedOperatorCallsign, _sourceQso.WorkedCallsign), value => working.WorkedOperatorCallsign = value, working.ClearWorkedOperatorCallsign, uppercase: true);
+            ApplyEditedOptionalString(WorkedOperatorCallsign, source is null ? null : FirstNonBlank(source.WorkedOperatorCallsign, source.WorkedCallsign), value => working.WorkedOperatorCallsign = value, working.ClearWorkedOperatorCallsign, uppercase: true);
         }
-        ApplyEditedOptionalString(WorkedOperatorName, _sourceQso?.WorkedOperatorName, value => working.WorkedOperatorName = value, working.ClearWorkedOperatorName);
-        ApplyEditedOptionalString(WorkedGrid, _sourceQso?.WorkedGrid, value => working.WorkedGrid = value, working.ClearWorkedGrid, uppercase: true);
-        ApplyEditedOptionalString(WorkedCountry, _sourceQso?.WorkedCountry, value => working.WorkedCountry = value, working.ClearWorkedCountry);
-        ApplyEditedOptionalString(WorkedState, _sourceQso?.WorkedState, value => working.WorkedState = value, working.ClearWorkedState);
-        ApplyEditedOptionalString(WorkedCounty, _sourceQso?.WorkedCounty, value => working.WorkedCounty = value, working.ClearWorkedCounty);
-        ApplyEditedOptionalString(WorkedIota, _sourceQso?.WorkedIota, value => working.WorkedIota = value, working.ClearWorkedIota, uppercase: true);
-        ApplyEditedOptionalString(WorkedContinent, _sourceQso?.WorkedContinent, value => working.WorkedContinent = value, working.ClearWorkedContinent, uppercase: true);
-        ApplyEditedOptionalString(WorkedArrlSection, _sourceQso?.WorkedArrlSection, value => working.WorkedArrlSection = value, working.ClearWorkedArrlSection, uppercase: true);
-        ApplyEditedOptionalString(Skcc, _sourceQso?.Skcc, value => working.Skcc = value, working.ClearSkcc, uppercase: true);
-        ApplyEditedOptionalString(QrzLogId, _sourceQso?.QrzLogid, value => working.QrzLogid = value, working.ClearQrzLogid);
-        ApplyEditedOptionalString(QrzBookId, _sourceQso?.QrzBookid, value => working.QrzBookid = value, working.ClearQrzBookid);
-        ApplyEditedOptionalString(ContestId, _sourceQso?.ContestId, value => working.ContestId = value, working.ClearContestId);
-        ApplyEditedOptionalString(SerialSent, _sourceQso?.SerialSent, value => working.SerialSent = value, working.ClearSerialSent);
-        ApplyEditedOptionalString(SerialReceived, _sourceQso?.SerialReceived, value => working.SerialReceived = value, working.ClearSerialReceived);
-        ApplyEditedOptionalString(ExchangeSent, _sourceQso?.ExchangeSent, value => working.ExchangeSent = value, working.ClearExchangeSent);
-        ApplyEditedOptionalString(ExchangeReceived, _sourceQso?.ExchangeReceived, value => working.ExchangeReceived = value, working.ClearExchangeReceived);
-        ApplyEditedOptionalString(PropMode, _sourceQso?.PropMode, value => working.PropMode = value, working.ClearPropMode, uppercase: true);
-        ApplyEditedOptionalString(SatName, _sourceQso?.SatName, value => working.SatName = value, working.ClearSatName, uppercase: true);
-        ApplyEditedOptionalString(SatMode, _sourceQso?.SatMode, value => working.SatMode = value, working.ClearSatMode, uppercase: true);
-        ApplyEditedOptionalString(Notes, _sourceQso?.Notes, value => working.Notes = value, working.ClearNotes);
-        ApplyEditedOptionalString(Comment, _sourceQso?.Comment, value => working.Comment = value, working.ClearComment);
-        ApplyEditedOptionalString(CwDecodeTranscript, _sourceQso?.CwDecodeTranscript, value => working.CwDecodeTranscript = value, working.ClearCwDecodeTranscript);
-        if (_sourceQso is not null && StringComparer.Ordinal.Equals(
+        ApplyEditedOptionalString(WorkedOperatorName, source?.WorkedOperatorName, value => working.WorkedOperatorName = value, working.ClearWorkedOperatorName);
+        ApplyEditedOptionalString(WorkedGrid, source?.WorkedGrid, value => working.WorkedGrid = value, working.ClearWorkedGrid, uppercase: true);
+        ApplyEditedOptionalString(WorkedCountry, source?.WorkedCountry, value => working.WorkedCountry = value, working.ClearWorkedCountry);
+        ApplyEditedOptionalString(WorkedState, source?.WorkedState, value => working.WorkedState = value, working.ClearWorkedState);
+        ApplyEditedOptionalString(WorkedCounty, source?.WorkedCounty, value => working.WorkedCounty = value, working.ClearWorkedCounty);
+        ApplyEditedOptionalString(WorkedIota, source?.WorkedIota, value => working.WorkedIota = value, working.ClearWorkedIota, uppercase: true);
+        ApplyEditedOptionalString(WorkedContinent, source?.WorkedContinent, value => working.WorkedContinent = value, working.ClearWorkedContinent, uppercase: true);
+        ApplyEditedOptionalString(WorkedArrlSection, source?.WorkedArrlSection, value => working.WorkedArrlSection = value, working.ClearWorkedArrlSection, uppercase: true);
+        ApplyEditedOptionalString(Skcc, source?.Skcc, value => working.Skcc = value, working.ClearSkcc, uppercase: true);
+        ApplyEditedOptionalString(QrzLogId, source?.QrzLogid, value => working.QrzLogid = value, working.ClearQrzLogid);
+        ApplyEditedOptionalString(QrzBookId, source?.QrzBookid, value => working.QrzBookid = value, working.ClearQrzBookid);
+        ApplyEditedOptionalString(ContestId, source?.ContestId, value => working.ContestId = value, working.ClearContestId);
+        ApplyEditedOptionalString(SerialSent, source?.SerialSent, value => working.SerialSent = value, working.ClearSerialSent);
+        ApplyEditedOptionalString(SerialReceived, source?.SerialReceived, value => working.SerialReceived = value, working.ClearSerialReceived);
+        ApplyEditedOptionalString(ExchangeSent, source?.ExchangeSent, value => working.ExchangeSent = value, working.ClearExchangeSent);
+        ApplyEditedOptionalString(ExchangeReceived, source?.ExchangeReceived, value => working.ExchangeReceived = value, working.ClearExchangeReceived);
+        ApplyEditedOptionalString(PropMode, source?.PropMode, value => working.PropMode = value, working.ClearPropMode, uppercase: true);
+        ApplyEditedOptionalString(SatName, source?.SatName, value => working.SatName = value, working.ClearSatName, uppercase: true);
+        ApplyEditedOptionalString(SatMode, source?.SatMode, value => working.SatMode = value, working.ClearSatMode, uppercase: true);
+        ApplyEditedOptionalString(Notes, source?.Notes, value => working.Notes = value, working.ClearNotes);
+        ApplyEditedOptionalString(Comment, source?.Comment, value => working.Comment = value, working.ClearComment);
+        ApplyEditedOptionalString(CwDecodeTranscript, source?.CwDecodeTranscript, value => working.CwDecodeTranscript = value, working.ClearCwDecodeTranscript);
+        if (source is not null && StringComparer.Ordinal.Equals(
             CwDecodeRxWpmText,
-            _sourceQso.HasCwDecodeRxWpm ? _sourceQso.CwDecodeRxWpm.ToString(CultureInfo.InvariantCulture) : string.Empty))
+            source.HasCwDecodeRxWpm ? source.CwDecodeRxWpm.ToString(CultureInfo.InvariantCulture) : string.Empty))
         {
             // Keep the original value when the displayed value is unchanged.
         }
@@ -1112,11 +1342,11 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return false;
         }
 
-        if (_sourceQso is null || !StringComparer.Ordinal.Equals(SelectedQslSentStatus, FormatQslStatus(_sourceQso.QslSentStatus)))
+        if (source is null || !StringComparer.Ordinal.Equals(SelectedQslSentStatus, FormatQslStatus(source.QslSentStatus)))
         {
             working.QslSentStatus = ParseQslStatus(SelectedQslSentStatus);
         }
-        if (_sourceQso is null || !StringComparer.Ordinal.Equals(SelectedQslReceivedStatus, FormatQslStatus(_sourceQso.QslReceivedStatus)))
+        if (source is null || !StringComparer.Ordinal.Equals(SelectedQslReceivedStatus, FormatQslStatus(source.QslReceivedStatus)))
         {
             working.QslReceivedStatus = ParseQslStatus(SelectedQslReceivedStatus);
         }
@@ -1209,45 +1439,32 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private bool TryApplyExtraFields(QsoRecord qso, out string? error)
     {
         error = null;
-        if (_sourceQso is not null
-            && string.Equals(ExtraFieldsText, FormatExtraFields(_sourceQso.ExtraFields), StringComparison.Ordinal))
+        var source = _sourceQso ?? _newQsoSeed;
+        if (source is not null
+            && ExtraFields.Count == source.ExtraFields.Count
+            && ExtraFields.Select(static field => field.Key).Distinct(StringComparer.Ordinal).Count() == ExtraFields.Count
+            && ExtraFields.All(field => source.ExtraFields.TryGetValue(field.Key, out var value)
+                && string.Equals(field.Value, value, StringComparison.Ordinal)))
         {
             return true;
+        }
+
+        var parsed = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var field in ExtraFields)
+        {
+            var key = field.Key;
+            if (!parsed.TryAdd(key, field.Value))
+            {
+                error = $"Extra field key '{key}' is duplicated.";
+                return false;
+            }
         }
 
         qso.ExtraFields.Clear();
-
-        if (string.IsNullOrWhiteSpace(ExtraFieldsText))
+        foreach (var field in parsed)
         {
-            return true;
+            qso.ExtraFields[field.Key] = field.Value;
         }
-
-        var lines = ExtraFieldsText.Replace("\r", string.Empty, StringComparison.Ordinal).Split('\n');
-        foreach (var rawLine in lines)
-        {
-            var line = rawLine.Trim();
-            if (line.Length == 0)
-            {
-                continue;
-            }
-
-            var separatorIndex = line.IndexOf('=', StringComparison.Ordinal);
-            if (separatorIndex <= 0)
-            {
-                error = $"Invalid extra field entry: {line}. Use KEY=value.";
-                return false;
-            }
-
-            var key = NormalizeToken(line[..separatorIndex], uppercase: true);
-            if (key.Length == 0)
-            {
-                error = $"Invalid extra field key: {line}.";
-                return false;
-            }
-
-            qso.ExtraFields[key] = line[(separatorIndex + 1)..].Trim();
-        }
-
         return true;
     }
 
@@ -1469,7 +1686,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         Action clearer,
         bool uppercase = false)
     {
-        if (_sourceQso is not null && StringComparer.Ordinal.Equals(value, original ?? string.Empty))
+        if ((_sourceQso is not null || _newQsoSeed is not null) && StringComparer.Ordinal.Equals(value, original ?? string.Empty))
         {
             return;
         }
@@ -1535,17 +1752,4 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         FirstNonBlank(record.FormattedName, string.Join(" ", new[] { record.FirstName, record.LastName }.Where(static part => !string.IsNullOrWhiteSpace(part))))
         ?? string.Empty;
 
-    private static string FormatExtraFields(MapField<string, string> extraFields)
-    {
-        if (extraFields.Count == 0)
-        {
-            return string.Empty;
-        }
-
-        return string.Join(
-            Environment.NewLine,
-            extraFields
-                .OrderBy(static pair => pair.Key, StringComparer.Ordinal)
-                .Select(static pair => $"{pair.Key}={pair.Value}"));
-    }
 }

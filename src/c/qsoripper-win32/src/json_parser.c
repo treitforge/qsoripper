@@ -268,6 +268,20 @@ char *json_get_object(const char *json, const char *key)
     return json_extract_object(value);
 }
 
+char *json_get_array(const char *json, const char *key)
+{
+    const char *value = find_value_start(json, key);
+    if (!value || *value != '[') return NULL;
+    const char *end = skip_container(value);
+    if (end <= value || *(end - 1) != ']') return NULL;
+    size_t length = (size_t)(end - value);
+    char *result = malloc(length + 1);
+    if (!result) return NULL;
+    memcpy(result, value, length);
+    result[length] = 0;
+    return result;
+}
+
 static const char *locate_value(const char *json, const char *key, size_t *out_len)
 {
     const char *p = find_value_start(json, key);

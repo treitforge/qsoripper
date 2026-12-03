@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "services/log_qso_once_disposition.proto";
+import "services/log_qso_once_qso_state.proto";
+import "services/log_qso_once_sync_state.proto";
+
+message LogQsoOnceResponse {
+  // The original assigned QSO ID, including when the record was purged.
+  // Empty when the disposition is REJECTED.
+  string local_id = 1;
+  LogQsoOnceDisposition disposition = 2;
+  LogQsoOnceQsoState qso_state = 3;
+  LogQsoOnceSyncState qrz_sync_state = 4;
+  LogQsoOnceSyncState lotw_sync_state = 5;
+  optional string qrz_logid = 6;
+  optional string qrz_sync_error = 7;
+  optional string lotw_sync_error = 8;
+}

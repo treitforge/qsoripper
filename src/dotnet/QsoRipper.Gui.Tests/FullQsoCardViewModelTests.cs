@@ -9,6 +9,600 @@ namespace QsoRipper.Gui.Tests;
 
 public sealed class FullQsoCardViewModelTests
 {
+    private const string FirstLoggedId = "9a8ec6aa-c36c-4e72-bd16-6a378508e7fa";
+    private const string DefaultLoggedId = "75165594-8624-4b87-bc0d-e7f679b870d4";
+
+    [Fact]
+    public void ImportedGridIndicatorTracksTheOriginalGrid()
+    {
+        var source = new QsoRecord { WorkedCallsign = "W1AW/8", WorkedGrid = "FN31", WorkedGridUnverified = true };
+        var card = FullQsoCardViewModel.ForEdit(new RecordingEngineClient(), source);
+        Assert.True(card.IsWorkedGridUnverified);
+        card.WorkedGrid = "EN80";
+        Assert.False(card.IsWorkedGridUnverified);
+        card.WorkedGrid = "FN31";
+        Assert.True(card.IsWorkedGridUnverified);
+    }
+
+    [Fact]
+    public async Task RejectedCardDraftSurvivesCloseAndIsRetiredOnlyAfterReplacementIsStaged()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "qsoripper-rejected-card-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var engine = new RecordingEngineClient { LogResponseOverride = new LogQsoOnceResponse { Disposition = LogQsoOnceDisposition.Rejected } };
+            var store = new PendingQsoOperations(engine, directory);
+            var logger = new QsoLoggerViewModel(engine, null, store) { Callsign = "K1TEST" };
+            var card = FullQsoCardViewModel.ForNew(engine, logger);
+            card.Comment = "original";
+            await card.SaveCommand.ExecuteAsync(null);
+            card.CloseCommand.Execute(null);
+
+            var recovered = new PendingQsoOperations(engine, directory);
+            var rejected = Assert.Single(recovered.Pending);
+            Assert.True(rejected.IsRejected);
+            Assert.Equal("original", rejected.Request.Qso.Comment);
+
+            var restored = FullQsoCardViewModel.ForRestoredNew(engine, new QsoLoggerViewModel(engine, null, recovered), rejected);
+            restored.Comment = "corrected";
+            engine.LogResponseOverride = null;
+            engine.LogException = new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test"));
+            await restored.SaveCommand.ExecuteAsync(null);
+
+            var pending = Assert.Single(new PendingQsoOperations(engine, directory).Pending);
+            Assert.False(pending.IsRejected);
+            Assert.Equal("corrected", pending.Request.Qso.Comment);
+            Assert.NotEqual(rejected.Request.OperationId, pending.Request.OperationId);
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RejectedRetryKeepsCardOpenAndAllowsCorrection()
+    {
+        var engine = new RecordingEngineClient
+        {
+            LogException = new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test")),
+        };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TEST" };
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.Single(logger.PendingQsos);
+        card.Comment = "corrected";
+        engine.LogException = null;
+        engine.LogResponseOverride = new LogQsoOnceResponse { Disposition = LogQsoOnceDisposition.Rejected };
+        await card.RetryPendingCreateCommand.ExecuteAsync(null);
+        Assert.True(Assert.Single(logger.PendingQsos).IsRejected);
+        Assert.False(card.IsEditingExisting);
+        Assert.Equal("corrected", card.Comment);
+        Assert.Contains("validation", card.StatusText, StringComparison.OrdinalIgnoreCase);
+
+        engine.LogResponseOverride = null;
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.Equal(3, engine.LogCalls);
+        Assert.Equal("corrected", engine.LastLogRequest!.Qso.Comment);
+    }
+    [Theory]
+    [InlineData("")]
+    [InlineData("different-qso")]
+    public async Task InvalidResolvedRecordIdentityKeepsCardDraft(string returnedId)
+    {
+        var original = new QsoRecord
+        {
+            LocalId = "qso-1",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            Comment = "original",
+        };
+        var current = original.Clone();
+        current.Comment = "remote";
+        var group = new QsoMergeConflictGroup { FieldPaths = { "comment" } };
+        var returned = original.Clone();
+        returned.LocalId = returnedId;
+        var engine = new RecordingEngineClient
+        {
+            Conflict = new QsoMergeConflict { CurrentQso = current, Groups = { group } },
+            ResolveResponse = new MergeQsoUpdateResponse { Qso = returned },
+        };
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.Comment = "my edit";
+        card.ConflictPresenter = (_, _, _) => Task.FromResult<QsoConflictResolutionResult?>(
+            new QsoConflictResolutionResult(current.Clone(),
+                [new QsoMergeResolution { Group = group.Clone(), Choice = QsoMergeChoice.Draft }]));
+        var closed = false;
+        card.CloseRequested += (_, _) => closed = true;
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.False(closed);
+        Assert.Equal("my edit", card.Comment);
+        Assert.Equal("qso-1", card.LocalId);
+        Assert.Null(card.LastCommittedQso);
+        Assert.NotEmpty(card.StatusText);
+    }
+    [Fact]
+    public async Task ExistingCardSendsOriginalQsoToProtectedUpdate()
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "qso-1",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Comment = "original",
+        };
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.Comment = "my edit";
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal(original, engine.LastMergeBase);
+        Assert.Equal("my edit", engine.LastUpdatedQso?.Comment);
+    }
+
+    [Theory]
+    [InlineData(Grpc.Core.StatusCode.Aborted, "conflict")]
+    [InlineData(Grpc.Core.StatusCode.Unimplemented, "does not support")]
+    public async Task ProtectedUpdateFailureKeepsCardAndDraft(Grpc.Core.StatusCode status, string message)
+    {
+        var engine = new RecordingEngineClient { MergeException = new Grpc.Core.RpcException(new Grpc.Core.Status(status, "failure")) };
+        var original = new QsoRecord
+        {
+            LocalId = "qso-1",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        var closed = false;
+        card.CloseRequested += (_, _) => closed = true;
+        card.Comment = "keep this draft";
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.False(closed);
+        Assert.Equal("keep this draft", card.Comment);
+        Assert.Contains(message, card.StatusText, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, engine.LegacyUpdateCalls);
+    }
+
+    [Fact]
+    public async Task ConflictChoiceRetriesAgainstExactlyThePresentedSnapshot()
+    {
+        var original = new QsoRecord
+        {
+            LocalId = "qso-1",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Comment = "old",
+        };
+        var current = original.Clone();
+        current.Comment = "remote";
+        var group = new QsoMergeConflictGroup { FieldPaths = { "comment" } };
+        var conflict = new QsoMergeConflict { CurrentQso = current, Groups = { group } };
+        var engine = new RecordingEngineClient { Conflict = conflict };
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.Comment = "local";
+        card.ConflictPresenter = (seenBase, seenDraft, seenConflict) =>
+        {
+            Assert.Equal(original, seenBase);
+            Assert.Equal("local", seenDraft.Comment);
+            Assert.Equal(current, seenConflict.CurrentQso);
+            return Task.FromResult<QsoConflictResolutionResult?>(new QsoConflictResolutionResult(
+                current.Clone(), [new QsoMergeResolution { Group = group.Clone(), Choice = QsoMergeChoice.Draft }]));
+        };
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal(original, engine.LastResolveBase);
+        Assert.Equal("local", engine.LastResolveDraft?.Comment);
+        Assert.Equal(current, engine.LastResolveCurrent);
+        Assert.Equal(QsoMergeChoice.Draft, Assert.Single(engine.LastResolutions).Choice);
+        Assert.Equal(0, engine.LegacyUpdateCalls);
+    }
+
+    [Fact]
+    public async Task StaleConflictChoiceDoesNotRetryOrDiscardDraft()
+    {
+        var original = new QsoRecord
+        {
+            LocalId = "qso-1",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        var current = original.Clone();
+        current.Comment = "remote";
+        var group = new QsoMergeConflictGroup { FieldPaths = { "comment" } };
+        var conflict = new QsoMergeConflict { CurrentQso = current, Groups = { group } };
+        var engine = new RecordingEngineClient
+        {
+            Conflict = conflict,
+            ResolveResponse = new MergeQsoUpdateResponse { Conflict = new QsoMergeConflict { CurrentQso = current.Clone() } },
+        };
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        var presentations = 0;
+        card.Comment = "local";
+        card.ConflictPresenter = (_, _, _) =>
+        {
+            presentations++;
+            return Task.FromResult<QsoConflictResolutionResult?>(new QsoConflictResolutionResult(
+                current.Clone(), [new QsoMergeResolution { Group = group.Clone(), Choice = QsoMergeChoice.Current }]));
+        };
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal(1, presentations);
+        Assert.Equal(1, engine.ResolveCalls);
+        Assert.Equal("local", card.Comment);
+        Assert.Contains("changed while resolving", card.StatusText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task CancelingConflictPreservesDraftWithoutRetry()
+    {
+        var original = new QsoRecord
+        {
+            LocalId = "qso-1",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        var group = new QsoMergeConflictGroup { FieldPaths = { "comment" } };
+        var engine = new RecordingEngineClient { Conflict = new QsoMergeConflict { CurrentQso = original.Clone(), Groups = { group } } };
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        var closed = false;
+        card.CloseRequested += (_, _) => closed = true;
+        card.Comment = "my draft";
+        card.ConflictPresenter = (_, _, _) => Task.FromResult<QsoConflictResolutionResult?>(null);
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.False(closed);
+        Assert.Equal("my draft", card.Comment);
+        Assert.Equal(0, engine.ResolveCalls);
+        Assert.Contains("conflict", card.StatusText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task LaterFullCardEditsRemainOpenAndRebaseAfterSave()
+    {
+        var engine = new RecordingEngineClient { PendingMerge = new TaskCompletionSource<MergeQsoUpdateResponse>() };
+        var original = new QsoRecord
+        {
+            LocalId = "qso-1",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Cw,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Comment = "original",
+        };
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        var closed = false;
+        card.CloseRequested += (_, _) => closed = true;
+        card.Comment = "first edit";
+        var pending = card.SaveCommand.ExecuteAsync(null);
+        var submitted = engine.LastUpdatedQso!.Clone();
+        card.Comment = "original";
+        var stored = submitted.Clone();
+        stored.WorkedGrid = "FN31";
+        engine.PendingMerge.SetResult(new MergeQsoUpdateResponse { Qso = stored });
+
+        await pending;
+
+        Assert.False(closed);
+        Assert.Equal("original", card.Comment);
+        Assert.Equal("FN31", card.LastCommittedQso?.WorkedGrid);
+        engine.PendingMerge = null;
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.Equal("first edit", engine.LastMergeBase?.Comment);
+        Assert.False(engine.LastMergeBase?.HasWorkedGrid);
+        Assert.Equal("original", engine.LastUpdatedQso?.Comment);
+        Assert.False(engine.LastUpdatedQso?.HasWorkedGrid);
+    }
+
+    [Fact]
+    public async Task LaterNewContactRemainsOpenWhenEarlierSaveCompletes()
+    {
+        var engine = new RecordingEngineClient { PendingLog = new TaskCompletionSource<LogQsoOnceResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+        var closed = false;
+        card.CloseRequested += (_, _) => closed = true;
+        var pending = card.SaveCommand.ExecuteAsync(null);
+        card.WorkedCallsign = "K2NEXT";
+        card.Comment = "new draft";
+        engine.PendingLog.SetResult(new LogQsoOnceResponse { LocalId = FirstLoggedId, Disposition = LogQsoOnceDisposition.Inserted, QsoState = LogQsoOnceQsoState.Active, QrzSyncState = LogQsoOnceSyncState.NotRequested, LotwSyncState = LogQsoOnceSyncState.NotRequested });
+
+        await pending;
+
+        Assert.False(closed);
+        Assert.Equal("K2NEXT", card.WorkedCallsign);
+        Assert.Equal("new draft", card.Comment);
+        Assert.True(card.IsEditingExisting);
+        Assert.Equal(FirstLoggedId, card.LocalId);
+        engine.PendingLog = null;
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.Equal("K1FIRST", engine.LastMergeBase?.WorkedCallsign);
+        Assert.Equal("K2NEXT", engine.LastUpdatedQso?.WorkedCallsign);
+    }
+
+    [Fact]
+    public async Task UnknownCreateRetriesFrozenOperationAndPreservesLaterEdits()
+    {
+        var engine = new RecordingEngineClient
+        {
+            LogException = new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.DeadlineExceeded, "timeout")),
+        };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.Contains("UNKNOWN", card.StatusText, StringComparison.Ordinal);
+        var operation = Assert.Single(logger.PendingOperations.Pending);
+        var request = engine.LastLogRequest!.Clone();
+        card.Comment = "later edit";
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.Equal(1, engine.LogCalls);
+
+        engine.LogException = null;
+        await logger.PendingOperations.RetryAsync(operation);
+
+        Assert.Equal(request, engine.LastLogRequest);
+        Assert.True(card.IsEditingExisting);
+        Assert.Equal("later edit", card.Comment);
+        Assert.Empty(logger.PendingOperations.Pending);
+    }
+
+    [Fact]
+    public async Task PendingCardBlocksReopenedCardAndRetriesWithoutLosingEdits()
+    {
+        var engine = new RecordingEngineClient
+        {
+            LogException = new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test")),
+        };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+        await card.SaveCommand.ExecuteAsync(null);
+        var reopened = FullQsoCardViewModel.ForNew(engine, logger);
+        await reopened.SaveCommand.ExecuteAsync(null);
+        Assert.Equal(1, engine.LogCalls);
+        Assert.Contains("pending", reopened.StatusText, StringComparison.OrdinalIgnoreCase);
+
+        card.Comment = "newer edit";
+        engine.LogException = null;
+        await card.RetryPendingCreateCommand.ExecuteAsync(null);
+        Assert.Equal(2, engine.LogCalls);
+        Assert.True(card.IsEditingExisting);
+        Assert.Equal("newer edit", card.Comment);
+        Assert.Empty(logger.PendingQsos);
+    }
+
+    [Theory]
+    [InlineData(LogQsoOnceQsoState.Deleted)]
+    [InlineData(LogQsoOnceQsoState.Purged)]
+    public async Task NonActiveCreateCannotBeSubmittedAgain(LogQsoOnceQsoState state)
+    {
+        var engine = new RecordingEngineClient { CreateState = state };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+
+        await card.SaveCommand.ExecuteAsync(null);
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal(1, engine.LogCalls);
+        Assert.False(card.IsEditingExisting);
+        Assert.Equal("K1FIRST", logger.Callsign);
+    }
+
+    [Fact]
+    public async Task SavingCardDoesNotClearNewerLoggerDraft()
+    {
+        var engine = new RecordingEngineClient { PendingLog = new TaskCompletionSource<LogQsoOnceResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+        var pending = card.SaveCommand.ExecuteAsync(null);
+        logger.Callsign = "K2NEXT";
+        engine.PendingLog.SetResult(new LogQsoOnceResponse { LocalId = FirstLoggedId, Disposition = LogQsoOnceDisposition.Inserted, QsoState = LogQsoOnceQsoState.Active, QrzSyncState = LogQsoOnceSyncState.NotRequested, LotwSyncState = LogQsoOnceSyncState.NotRequested });
+
+        await pending;
+
+        Assert.Equal("K2NEXT", logger.Callsign);
+    }
+
+    [Fact]
+    public async Task LookupFailureDoesNotExposeProviderDetails()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["W1AW"] = new LookupResponse
+        {
+            Result = new LookupResult { State = LookupState.Error, ErrorMessage = "sensitive provider detail" },
+        };
+        var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "W1AW" });
+
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+
+        Assert.Equal("Lookup error", card.LookupStatusText);
+    }
+
+    [Fact]
+    public async Task EditingOneExtraFieldPreservesOtherMultilineValues()
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "multiline",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        original.ExtraFields["APP_A"] = "  café\r\nOTHER=value  ";
+        original.ExtraFields["APP_B"] = "before";
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.ExtraFields.Single(field => field.Key == "APP_B").Value = "after";
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastUpdatedQso);
+        Assert.Equal("  café\r\nOTHER=value  ", engine.LastUpdatedQso.ExtraFields["APP_A"]);
+        Assert.Equal("after", engine.LastUpdatedQso.ExtraFields["APP_B"]);
+        Assert.Equal(2, engine.LastUpdatedQso.ExtraFields.Count);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("INVALID KEY")]
+    [InlineData("BAD=KEY")]
+    [InlineData("BAD\nKEY")]
+    public async Task EditingAnotherFieldPreservesArbitraryKeys(string key)
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "invalid-key",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        original.ExtraFields[key] = "keep\nthis";
+        original.ExtraFields["OTHER"] = "before";
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.ExtraFields.Single(field => field.Key == "OTHER").Value = "after";
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastUpdatedQso);
+        Assert.Equal("keep\nthis", engine.LastUpdatedQso.ExtraFields[key]);
+        Assert.Equal("after", engine.LastUpdatedQso.ExtraFields["OTHER"]);
+    }
+
+    [Fact]
+    public async Task DuplicateExtraFieldKeysAreRejectedWithoutLosingDraft()
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "duplicate-key",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        original.ExtraFields["APP_A"] = "one";
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.AddExtraFieldCommand.Execute(null);
+        card.ExtraFields[1].Key = "APP_A";
+        card.ExtraFields[1].Value = "two";
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Null(engine.LastUpdatedQso);
+        Assert.Contains("duplicated", card.StatusText, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(2, card.ExtraFields.Count);
+    }
+
+    [Fact]
+    public async Task ExtraFieldKeysAreCaseSensitive()
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "case-sensitive-keys",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        original.ExtraFields["APP_A"] = "one";
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.AddExtraFieldCommand.Execute(null);
+        card.ExtraFields[1].Key = "app_a";
+        card.ExtraFields[1].Value = "two";
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastUpdatedQso);
+        Assert.Equal("one", engine.LastUpdatedQso.ExtraFields["APP_A"]);
+        Assert.Equal("two", engine.LastUpdatedQso.ExtraFields["app_a"]);
+    }
+
+    [Fact]
+    public async Task ReplacingOneKeyWithDuplicateCannotDiscardTheEdit()
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "duplicate-existing",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        original.ExtraFields["APP_A"] = "same";
+        original.ExtraFields["APP_B"] = "same";
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.ExtraFields[1].Key = "APP_A";
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Null(engine.LastUpdatedQso);
+        Assert.Contains("duplicated", card.StatusText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task RemovingExtraFieldDoesNotChangeOtherValues()
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "remove-extra",
+            WorkedCallsign = "K1TEST",
+            StationCallsign = "N0CALL",
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        original.ExtraFields["APP_A"] = "  keep\r\nline=2  ";
+        original.ExtraFields["APP_B"] = "remove";
+        var card = FullQsoCardViewModel.ForEdit(engine, original);
+        card.ExtraFields.Single(field => field.Key == "APP_B").RemoveCommand.Execute(null);
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.NotNull(engine.LastUpdatedQso);
+        Assert.Single(engine.LastUpdatedQso.ExtraFields);
+        Assert.Equal("  keep\r\nline=2  ", engine.LastUpdatedQso.ExtraFields["APP_A"]);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -293,6 +887,22 @@ public sealed class FullQsoCardViewModelTests
     }
 
     [Fact]
+    public async Task ExplicitEndTimeIsUsedWhenLoggerTimerIsRunning()
+    {
+        var engine = new RecordingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TEST" };
+        logger.AcknowledgeQsoStartCommand.Execute(null);
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+        card.UtcStartText = "2026-07-11 02:24:00";
+        card.UtcEndText = "2026-07-11 02:30:00";
+
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal(new DateTimeOffset(2026, 7, 11, 2, 30, 0, TimeSpan.Zero),
+            engine.LastLoggedQso!.UtcEndTimestamp.ToDateTimeOffset());
+    }
+
+    [Fact]
     public async Task SaveCommandLogsNewQsoFromLoggerSeed()
     {
         var engine = new RecordingEngineClient();
@@ -322,7 +932,9 @@ public sealed class FullQsoCardViewModelTests
         card.SelectedMode = "CW";
         card.RstSent = "599";
         card.RstReceived = "579";
-        card.ExtraFieldsText = "MYFLAG=Y";
+        card.AddExtraFieldCommand.Execute(null);
+        card.ExtraFields[0].Key = "MYFLAG";
+        card.ExtraFields[0].Value = "Y";
 
         await card.SaveCommand.ExecuteAsync(null);
 
@@ -338,7 +950,7 @@ public sealed class FullQsoCardViewModelTests
         Assert.Equal("United States", qso.WorkedCountry);
         Assert.Equal("1D OR", qso.ExchangeSent);
         Assert.Equal("Y", qso.ExtraFields["MYFLAG"]);
-        Assert.Equal("logged-qso", card.LocalId);
+        Assert.Equal(DefaultLoggedId, card.LocalId);
         Assert.Equal(string.Empty, logger.Callsign);
         Assert.Equal("Logged KD9SU.", logger.LogStatusText);
     }
@@ -489,7 +1101,10 @@ public sealed class FullQsoCardViewModelTests
         card.QslSentDateText = "2026-04-19";
         card.Notes = string.Empty;
         card.Comment = "Updated";
-        card.ExtraFieldsText = "OLD=2\nNEW=3";
+        card.ExtraFields[0].Value = "2";
+        card.AddExtraFieldCommand.Execute(null);
+        card.ExtraFields[1].Key = "NEW";
+        card.ExtraFields[1].Value = "3";
 
         await card.SaveCommand.ExecuteAsync(null);
 
@@ -829,6 +1444,56 @@ public sealed class FullQsoCardViewModelTests
         public QsoRecord? LastLoggedQso { get; private set; }
 
         public QsoRecord? LastUpdatedQso { get; private set; }
+        public int LegacyUpdateCalls { get; private set; }
+        public QsoRecord? LastMergeBase { get; private set; }
+        public Grpc.Core.RpcException? MergeException { get; init; }
+        public TaskCompletionSource<MergeQsoUpdateResponse>? PendingMerge { get; set; }
+        public TaskCompletionSource<LogQsoOnceResponse>? PendingLog { get; set; }
+        public Grpc.Core.RpcException? LogException { get; set; }
+        public LogQsoOnceResponse? LogResponseOverride { get; set; }
+        public LogQsoOnceQsoState CreateState { get; init; } = LogQsoOnceQsoState.Active;
+        public LogQsoOnceRequest? LastLogRequest { get; private set; }
+        public int LogCalls { get; private set; }
+        public QsoMergeConflict? Conflict { get; init; }
+        public MergeQsoUpdateResponse? ResolveResponse { get; init; }
+        public QsoRecord? LastResolveBase { get; private set; }
+        public QsoRecord? LastResolveDraft { get; private set; }
+        public QsoRecord? LastResolveCurrent { get; private set; }
+        public List<QsoMergeResolution> LastResolutions { get; } = [];
+        public int ResolveCalls { get; private set; }
+
+        public Task<MergeQsoUpdateResponse> MergeQsoUpdateAsync(QsoRecord baseQso, QsoRecord qso, bool syncToQrz = false, CancellationToken ct = default)
+        {
+            LastMergeBase = baseQso.Clone();
+            LastUpdatedQso = qso.Clone();
+            if (MergeException is not null)
+            {
+                throw MergeException;
+            }
+            if (PendingMerge is not null)
+            {
+                return PendingMerge.Task;
+            }
+            if (Conflict is not null)
+            {
+                return Task.FromResult(new MergeQsoUpdateResponse { Conflict = Conflict.Clone() });
+            }
+            if (!UpdateResponse.Success)
+            {
+                throw new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.NotFound, UpdateResponse.Error));
+            }
+            return Task.FromResult(new MergeQsoUpdateResponse { Qso = qso.Clone() });
+        }
+
+        public Task<MergeQsoUpdateResponse> ResolveQsoUpdateAsync(QsoRecord baseQso, QsoRecord qso, QsoRecord currentQso, IReadOnlyList<QsoMergeResolution> resolutions, bool syncToQrz = false, CancellationToken ct = default)
+        {
+            ResolveCalls++;
+            LastResolveBase = baseQso.Clone();
+            LastResolveDraft = qso.Clone();
+            LastResolveCurrent = currentQso.Clone();
+            LastResolutions.AddRange(resolutions.Select(static resolution => resolution.Clone()));
+            return Task.FromResult(ResolveResponse?.Clone() ?? new MergeQsoUpdateResponse { Qso = qso.Clone() });
+        }
 
         public IReadOnlyList<QsoRecord> RecentQsos { get; init; } = [];
 
@@ -879,6 +1544,7 @@ public sealed class FullQsoCardViewModelTests
 
         public Task<UpdateQsoResponse> UpdateQsoAsync(QsoRecord qso, bool syncToQrz = false, CancellationToken ct = default)
         {
+            LegacyUpdateCalls++;
             LastUpdatedQso = qso.Clone();
             return Task.FromResult(UpdateResponse);
         }
@@ -911,8 +1577,22 @@ public sealed class FullQsoCardViewModelTests
 
         public Task<LogQsoResponse> LogQsoAsync(QsoRecord qso, bool syncToQrz = false, CancellationToken ct = default)
         {
-            LastLoggedQso = qso.Clone();
-            return Task.FromResult(new LogQsoResponse { LocalId = "logged-qso" });
+            throw new InvalidOperationException("Unsafe logging must not be used.");
+        }
+
+        public Task<GetLogbookIdentityResponse> GetLogbookIdentityAsync(CancellationToken ct = default) =>
+            Task.FromResult(new GetLogbookIdentityResponse { LogbookId = "test-logbook" });
+
+        public Task<LogQsoOnceResponse> LogQsoOnceAsync(LogQsoOnceRequest request, CancellationToken ct = default)
+        {
+            LogCalls++;
+            LastLogRequest = request.Clone();
+            LastLoggedQso = request.Qso.Clone();
+            if (LogException is not null)
+            {
+                throw LogException;
+            }
+            return PendingLog?.Task ?? Task.FromResult(LogResponseOverride?.Clone() ?? new LogQsoOnceResponse { LocalId = DefaultLoggedId, Disposition = LogQsoOnceDisposition.Inserted, QsoState = CreateState, QrzSyncState = LogQsoOnceSyncState.NotRequested, LotwSyncState = LogQsoOnceSyncState.NotRequested });
         }
 
         public Task<GetRigSnapshotResponse> GetRigSnapshotAsync(CancellationToken ct = default) =>

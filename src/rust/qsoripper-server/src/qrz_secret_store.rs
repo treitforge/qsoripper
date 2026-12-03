@@ -110,13 +110,11 @@ fn update_secret_service_schema(entry: &keyring_core::Entry) -> Result<(), Strin
         .map_err(|error| format!("Failed to set the platform credential store schema: {error}"))
 }
 
-#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct MemoryQrzSecretStore {
     values: std::sync::RwLock<std::collections::HashMap<&'static str, String>>,
 }
 
-#[cfg(test)]
 impl QrzSecretStore for MemoryQrzSecretStore {
     fn get(&self, secret: QrzSecret) -> Result<Option<String>, String> {
         let values = self
@@ -134,6 +132,18 @@ impl QrzSecretStore for MemoryQrzSecretStore {
         values.insert(secret.account(), value.to_string());
         Ok(())
     }
+}
+
+pub(crate) fn isolated_or_platform_store(isolated: bool) -> Arc<dyn QrzSecretStore> {
+    if isolated {
+        Arc::new(MemoryQrzSecretStore::default())
+    } else {
+        Arc::new(PlatformQrzSecretStore::new())
+    }
+}
+
+pub(crate) fn isolation_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
 }
 
 #[cfg(test)]
@@ -266,6 +276,31 @@ mod tests {
     #[test]
     fn construction_does_not_open_the_platform_store() {
         assert!(PlatformQrzSecretStore::new().store.get().is_none());
+    }
+
+    #[test]
+    fn isolated_stores_hold_only_their_own_values() {
+        let first = isolated_or_platform_store(true);
+        let second = isolated_or_platform_store(true);
+        assert_eq!(first.get(QrzSecret::LogbookApiKey).expect("read"), None);
+        first
+            .set(QrzSecret::LogbookApiKey, "fixture-key")
+            .expect("write");
+        assert_eq!(
+            first
+                .get(QrzSecret::LogbookApiKey)
+                .expect("read")
+                .as_deref(),
+            Some("fixture-key")
+        );
+        assert_eq!(second.get(QrzSecret::LogbookApiKey).expect("read"), None);
+    }
+
+    #[test]
+    fn isolation_requires_the_explicit_flag() {
+        assert!(isolation_requested(Some(std::ffi::OsStr::new("1"))));
+        assert!(!isolation_requested(None));
+        assert!(!isolation_requested(Some(std::ffi::OsStr::new("true"))));
     }
 
     #[cfg(target_os = "windows")]

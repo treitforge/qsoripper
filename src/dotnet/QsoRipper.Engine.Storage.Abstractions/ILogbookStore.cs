@@ -7,6 +7,67 @@ namespace QsoRipper.Engine.Storage;
 /// </summary>
 public interface ILogbookStore
 {
+    /// <summary>Gets the identity of this logbook.</summary>
+    ValueTask<string> GetLogbookIdentityAsync() => throw new NotSupportedException();
+
+    /// <summary>Gets the stored result for a create operation.</summary>
+    ValueTask<LogQsoOperation?> GetLogQsoOperationAsync(string operationId) => throw new NotSupportedException();
+
+    /// <summary>Checks for a pending or unknown create sync for a QSO and provider.</summary>
+    ValueTask<bool> HasUnresolvedCreateSyncAsync(string localId, CreateSyncProvider provider)
+        => throw new NotSupportedException();
+
+    /// <summary>Attempts to acquire the cross-engine upload guard for a QSO and provider.</summary>
+    ValueTask<IDisposable?> TryAcquireUploadGuardAsync(string localId, CreateSyncProvider provider)
+        => throw new NotSupportedException();
+
+    /// <summary>Gets all unresolved uploads, including pending create operations.</summary>
+    ValueTask<IReadOnlyList<UploadClaim>> ListUploadClaimsAsync() => throw new NotSupportedException();
+
+    /// <summary>Creates or validates a claim while the caller holds the upload guard.</summary>
+    ValueTask<UploadClaim?> BeginUploadClaimAsync(QsoRecord snapshot, CreateSyncProvider provider, string? createOperationId)
+        => throw new NotSupportedException();
+
+    /// <summary>Records an accepted upload and releases its claim in one transaction.</summary>
+    ValueTask CompleteUploadClaimAsync(UploadClaim claim, string? qrzLogid) => throw new NotSupportedException();
+
+    /// <summary>Resolves a claim and records the operator decision in one transaction.</summary>
+    ValueTask ResolveUploadClaimAsync(string expectedIdentity, UploadClaim claim, UploadClaimResolution resolution, string? qrzLogid)
+        => throw new NotSupportedException();
+
+    /// <summary>Records a remote deletion attempt while the caller holds the QRZ upload guard.</summary>
+    ValueTask<QsoRecord?> BeginQrzRemoteDeleteAsync(string localId, string expectedLogid)
+        => throw new NotSupportedException();
+
+    /// <summary>Finishes a confirmed remote deletion while the caller holds the QRZ upload guard.</summary>
+    ValueTask<QsoRecord?> CompleteQrzRemoteDeleteAsync(string localId, string expectedLogid)
+        => throw new NotSupportedException();
+
+    /// <summary>Purges a deleted QSO only if its complete record is unchanged.</summary>
+    ValueTask<bool> PurgeDeletedQsoIfUnchangedAsync(QsoRecord expected)
+        => throw new NotSupportedException();
+
+    /// <summary>Soft-deletes a QSO and derives the QRZ intent from its current state atomically.</summary>
+    ValueTask<QsoRecord?> SoftDeleteQsoWithRemoteIntentAsync(string localId, DateTimeOffset deletedAt, bool deleteFromQrz)
+        => throw new NotSupportedException();
+
+    /// <summary>Backfills or merges duplicate QRZ rows in one journal-aware storage operation.</summary>
+    ValueTask<bool> RepairDuplicateQrzGroupAsync(IReadOnlyList<QsoRecord> expected, QsoRecord mergedKeeper)
+        => throw new NotSupportedException();
+
+    /// <summary>Atomically inserts a QSO and its create operation, or returns an existing operation.</summary>
+    ValueTask<LogQsoOnceInsertResult> InsertLogQsoOnceAsync(
+        string expectedIdentity, string operationId, byte[] requestDigest, QsoRecord proposed,
+        int initialQrzState, int initialLotwState) => throw new NotSupportedException();
+
+    /// <summary>Atomically records a rejection or returns an existing operation.</summary>
+    ValueTask<LogQsoOperation> RejectLogQsoOnceAsync(
+        string expectedIdentity, string operationId, byte[] requestDigest) => throw new NotSupportedException();
+
+    /// <summary>Stores the result of requested synchronization.</summary>
+    ValueTask SetLogQsoOperationSyncAsync(string operationId, int qrzState, int lotwState, string? qrzLogid)
+        => throw new NotSupportedException();
+
     /// <summary>Inserts a new QSO record. Throws <see cref="StorageException"/> on duplicate LocalId.</summary>
     ValueTask InsertQsoAsync(QsoRecord qso);
 
@@ -15,11 +76,15 @@ public interface ILogbookStore
     ValueTask<bool> UpdateQsoAsync(QsoRecord qso);
 
     /// <summary>
-    /// Replaces a QSO only when its persisted protobuf payload still matches
+    /// Replaces a QSO only when its persisted record still matches
     /// <paramref name="expected"/>.
     /// </summary>
     /// <returns><c>true</c> when the unchanged row was replaced; otherwise <c>false</c>.</returns>
     ValueTask<bool> UpdateQsoIfUnchangedAsync(QsoRecord expected, QsoRecord replacement);
+
+    /// <summary>Applies a QRZ download only if the QSO is unchanged and has no unresolved QRZ upload.</summary>
+    ValueTask<bool> UpdateQsoFromQrzIfUnchangedAsync(QsoRecord expected, QsoRecord replacement)
+        => throw new NotSupportedException();
 
     /// <summary>
     /// Atomically records QRZ upload metadata without replacing operator-owned fields.

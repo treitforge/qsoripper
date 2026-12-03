@@ -8,10 +8,13 @@ namespace QsoRipper.Engine.Storage.Memory;
 /// Thread-safe via <see cref="Lock"/>. QSO records are cloned on read/write
 /// to prevent callers from mutating stored data.
 /// </summary>
-public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapshotStore
+public sealed partial class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapshotStore
 {
     private readonly Lock _lock = new();
     private readonly SortedDictionary<string, QsoRecord> _qsos = new(StringComparer.Ordinal);
+    private readonly string _logbookIdentity = Guid.NewGuid().ToString();
+    private readonly Dictionary<string, LogQsoOperation> _createOperations = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<string>> _createOperationsByLocalId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, LookupSnapshot> _lookupSnapshots = new(StringComparer.OrdinalIgnoreCase);
     private SyncMetadata _syncMetadata = new();
 
@@ -39,6 +42,7 @@ public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
             {
                 throw StorageException.Duplicate("QsoRecord", qso.LocalId);
             }
+            UpdateQrzLogidIndexCore(qso.LocalId, qso);
         }
 
         return default;
@@ -51,12 +55,13 @@ public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
 
         lock (_lock)
         {
-            if (!_qsos.ContainsKey(qso.LocalId))
+            if (!_qsos.ContainsKey(qso.LocalId) || _qrzDeleteAttempts.ContainsKey(qso.LocalId))
             {
                 return new ValueTask<bool>(false);
             }
 
             _qsos[qso.LocalId] = qso.Clone();
+            UpdateQrzLogidIndexCore(qso.LocalId, qso);
             return new ValueTask<bool>(true);
         }
     }
@@ -73,13 +78,38 @@ public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
 
         lock (_lock)
         {
-            if (!_qsos.TryGetValue(expected.LocalId, out var current) || !current.Equals(expected))
+            if (!_qsos.TryGetValue(expected.LocalId, out var current) || !QsoRecordEquality.AreEqual(current, expected) ||
+                _qrzDeleteAttempts.ContainsKey(expected.LocalId))
             {
                 return new ValueTask<bool>(false);
             }
 
             _qsos[expected.LocalId] = replacement.Clone();
+            UpdateQrzLogidIndexCore(expected.LocalId, replacement);
             return new ValueTask<bool>(true);
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<bool> UpdateQsoFromQrzIfUnchangedAsync(QsoRecord expected, QsoRecord replacement)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(replacement);
+        if (!string.Equals(expected.LocalId, replacement.LocalId, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Expected and replacement QSO IDs must match.", nameof(replacement));
+        }
+        lock (_lock)
+        {
+            if (!_qsos.TryGetValue(expected.LocalId, out var current) || !QsoRecordEquality.AreEqual(current, expected) ||
+                _uploadClaims.ContainsKey((expected.LocalId, CreateSyncProvider.Qrz)) || _qrzDeleteAttempts.ContainsKey(expected.LocalId))
+            {
+                return ValueTask.FromResult(false);
+            }
+            EnsureQrzLogidAvailableCore(expected.LocalId, CreateSyncProvider.Qrz, replacement.QrzLogid);
+            _qsos[expected.LocalId] = replacement.Clone();
+            UpdateQrzLogidIndexCore(expected.LocalId, replacement);
+            return ValueTask.FromResult(true);
         }
     }
 
@@ -94,7 +124,7 @@ public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
 
         lock (_lock)
         {
-            if (!_qsos.TryGetValue(localId.Trim(), out var stored))
+            if (!_qsos.TryGetValue(localId.Trim(), out var stored) || _qrzDeleteAttempts.ContainsKey(localId.Trim()))
             {
                 return new ValueTask<QsoRecord?>((QsoRecord?)null);
             }
@@ -103,7 +133,6 @@ public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
             stored.QrzLogid = qrzLogid;
             if (stored.DeletedAt is not null)
             {
-                stored.PendingRemoteDelete = true;
                 if (stored.SyncStatus != SyncStatus.Conflict)
                 {
                     stored.SyncStatus = SyncStatus.Modified;
@@ -118,6 +147,7 @@ public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
                 stored.SyncStatus = SyncStatus.Modified;
             }
 
+            UpdateQrzLogidIndexCore(stored.LocalId, stored);
             return new ValueTask<QsoRecord?>(stored.Clone());
         }
     }
@@ -129,6 +159,12 @@ public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
 
         lock (_lock)
         {
+            if (_uploadClaims.Keys.Any(key => key.Item1 == localId.Trim()) || _qrzDeleteAttempts.ContainsKey(localId.Trim()))
+            {
+                throw new InvalidOperationException("Resolve the QSO's pending uploads before deleting it.");
+            }
+            ScrubUploadAuditCore(localId.Trim());
+            UpdateQrzLogidIndexCore(localId.Trim(), null);
             return new ValueTask<bool>(_qsos.Remove(localId.Trim()));
         }
     }
@@ -144,28 +180,46 @@ public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
             {
                 return new ValueTask<bool>(false);
             }
+            if (_qrzDeleteAttempts.ContainsKey(localId.Trim()))
+            {
+                throw new InvalidOperationException("QRZ deletion status is unknown. Retry QRZ sync before changing this QSO.");
+            }
 
-            stored.DeletedAt = Timestamp.FromDateTimeOffset(deletedAt);
-            stored.PendingRemoteDelete = pendingRemoteDelete;
+            stored.DeletedAt ??= Timestamp.FromDateTimeOffset(deletedAt);
+            stored.PendingRemoteDelete |= pendingRemoteDelete;
             return new ValueTask<bool>(true);
         }
     }
 
     /// <inheritdoc />
-    public ValueTask<bool> RestoreQsoAsync(string localId)
+    public async ValueTask<bool> RestoreQsoAsync(string localId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(localId);
 
+        using var guard = await TryAcquireUploadGuardAsync(localId.Trim(), CreateSyncProvider.Qrz).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("QRZ sync is in progress. Wait before restoring this QSO.");
+
         lock (_lock)
         {
+            if (_qrzDeleteAttempts.ContainsKey(localId.Trim()))
+            {
+                throw new InvalidOperationException("QRZ deletion status is unknown. Retry QRZ sync before restoring this QSO.");
+            }
             if (!_qsos.TryGetValue(localId.Trim(), out var stored))
             {
-                return new ValueTask<bool>(false);
+                return false;
             }
 
+            var demote = stored.DeletedAt is not null && string.IsNullOrWhiteSpace(stored.QrzLogid) &&
+                stored.SyncStatus == SyncStatus.Synced;
             stored.DeletedAt = null;
             stored.PendingRemoteDelete = false;
-            return new ValueTask<bool>(true);
+            if (demote)
+            {
+                stored.SyncStatus = SyncStatus.LocalOnly;
+                stored.UpdatedAt = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
+            }
+            return true;
         }
     }
 
@@ -315,11 +369,18 @@ public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
                     continue;
                 }
 
+                if (_uploadClaims.Keys.Any(claim => claim.Item1 == key) || _qrzDeleteAttempts.ContainsKey(key))
+                {
+                    throw new InvalidOperationException("Resolve the QSO's pending uploads before purging it.");
+                }
+
                 toRemove.Add(key);
             }
 
             foreach (var key in toRemove)
             {
+                ScrubUploadAuditCore(key);
+                UpdateQrzLogidIndexCore(key, null);
                 _qsos.Remove(key);
             }
 
@@ -415,4 +476,154 @@ public sealed class MemoryStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
 
     private static DateTimeOffset ToOffset(Timestamp? ts)
         => ts is null ? DateTimeOffset.MinValue : ts.ToDateTimeOffset();
+    /// <inheritdoc />
+    public ValueTask<string> GetLogbookIdentityAsync() => ValueTask.FromResult(_logbookIdentity);
+
+    /// <inheritdoc />
+    public ValueTask<LogQsoOperation?> GetLogQsoOperationAsync(string operationId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        lock (_lock)
+        {
+            return ValueTask.FromResult(_createOperations.TryGetValue(operationId, out var operation)
+                ? GetOperationSnapshot(operation) : null);
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<LogQsoOnceInsertResult> InsertLogQsoOnceAsync(
+        string expectedIdentity, string operationId, byte[] requestDigest, QsoRecord proposed,
+        int initialQrzState, int initialLotwState)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedIdentity);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        ArgumentNullException.ThrowIfNull(requestDigest);
+        ArgumentNullException.ThrowIfNull(proposed);
+        ArgumentException.ThrowIfNullOrEmpty(proposed.LocalId);
+        lock (_lock)
+        {
+            if (!string.Equals(_logbookIdentity, expectedIdentity, StringComparison.Ordinal))
+            {
+                throw new LogbookIdentityMismatchException();
+            }
+            if (_createOperations.TryGetValue(operationId, out var operation))
+            {
+                if (!operation.RequestDigest.Span.SequenceEqual(requestDigest))
+                {
+                    throw new LogQsoOperationMismatchException();
+                }
+                return ValueTask.FromResult(new LogQsoOnceInsertResult(GetOperationSnapshot(operation), false));
+            }
+            if (!_qsos.TryAdd(proposed.LocalId, proposed.Clone()))
+            {
+                throw StorageException.Duplicate("QsoRecord", proposed.LocalId);
+            }
+            UpdateQrzLogidIndexCore(proposed.LocalId, proposed);
+            operation = new LogQsoOperation((byte[])requestDigest.Clone(), proposed.LocalId,
+                initialQrzState, initialLotwState, null, null);
+            _createOperations.Add(operationId, operation);
+            if (!_createOperationsByLocalId.TryGetValue(proposed.LocalId, out var operationIds))
+            {
+                operationIds = [];
+                _createOperationsByLocalId.Add(proposed.LocalId, operationIds);
+            }
+            operationIds.Add(operationId);
+            if (initialQrzState is 2 or 5)
+            {
+                InsertUploadClaimCore(proposed, CreateSyncProvider.Qrz, operationId, operationId);
+            }
+            if (initialLotwState is 2 or 5)
+            {
+                InsertUploadClaimCore(proposed, CreateSyncProvider.Lotw, operationId, operationId);
+            }
+            return ValueTask.FromResult(new LogQsoOnceInsertResult(GetOperationSnapshot(operation), true));
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<bool> HasUnresolvedCreateSyncAsync(string localId, CreateSyncProvider provider)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(localId);
+        if (provider is not (CreateSyncProvider.Qrz or CreateSyncProvider.Lotw))
+        {
+            throw new ArgumentOutOfRangeException(nameof(provider));
+        }
+        lock (_lock)
+        {
+            return ValueTask.FromResult(_createOperationsByLocalId.TryGetValue(localId, out var operationIds) &&
+                operationIds.Any(operationId =>
+                {
+                    var operation = _createOperations[operationId];
+                    return (provider == CreateSyncProvider.Qrz ? operation.QrzSyncState : operation.LotwSyncState) is 2 or 5;
+                }));
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<LogQsoOperation> RejectLogQsoOnceAsync(
+        string expectedIdentity, string operationId, byte[] requestDigest)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedIdentity);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        ArgumentNullException.ThrowIfNull(requestDigest);
+        lock (_lock)
+        {
+            if (!string.Equals(_logbookIdentity, expectedIdentity, StringComparison.Ordinal))
+            {
+                throw new LogbookIdentityMismatchException();
+            }
+            if (_createOperations.TryGetValue(operationId, out var operation))
+            {
+                if (!operation.RequestDigest.Span.SequenceEqual(requestDigest))
+                {
+                    throw new LogQsoOperationMismatchException();
+                }
+                return ValueTask.FromResult(GetOperationSnapshot(operation));
+            }
+            operation = new LogQsoOperation((byte[])requestDigest.Clone(), string.Empty, 0, 0, null, null);
+            _createOperations.Add(operationId, operation);
+            return ValueTask.FromResult(GetOperationSnapshot(operation));
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask SetLogQsoOperationSyncAsync(string operationId, int qrzState, int lotwState, string? qrzLogid)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        lock (_lock)
+        {
+            if (!_createOperations.TryGetValue(operationId, out var operation))
+            {
+                throw new KeyNotFoundException("The create operation was not found.");
+            }
+            _createOperations[operationId] = operation with
+            {
+                QrzSyncState = operation.QrzSyncState == 2 ? qrzState : operation.QrzSyncState,
+                LotwSyncState = operation.LotwSyncState == 2 ? lotwState : operation.LotwSyncState,
+                QrzLogid = null,
+            };
+            if (qrzState == 4 && operation.QrzSyncState == 2 &&
+                _uploadClaims.TryGetValue((operation.LocalId, CreateSyncProvider.Qrz), out var qrzClaim) && qrzClaim.Revision == operationId)
+            {
+                _uploadClaims.Remove((operation.LocalId, CreateSyncProvider.Qrz));
+                if (_qsos.TryGetValue(operation.LocalId, out var qso) && qso.DeletedAt is not null &&
+                    !UploadClaimMetadata.HasAnyQrzLogid(qso))
+                {
+                    qso.PendingRemoteDelete = false;
+                }
+            }
+            if (lotwState == 4 && operation.LotwSyncState == 2 &&
+                _uploadClaims.TryGetValue((operation.LocalId, CreateSyncProvider.Lotw), out var lotwClaim) && lotwClaim.Revision == operationId)
+            {
+                _uploadClaims.Remove((operation.LocalId, CreateSyncProvider.Lotw));
+            }
+        }
+        return default;
+    }
+
+    private LogQsoOperation GetOperationSnapshot(LogQsoOperation operation)
+    {
+        _qsos.TryGetValue(operation.LocalId, out var qso);
+        return operation with { RequestDigest = operation.RequestDigest.ToArray(), Qso = qso?.Clone() };
+    }
 }

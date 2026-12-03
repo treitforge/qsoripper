@@ -155,6 +155,23 @@ internal sealed partial class MainWindow : Window
             return;
         }
 
+        if (_viewModel.UploadReview is { } uploadReview)
+        {
+            if (e.Key == Key.Escape)
+            {
+                uploadReview.CloseCommand.Execute(null);
+                e.Handled = true;
+            }
+            else if (e.Key is >= Key.F1 and <= Key.F12
+                || e.KeyModifiers.HasFlag(KeyModifiers.Alt)
+                || (e.KeyModifiers.HasFlag(KeyModifiers.Control) && e.KeyModifiers.HasFlag(KeyModifiers.Shift) && e.Key == Key.A)
+                || (e.KeyModifiers.HasFlag(KeyModifiers.Control) && e.Key is Key.S or Key.F or Key.H or Key.L or Key.N or Key.Q or Key.R or Key.W or Key.Enter or Key.OemComma))
+            {
+                e.Handled = true;
+            }
+            return;
+        }
+
         // When an overlay is open, kill menu access-key tracking the moment
         // Alt/F10 goes down. Setting e.Handled alone is not enough: Avalonia's
         // AccessKeyHandler registers its listeners with handledEventsToo=true,
@@ -243,7 +260,8 @@ internal sealed partial class MainWindow : Window
     private bool IsAnyOverlayOpen()
     {
         return _viewModel is not null
-            && (_viewModel.IsFullQsoCardOpen
+            && (_viewModel.UploadReview is not null
+                || _viewModel.IsFullQsoCardOpen
                 || _viewModel.IsHelpOpen
                 || _viewModel.IsCallsignCardOpen
                 || _viewModel.IsInspectorOpen
@@ -303,6 +321,7 @@ internal sealed partial class MainWindow : Window
 
         if (_viewModel is not null)
         {
+            _viewModel.ConflictPresenter = null;
             _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
             _viewModel.RecentQsos.PropertyChanged -= OnRecentQsosPropertyChanged;
             _viewModel.SearchFocusRequested -= OnSearchFocusRequested;
@@ -325,6 +344,12 @@ internal sealed partial class MainWindow : Window
     protected override void OnKeyDown(KeyEventArgs e)
     {
         if (_viewModel is null || _viewModel.IsWizardOpen)
+        {
+            base.OnKeyDown(e);
+            return;
+        }
+
+        if (_viewModel.UploadReview is not null)
         {
             base.OnKeyDown(e);
             return;
@@ -738,6 +763,7 @@ internal sealed partial class MainWindow : Window
     {
         if (_viewModel is not null)
         {
+            _viewModel.ConflictPresenter = null;
             _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
             _viewModel.SearchFocusRequested -= OnSearchFocusRequested;
             _viewModel.GridFocusRequested -= OnGridFocusRequested;
@@ -750,6 +776,8 @@ internal sealed partial class MainWindow : Window
         _viewModel = DataContext as MainWindowViewModel;
         if (_viewModel is not null)
         {
+            _viewModel.ConflictPresenter = (original, draft, conflict) =>
+                QsoConflictResolutionWindow.ShowAsync(this, original, draft, conflict);
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
             _viewModel.RecentQsos.PropertyChanged += OnRecentQsosPropertyChanged;
             _viewModel.SearchFocusRequested += OnSearchFocusRequested;
@@ -1497,7 +1525,13 @@ internal sealed partial class MainWindow : Window
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(MainWindowViewModel.IsSortChooserOpen)
+        if (e.PropertyName == nameof(MainWindowViewModel.UploadReview) && _viewModel?.UploadReview is not null)
+        {
+            _appMenuBar?.Close();
+            Dispatcher.UIThread.Post(() =>
+                this.GetVisualDescendants().OfType<UploadReconciliationView>().LastOrDefault()?.FocusList(), DispatcherPriority.Loaded);
+        }
+        else if (e.PropertyName == nameof(MainWindowViewModel.IsSortChooserOpen)
             && _viewModel?.IsSortChooserOpen == true)
         {
             FocusFirstInPanel<Button>("SortChooserPanel");

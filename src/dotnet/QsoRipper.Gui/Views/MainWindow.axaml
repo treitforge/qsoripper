@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="using:QsoRipper.Gui.ViewModels"
+        xmlns:services="using:QsoRipper.Gui.Services"
         xmlns:v="using:QsoRipper.Gui.Views"
         xmlns:primitives="using:Avalonia.Controls.Primitives"
         xmlns:util="using:QsoRipper.Gui.Utilities"
@@ -188,6 +189,7 @@
       <MenuItem Header="_Tools">
         <MenuItem Header="Sync _Now" InputGesture="F6"
                   Command="{Binding SyncNowCommand}" />
+        <MenuItem Header="_Review Uploads..." Command="{Binding OpenUploadReviewCommand}" />
         <Separator />
         <MenuItem Header="Use _Rust Engine"
                   Command="{Binding SwitchToRustEngineCommand}" />
@@ -329,7 +331,7 @@
                 Background="{DynamicResource SystemControlBackgroundAltMediumLowBrush}"
                 BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
                 BorderThickness="0,0,0,2">
-          <Grid RowDefinitions="Auto,Auto" RowSpacing="2">
+          <Grid RowDefinitions="Auto,Auto,Auto" RowSpacing="2">
             <!-- Row 1: Input fields -->
             <Grid Grid.Row="0"
                   ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto"
@@ -477,6 +479,36 @@
               <TextBlock Text="{Binding Logger.LogStatusText}"
                          FontSize="11"
                          Foreground="#77DD77" />
+            </StackPanel>
+            <StackPanel Grid.Row="2"
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        IsVisible="{Binding Logger.PendingQsoText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+              <TextBlock Text="{Binding Logger.PendingQsoText}"
+                         FontSize="11"
+                         Foreground="#FFC66D"
+                         VerticalAlignment="Center" />
+              <ComboBox ItemsSource="{Binding Logger.PendingQsos}"
+                        SelectedItem="{Binding Logger.SelectedPendingQso, Mode=TwoWay}"
+                        MinWidth="145" MinHeight="24">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="services:PendingQsoOperation">
+                    <TextBlock Text="{Binding Label}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+              <Button Content="Retry pending QSO"
+                      Command="{Binding Logger.RetryPendingQsoCommand}"
+                      IsVisible="{Binding !Logger.IsSelectedRejected}"
+                      MinHeight="24" />
+              <Button Content="Restore rejected draft"
+                      Command="{Binding Logger.RestoreRejectedQsoCommand}"
+                      IsVisible="{Binding Logger.IsSelectedRejected}"
+                      MinHeight="24" />
+              <Button Content="{Binding Logger.DiscardRejectedButtonText}"
+                      Command="{Binding Logger.DiscardRejectedQsoCommand}"
+                      IsVisible="{Binding Logger.IsSelectedRejected}"
+                      MinHeight="24" />
             </StackPanel>
           </Grid>
         </Border>
@@ -707,7 +739,8 @@
                   <DataGridTextColumn Header="Station"
                                       Width="74"
                                       MinWidth="64"
-                                      Binding="{ReflectionBinding Station, Mode=TwoWay}"
+                                      Binding="{ReflectionBinding Station}"
+                                      IsReadOnly="True"
                                       SortMemberPath="Station" />
                   <DataGridTemplateColumn Header="Note"
                                           Width="*"
@@ -1202,6 +1235,16 @@
                     VerticalAlignment="Stretch">
               <v:FullQsoCardView HorizontalAlignment="Center"
                                  VerticalAlignment="Center" />
+            </Border>
+          </DataTemplate>
+        </ContentControl.DataTemplates>
+      </ContentControl>
+
+      <ContentControl Content="{Binding UploadReview}">
+        <ContentControl.DataTemplates>
+          <DataTemplate x:DataType="vm:UploadReconciliationViewModel">
+            <Border AutomationProperties.AutomationId="UploadReviewOverlay" Background="#80000000">
+              <v:UploadReconciliationView />
             </Border>
           </DataTemplate>
         </ContentControl.DataTemplates>

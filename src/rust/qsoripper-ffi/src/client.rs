@@ -24,10 +24,12 @@ use qsoripper_core::proto::qsoripper::domain::{
 };
 use qsoripper_core::proto::qsoripper::services::{
     logbook_service_client::LogbookServiceClient, lookup_service_client::LookupServiceClient,
-    rig_control_service_client::RigControlServiceClient,
+    merge_qso_update_response, rig_control_service_client::RigControlServiceClient,
     space_weather_service_client::SpaceWeatherServiceClient, DeleteQsoRequest,
-    GetCurrentSpaceWeatherRequest, GetQsoRequest, GetRigSnapshotRequest, ListQsosRequest,
-    LogQsoRequest, LookupRequest, UpdateQsoRequest,
+    GetCurrentSpaceWeatherRequest, GetLogbookIdentityRequest, GetQsoRequest, GetRigSnapshotRequest,
+    ListQsosRequest, ListUnresolvedUploadsRequest, LogQsoOnceRequest, LogQsoOnceResponse,
+    LogQsoRequest, LookupRequest, MergeQsoUpdateRequest, QsoMergeConflict, QsoMergeResolution,
+    ResolveUnresolvedUploadRequest, UnresolvedUpload, UpdateQsoRequest,
 };
 
 use crate::register_qso_list_allocation;
@@ -97,7 +99,194 @@ pub struct QsrClient {
     weather: SpaceWeatherServiceClient<Channel>,
 }
 
+/// An immutable snapshot captured when an operator starts an edit.
+pub struct QsrEditSession {
+    pub(crate) base: QsoRecord,
+}
+
+/// Captured conflict and the exact request that produced it.
+pub struct QsrMergeConflict {
+    pub(crate) details: QsoMergeConflict,
+    pub(crate) request: MergeQsoUpdateRequest,
+}
+
 impl QsrClient {
+    pub(crate) fn list_unresolved_uploads(
+        &self,
+    ) -> Result<(String, Vec<UnresolvedUpload>), String> {
+        let identity = self.logbook_identity()?;
+        if uuid::Uuid::parse_str(&identity).is_err() {
+            return Err("Invalid logbook identity.".into());
+        }
+        let mut logbook = self.logbook.clone();
+        let mut request = tonic::Request::new(ListUnresolvedUploadsRequest {
+            expected_logbook_id: identity.clone(),
+        });
+        request.set_timeout(std::time::Duration::from_secs(5));
+        let response = self
+            .runtime
+            .block_on(logbook.list_unresolved_uploads(request))
+            .map_err(|_| "Could not load unresolved uploads.".to_string())?
+            .into_inner();
+        if response.uploads.len() > 4096 {
+            return Err("Too many unresolved uploads to display.".into());
+        }
+        Ok((identity, response.uploads))
+    }
+
+    pub(crate) fn resolve_unresolved_upload(
+        &self,
+        request: ResolveUnresolvedUploadRequest,
+    ) -> Result<(), String> {
+        let mut logbook = self.logbook.clone();
+        let mut request = tonic::Request::new(request);
+        request.set_timeout(std::time::Duration::from_secs(5));
+        self.runtime
+            .block_on(logbook.resolve_unresolved_upload(request))
+            .map(|_| ())
+            .map_err(|_| "Could not resolve the upload. Refresh the list and try again.".into())
+    }
+
+    fn logbook_identity(&self) -> Result<String, String> {
+        let mut logbook = self.logbook.clone();
+        let mut request = tonic::Request::new(GetLogbookIdentityRequest {});
+        request.set_timeout(std::time::Duration::from_secs(5));
+        self.runtime
+            .block_on(logbook.get_logbook_identity(request))
+            .map(|response| response.into_inner().logbook_id)
+            .map_err(|_| "Could not verify the logbook identity. The QSO was not sent.".to_string())
+    }
+
+    fn send_pending_create(
+        &self,
+        request: LogQsoOnceRequest,
+    ) -> Result<LogQsoOnceResponse, tonic::Code> {
+        let mut logbook = self.logbook.clone();
+        let mut request = tonic::Request::new(request);
+        request.set_timeout(std::time::Duration::from_secs(5));
+        self.runtime
+            .block_on(logbook.log_qso_once(request))
+            .map(tonic::Response::into_inner)
+            .map_err(|status| status.code())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn log_once_structured(
+        &self,
+        req: &QsrLogQsoRequest,
+        out: &mut QsrLogQsoResult,
+        state: &mut i32,
+        operation_id: &mut [u8],
+        frequency_hz: u64,
+        reports: (&str, &str),
+        extra_fields: std::collections::HashMap<String, String>,
+    ) -> i32 {
+        let mut qso = match build_qso_record_inner(req, true, Some(frequency_hz)) {
+            Ok(qso) => qso,
+            Err(error) => {
+                set_error(error);
+                return -1;
+            }
+        };
+        qso.rst_sent = report_from_text(reports.0);
+        qso.rst_received = report_from_text(reports.1);
+        qso.extra_fields = extra_fields;
+        let identity = match self.logbook_identity() {
+            Ok(identity) => identity,
+            Err(error) => {
+                set_error(error);
+                return -1;
+            }
+        };
+        let request = LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: identity,
+            qso: Some(qso),
+            sync_to_qrz: false,
+            sync_to_lotw: false,
+        };
+        let Ok(dir) = crate::pending_create::operation_directory() else {
+            set_error("Could not locate the pending QSO directory. The QSO was not sent.");
+            return -1;
+        };
+        if crate::pending_create::persist(&dir, &request).is_err() {
+            set_error("Could not save the pending QSO. The QSO was not sent.");
+            return -1;
+        }
+        str_to_buf(&request.operation_id, operation_id);
+        self.finish_pending_create(request, out, state)
+    }
+
+    fn finish_pending_create(
+        &self,
+        request: LogQsoOnceRequest,
+        out: &mut QsrLogQsoResult,
+        state: &mut i32,
+    ) -> i32 {
+        if request.sync_to_qrz || request.sync_to_lotw {
+            set_error("This pending QSO requests remote sync and cannot be retried here.");
+            return -1;
+        }
+        match self.send_pending_create(request) {
+            Ok(response) => {
+                if valid_rejected_response(&response) {
+                    set_error("The QSO was rejected. Review pending QSOs to restore the draft or discard it.");
+                    return -3;
+                }
+                if !valid_create_response(&response) {
+                    set_error("The save result is unknown. Retry the saved operation.");
+                    return -2;
+                }
+                str_to_buf(&response.local_id, &mut out.local_id);
+                *state = response.qso_state;
+                0
+            }
+            Err(error) => {
+                if error == tonic::Code::InvalidArgument {
+                    set_error("The engine rejected this attempt. The save result is unknown; review pending QSOs.");
+                } else {
+                    set_error("The save result is unknown. Retry the saved operation.");
+                }
+                -2
+            }
+        }
+    }
+
+    pub(crate) fn retry_pending_create(
+        &self,
+        operation_id: &str,
+        out: &mut QsrLogQsoResult,
+        state: &mut i32,
+    ) -> i32 {
+        let Ok(dir) = crate::pending_create::operation_directory() else {
+            set_error("Could not locate pending QSOs.");
+            return -1;
+        };
+        let Ok(requests) = crate::pending_create::load(&dir) else {
+            set_error("Could not read pending QSOs.");
+            return -1;
+        };
+        let Some(request) = requests
+            .into_iter()
+            .find(|request| request.operation_id == operation_id)
+        else {
+            set_error("Pending QSO no longer exists.");
+            return -1;
+        };
+        match self.logbook_identity() {
+            Ok(identity) if identity == request.expected_logbook_id => {}
+            Ok(_) => {
+                set_error("The pending QSO belongs to a different logbook.");
+                return -1;
+            }
+            Err(error) => {
+                set_error(error);
+                return -1;
+            }
+        }
+        self.finish_pending_create(request, out, state)
+    }
+
     /// Connect to the engine at the given endpoint (e.g. `"http://127.0.0.1:50051"`).
     pub(crate) fn connect(endpoint: &str) -> Result<Box<Self>, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -170,6 +359,170 @@ impl QsrClient {
                 set_error(format!("LogQso failed: {}", e.message()));
                 -1
             }
+        }
+    }
+
+    pub(crate) fn log_qso_structured(
+        &self,
+        req: &QsrLogQsoRequest,
+        out: &mut QsrLogQsoResult,
+        frequency_hz: u64,
+        reports: (&str, &str),
+        extra_fields: std::collections::HashMap<String, String>,
+    ) -> i32 {
+        let mut qso = match build_qso_record_inner(req, true, Some(frequency_hz)) {
+            Ok(qso) => qso,
+            Err(error) => {
+                set_error(error);
+                return -1;
+            }
+        };
+        qso.rst_sent = report_from_text(reports.0);
+        qso.rst_received = report_from_text(reports.1);
+        qso.extra_fields = extra_fields;
+        let mut logbook = self.logbook.clone();
+        match self.runtime.block_on(logbook.log_qso(LogQsoRequest {
+            qso: Some(qso),
+            sync_to_qrz: false,
+            sync_to_lotw: false,
+        })) {
+            Ok(response) => {
+                str_to_buf(&response.into_inner().local_id, &mut out.local_id);
+                0
+            }
+            Err(error) => {
+                set_error(format!("LogQso failed: {}", error.message()));
+                -1
+            }
+        }
+    }
+
+    pub(crate) fn edit_open(
+        &self,
+        local_id: &str,
+        out: &mut QsrQsoDetail,
+    ) -> Result<QsrEditSession, String> {
+        let mut logbook = self.logbook.clone();
+        let response = self
+            .runtime
+            .block_on(logbook.get_qso(GetQsoRequest {
+                local_id: local_id.to_string(),
+            }))
+            .map_err(|error| format!("GetQso failed: {}", error.message()))?;
+        let base = response
+            .into_inner()
+            .qso
+            .ok_or_else(|| "QSO not found".to_string())?;
+        populate_qso_detail(&base, out);
+        Ok(QsrEditSession { base })
+    }
+
+    pub(crate) fn edit_save_structured(
+        &self,
+        session: &QsrEditSession,
+        req: &QsrUpdateQsoRequest,
+        frequency_hz: u64,
+        reports: (&str, &str, u32),
+        extra_fields: Option<std::collections::HashMap<String, String>>,
+    ) -> Result<Option<QsrMergeConflict>, String> {
+        if buf_to_str(&req.local_id) != session.base.local_id {
+            return Err("Edit session does not match the QSO".into());
+        }
+        let mut qso = build_qso_update_with_frequency_and_extra(
+            &req.qso,
+            session.base.clone(),
+            Some(frequency_hz),
+            true,
+        )?;
+        qso.rst_sent =
+            update_report_from_text(reports.0, session.base.rst_sent.clone(), reports.2 & 1 != 0);
+        qso.rst_received = update_report_from_text(
+            reports.1,
+            session.base.rst_received.clone(),
+            reports.2 & 2 != 0,
+        );
+        if let Some(extra_fields) = extra_fields {
+            qso.extra_fields = extra_fields;
+        }
+        self.send_merge(MergeQsoUpdateRequest {
+            base_qso: Some(session.base.clone()),
+            qso: Some(qso),
+            sync_to_qrz: false,
+            sync_to_lotw: false,
+            resolution_current: None,
+            resolutions: Vec::new(),
+        })
+    }
+
+    pub(crate) fn resolve_merge(
+        &self,
+        conflict: &QsrMergeConflict,
+        choices: &[u32],
+    ) -> Result<Option<QsrMergeConflict>, String> {
+        if choices.len() != conflict.details.groups.len()
+            || choices.iter().any(|choice| !matches!(choice, 1 | 2))
+        {
+            return Err("Choose a value for each conflict group.".into());
+        }
+        let mut request = conflict.request.clone();
+        request
+            .resolution_current
+            .clone_from(&conflict.details.current_qso);
+        request.resolutions = conflict
+            .details
+            .groups
+            .iter()
+            .cloned()
+            .zip(choices)
+            .map(|(group, choice)| QsoMergeResolution {
+                group: Some(group),
+                choice: i32::try_from(*choice).unwrap_or_default(),
+            })
+            .collect();
+        self.send_merge(request)
+    }
+
+    fn send_merge(
+        &self,
+        request: MergeQsoUpdateRequest,
+    ) -> Result<Option<QsrMergeConflict>, String> {
+        let mut logbook = self.logbook.clone();
+        match self
+            .runtime
+            .block_on(logbook.merge_qso_update(request.clone()))
+        {
+            Ok(response) => match response.into_inner().result {
+                Some(merge_qso_update_response::Result::Qso(qso)) => {
+                    if request
+                        .base_qso
+                        .as_ref()
+                        .is_some_and(|base| base.local_id == qso.local_id)
+                    {
+                        Ok(None)
+                    } else {
+                        Err("The engine returned an unexpected QSO. Check the record before retrying.".into())
+                    }
+                }
+                Some(merge_qso_update_response::Result::Conflict(details)) => {
+                    if details.groups.is_empty()
+                        || details
+                            .current_qso
+                            .as_ref()
+                            .zip(request.base_qso.as_ref())
+                            .is_none_or(|(current, base)| current.local_id != base.local_id)
+                    {
+                        return Err("The engine returned incomplete conflict details.".into());
+                    }
+                    Ok(Some(QsrMergeConflict { details, request }))
+                }
+                None => Err(
+                    "The engine returned no saved QSO. Check the record before retrying.".into(),
+                ),
+            },
+            Err(error) if error.code() == tonic::Code::Unimplemented => {
+                Err("This engine does not support protected QSO edits.".into())
+            }
+            Err(_) => Err("Failed to update QSO.".into()),
         }
     }
 
@@ -395,6 +748,107 @@ impl QsrClient {
     }
 }
 
+fn valid_create_response(response: &LogQsoOnceResponse) -> bool {
+    uuid::Uuid::parse_str(&response.local_id).is_ok_and(|id| !id.is_nil())
+        && (1..=3).contains(&response.qso_state)
+        && (1..=2).contains(&response.disposition)
+        && response.qrz_sync_state == 1
+        && response.lotw_sync_state == 1
+        && response.qrz_logid.is_none()
+        && response.qrz_sync_error.is_none()
+        && response.lotw_sync_error.is_none()
+}
+
+fn valid_rejected_response(response: &LogQsoOnceResponse) -> bool {
+    response.disposition == 3
+        && response.local_id.is_empty()
+        && response.qso_state == 0
+        && response.qrz_sync_state == 0
+        && response.lotw_sync_state == 0
+        && response.qrz_logid.is_none()
+        && response.qrz_sync_error.is_none()
+        && response.lotw_sync_error.is_none()
+}
+
+#[cfg(test)]
+mod create_response_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_response_never_resolves_a_pending_operation() {
+        let mut response = LogQsoOnceResponse::default();
+        assert!(!valid_create_response(&response));
+        response.local_id = uuid::Uuid::new_v4().to_string();
+        assert!(!valid_create_response(&response));
+        response.disposition = 1;
+        response.qrz_sync_state = 1;
+        response.lotw_sync_state = 1;
+        for state in 1..=3 {
+            response.qso_state = state;
+            assert!(valid_create_response(&response));
+        }
+        response.local_id = "bad".into();
+        assert!(!valid_create_response(&response));
+        response.local_id = uuid::Uuid::nil().to_string();
+        assert!(!valid_create_response(&response));
+        response.local_id = uuid::Uuid::new_v4().to_string();
+        response.qso_state = 99;
+        assert!(!valid_create_response(&response));
+        response.qso_state = 1;
+        response.qrz_sync_state = 0;
+        assert!(!valid_create_response(&response));
+        response.qrz_sync_state = 1;
+        response.lotw_sync_state = 5;
+        assert!(!valid_create_response(&response));
+        response.lotw_sync_state = 1;
+        response.qrz_sync_error = Some(String::new());
+        assert!(!valid_create_response(&response));
+    }
+
+    #[test]
+    fn failed_sync_cannot_apply_to_ffi_requests_without_remote_sync() {
+        let response = LogQsoOnceResponse {
+            local_id: uuid::Uuid::new_v4().to_string(),
+            disposition: 1,
+            qso_state: 1,
+            qrz_sync_state: 4,
+            lotw_sync_state: 1,
+            ..Default::default()
+        };
+        assert!(!valid_create_response(&response));
+    }
+
+    #[test]
+    fn rejected_response_requires_every_field_to_be_empty() {
+        let response = LogQsoOnceResponse {
+            disposition: 3,
+            ..LogQsoOnceResponse::default()
+        };
+        assert!(valid_rejected_response(&response));
+        let mut invalid = response.clone();
+        invalid.local_id = "id".into();
+        assert!(!valid_rejected_response(&invalid));
+        let mut invalid = response.clone();
+        invalid.qso_state = 1;
+        assert!(!valid_rejected_response(&invalid));
+        let mut invalid = response.clone();
+        invalid.qrz_sync_state = 1;
+        assert!(!valid_rejected_response(&invalid));
+        let mut invalid = response.clone();
+        invalid.lotw_sync_state = 1;
+        assert!(!valid_rejected_response(&invalid));
+        let mut invalid = response.clone();
+        invalid.qrz_logid = Some(String::new());
+        assert!(!valid_rejected_response(&invalid));
+        let mut invalid = response.clone();
+        invalid.qrz_sync_error = Some(String::new());
+        assert!(!valid_rejected_response(&invalid));
+        let mut invalid = response;
+        invalid.lotw_sync_error = Some(String::new());
+        assert!(!valid_rejected_response(&invalid));
+    }
+}
+
 // ── Conversion helpers ──────────────────────────────────────────────────
 
 #[allow(deprecated)]
@@ -408,11 +862,20 @@ fn build_qso_update_with_frequency(
     existing: QsoRecord,
     frequency_hz: Option<u64>,
 ) -> Result<QsoRecord, String> {
+    build_qso_update_with_frequency_and_extra(req, existing, frequency_hz, false)
+}
+
+fn build_qso_update_with_frequency_and_extra(
+    req: &QsrLogQsoRequest,
+    existing: QsoRecord,
+    frequency_hz: Option<u64>,
+    force_preserve_extra: bool,
+) -> Result<QsoRecord, String> {
     let old_frequency_hz = existing.frequency_hz;
     #[allow(deprecated)]
     let old_frequency_khz = existing.frequency_khz;
     let old_frequency = old_frequency_hz.or(old_frequency_khz.map(|khz| khz.saturating_mul(1000)));
-    let mut qso = build_qso_update_inner(req, existing, frequency_hz)?;
+    let mut qso = build_qso_update_inner(req, existing, frequency_hz, force_preserve_extra)?;
     if let Some(hz) = frequency_hz {
         if old_frequency == (hz != 0).then_some(hz) {
             qso.frequency_hz = old_frequency_hz;
@@ -429,17 +892,19 @@ fn build_qso_update_with_frequency(
 
 #[cfg(test)]
 fn build_qso_update(req: &QsrLogQsoRequest, existing: QsoRecord) -> Result<QsoRecord, String> {
-    build_qso_update_inner(req, existing, None)
+    build_qso_update_inner(req, existing, None, false)
 }
 
 fn build_qso_update_inner(
     req: &QsrLogQsoRequest,
     existing: QsoRecord,
     frequency_hz: Option<u64>,
+    force_preserve_extra: bool,
 ) -> Result<QsoRecord, String> {
     let mut detail = QsrQsoDetail::default();
     populate_qso_detail(&existing, &mut detail);
-    let preserve_extra = buf_to_str(&req.extra_fields) == buf_to_str(&detail.extra_fields);
+    let preserve_extra =
+        force_preserve_extra || buf_to_str(&req.extra_fields) == buf_to_str(&detail.extra_fields);
     let edited = build_qso_record_inner(req, preserve_extra, frequency_hz)?;
     let mut merged = apply_ffi_edit(existing.clone(), edited);
     macro_rules! preserve_unchanged {
@@ -1391,7 +1856,7 @@ fn populate_qso_optional_fields(qso: &QsoRecord, out: &mut QsrQsoDetail) {
 }
 
 /// Populate a `QsrQsoDetail` from a proto `QsoRecord`.
-fn populate_qso_detail(qso: &QsoRecord, out: &mut QsrQsoDetail) {
+pub(crate) fn populate_qso_detail(qso: &QsoRecord, out: &mut QsrQsoDetail) {
     *out = QsrQsoDetail::default();
 
     str_to_buf(&qso.worked_callsign, &mut out.callsign);

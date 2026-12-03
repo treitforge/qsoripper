@@ -65,6 +65,13 @@ internal sealed class QsoSoftDeletedException : InvalidOperationException
     public string LocalId { get; }
 }
 
+internal sealed class LogQsoOnceValidationException : Exception
+{
+    public LogQsoOnceValidationException() { }
+    public LogQsoOnceValidationException(string message) : base(message) { }
+    public LogQsoOnceValidationException(string message, Exception innerException) : base(message, innerException) { }
+}
+
 internal sealed class NoActiveStationProfileException : InvalidOperationException
 {
     public NoActiveStationProfileException()
@@ -103,6 +110,8 @@ internal sealed class QrzSyncUnavailableException : InvalidOperationException
 
 internal sealed partial class ManagedEngineState
 {
+    private readonly QsoUploadLocks _qrzUploadLocks = new();
+    private readonly QsoUploadLocks _lotwUploadLocks = new();
     private const string PersistenceStepDescription = "The managed .NET engine keeps its logbook in memory. No persistence input is required during setup.";
     private const string PersistenceStepDescriptionSqlite = "The managed .NET engine stores its logbook in a local SQLite database backed by shared setup.";
     private const string PersistenceStepLabel = "Storage";
@@ -647,12 +656,17 @@ internal sealed partial class ManagedEngineState
             qso.LotwSyncStatus = LotwSyncStatus.LocalOnly;
             qso.ClearQrzLogid();
             qso.ClearQrzBookid();
+            qso.DeletedAt = null;
+            qso.PendingRemoteDelete = false;
+            qso.WorkedGridUnverified = false;
             qso.CreatedAt = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
             qso.UpdatedAt = qso.CreatedAt.Clone();
 
             ApplyStationContextNoLock(qso);
             ManagedQsoParity.NormalizeQsoForPersistence(qso);
             ValidateQsoNoLock(qso);
+            ManagedQsoParity.ValidateClientReports(qso, null);
+            ManagedQsoParity.ValidateClientCoordinates(qso, null);
 
             var response = new LogQsoResponse
             {
@@ -661,14 +675,156 @@ internal sealed partial class ManagedEngineState
 
             Sync(_storage.Logbook.InsertQsoAsync(qso));
             ApplySyncFlagsNoLock(qso, request.SyncToQrz, response);
-            if (response.SyncSuccess)
-            {
-                Sync(_storage.Logbook.UpdateQrzSyncMetadataAsync(qso.LocalId, qso.UpdatedAt, qso.QrzLogid));
-            }
             ApplyLotwSyncFlagNoLock(qso, request.SyncToLotw, response);
 
             return response;
         }
+    }
+
+    public GetLogbookIdentityResponse GetLogbookIdentity() => new()
+    {
+        LogbookId = Sync(_storage.Logbook.GetLogbookIdentityAsync()),
+    };
+
+    public LogQsoOnceResponse LogQsoOnce(LogQsoOnceRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var operationId = NormalizeOperationUuid(request.OperationId, "operation_id");
+        var expectedIdentity = NormalizeOperationUuid(request.ExpectedLogbookId, "expected_logbook_id");
+        var input = request.Qso ?? throw new LogQsoOnceValidationException("qso is required.");
+        var digest = CanonicalQsoDigest.Compute(input, request.SyncToQrz, request.SyncToLotw);
+
+        lock (_gate)
+        {
+            if (!string.Equals(Sync(_storage.Logbook.GetLogbookIdentityAsync()), expectedIdentity, StringComparison.Ordinal))
+            {
+                throw new LogbookIdentityMismatchException();
+            }
+
+            // A committed request remains resolvable if the active station changes.
+            var existing = Sync(_storage.Logbook.GetLogQsoOperationAsync(operationId));
+            if (existing is not null)
+            {
+                if (!existing.RequestDigest.Span.SequenceEqual(digest))
+                {
+                    throw new LogQsoOperationMismatchException();
+                }
+                return BuildOnceResponse(existing, inserted: false);
+            }
+
+            var qso = input.Clone();
+            if (GetEffectiveActiveProfileNoLock() is null)
+            {
+                throw new NoActiveStationProfileException();
+            }
+            qso.LocalId = Guid.NewGuid().ToString();
+            qso.StationCallsign = string.Empty;
+            qso.StationSnapshot = null;
+            qso.SyncStatus = SyncStatus.LocalOnly;
+            qso.ClearLotwSent();
+            qso.ClearLotwReceived();
+            qso.LotwSentStatus = QslStatus.Unspecified;
+            qso.LotwReceivedStatus = QslStatus.Unspecified;
+            qso.LotwSentDate = null;
+            qso.LotwReceivedDate = null;
+            qso.LotwSyncStatus = LotwSyncStatus.LocalOnly;
+            qso.ClearQrzLogid();
+            qso.ClearQrzBookid();
+            qso.DeletedAt = null;
+            qso.PendingRemoteDelete = false;
+            qso.WorkedGridUnverified = false;
+            qso.CreatedAt = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
+            qso.UpdatedAt = qso.CreatedAt.Clone();
+            ApplyStationContextNoLock(qso);
+            ManagedQsoParity.NormalizeQsoForPersistence(qso);
+            try
+            {
+                ValidateQsoNoLock(qso);
+                ManagedQsoParity.ValidateClientReports(qso, null);
+                ManagedQsoParity.ValidateClientCoordinates(qso, null);
+            }
+            catch (InvalidOperationException)
+            {
+                var rejected = Sync(_storage.Logbook.RejectLogQsoOnceAsync(expectedIdentity, operationId, digest));
+                return BuildOnceResponse(rejected, inserted: false);
+            }
+
+            var qrzState = request.SyncToQrz ? LogQsoOnceSyncState.Pending : LogQsoOnceSyncState.NotRequested;
+            var lotwState = request.SyncToLotw ? LogQsoOnceSyncState.Pending : LogQsoOnceSyncState.NotRequested;
+            var result = Sync(_storage.Logbook.InsertLogQsoOnceAsync(expectedIdentity, operationId, digest, qso,
+                (int)qrzState, (int)lotwState));
+            if (!result.Inserted)
+            {
+                return BuildOnceResponse(result.Operation, inserted: false);
+            }
+
+            var sync = new LogQsoResponse();
+            if (request.SyncToQrz)
+            {
+                ApplySyncFlagsNoLock(qso, true, sync, createOperationId: operationId);
+                if (sync.SyncSuccess)
+                {
+                    qrzState = LogQsoOnceSyncState.Succeeded;
+                }
+                else
+                {
+                    // Without a key, the engine did not attempt a remote request.
+                    qrzState = _hasQrzLogbookApiKey ? LogQsoOnceSyncState.Unknown : LogQsoOnceSyncState.Failed;
+                }
+                Sync(_storage.Logbook.SetLogQsoOperationSyncAsync(operationId, (int)qrzState, (int)lotwState,
+                    null));
+            }
+            if (request.SyncToLotw)
+            {
+                var definitelyUnsent = ApplyLotwSyncFlagNoLock(qso, true, sync, createOperationId: operationId);
+                lotwState = sync.LotwSyncSuccess ? LogQsoOnceSyncState.Succeeded :
+                    definitelyUnsent ? LogQsoOnceSyncState.Failed : LogQsoOnceSyncState.Unknown;
+                Sync(_storage.Logbook.SetLogQsoOperationSyncAsync(operationId, (int)qrzState, (int)lotwState,
+                    null));
+            }
+            var stored = Sync(_storage.Logbook.GetLogQsoOperationAsync(operationId))
+                ?? throw new InvalidOperationException("Saved operation could not be found.");
+            var response = BuildOnceResponse(stored, inserted: true);
+            if (response.QrzSyncState == LogQsoOnceSyncState.Unknown && sync.HasSyncError &&
+                string.Equals(sync.SyncError, QrzSyncEngine.DuplicateReviewMessage, StringComparison.Ordinal))
+            {
+                response.QrzSyncError = QrzSyncEngine.DuplicateReviewMessage;
+            }
+            return response;
+        }
+    }
+
+    private static string NormalizeOperationUuid(string input, string field)
+    {
+        if (!Guid.TryParse(input, out var value) || value == Guid.Empty)
+        {
+            throw new LogQsoOnceValidationException($"{field} must be a non-nil UUID.");
+        }
+        return value.ToString("D");
+    }
+
+    private static LogQsoOnceResponse BuildOnceResponse(LogQsoOperation operation, bool inserted)
+    {
+        if (operation.LocalId.Length == 0)
+        {
+            return new LogQsoOnceResponse { Disposition = LogQsoOnceDisposition.Rejected };
+        }
+        var qrz = (LogQsoOnceSyncState)operation.QrzSyncState;
+        var lotw = (LogQsoOnceSyncState)operation.LotwSyncState;
+        var response = new LogQsoOnceResponse
+        {
+            LocalId = operation.LocalId,
+            Disposition = inserted ? LogQsoOnceDisposition.Inserted : LogQsoOnceDisposition.Replayed,
+            QsoState = operation.Qso is null ? LogQsoOnceQsoState.Purged :
+                operation.Qso.DeletedAt is null ? LogQsoOnceQsoState.Active : LogQsoOnceQsoState.Deleted,
+            QrzSyncState = qrz == LogQsoOnceSyncState.Pending ? LogQsoOnceSyncState.Unknown : qrz,
+            LotwSyncState = lotw == LogQsoOnceSyncState.Pending ? LogQsoOnceSyncState.Unknown : lotw,
+        };
+        if (operation.Qso is { HasQrzLogid: true })
+        {
+            response.QrzLogid = operation.Qso.QrzLogid;
+        }
+        return response;
     }
 
     public UpdateQsoResponse UpdateQso(UpdateQsoRequest request)
@@ -747,20 +903,114 @@ internal sealed partial class ManagedEngineState
                 : existing.SyncStatus;
 
             ManagedQsoParity.NormalizeQsoForPersistence(qso);
+            qso.WorkedGridUnverified = existing.WorkedGridUnverified
+                && qso.HasWorkedGrid == existing.HasWorkedGrid
+                && string.Equals(qso.WorkedGrid, existing.WorkedGrid, StringComparison.Ordinal);
             ValidateQsoNoLock(qso);
+            ManagedQsoParity.ValidateClientReports(qso, existing);
+            ManagedQsoParity.ValidateClientCoordinates(qso, existing);
             FinalizeQsoForWrite(qso, isNew: false);
 
             var response = new UpdateQsoResponse { Success = true };
-            Sync(_storage.Logbook.UpdateQsoAsync(qso));
-            ApplySyncFlagsNoLock(qso, request.SyncToQrz, response);
-            if (response.SyncSuccess)
+            if (!Sync(_storage.Logbook.UpdateQsoAsync(qso)))
             {
-                Sync(_storage.Logbook.UpdateQrzSyncMetadataAsync(qso.LocalId, qso.UpdatedAt, qso.QrzLogid));
+                throw new QsoSoftDeletedException(qso.LocalId);
             }
+            ApplySyncFlagsNoLock(qso, request.SyncToQrz, response);
             ApplyLotwSyncFlagNoLock(qso, request.SyncToLotw, response);
 
             return response;
         }
+    }
+
+    public MergeQsoUpdateResponse MergeQsoUpdate(MergeQsoUpdateRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var original = request.BaseQso ?? throw new ArgumentException("base_qso is required.");
+        var desired = request.Qso ?? throw new ArgumentException("qso is required.");
+        if (string.IsNullOrWhiteSpace(original.LocalId) ||
+            !string.Equals(original.LocalId, desired.LocalId, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("The original and edited QSO IDs must match.");
+        }
+        if (request.ResolutionCurrent is null && request.Resolutions.Count != 0)
+        {
+            throw new ArgumentException("Conflict choices require the displayed current QSO.");
+        }
+
+        lock (_gate)
+        {
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                var existing = Sync(_storage.Logbook.GetQsoAsync(original.LocalId));
+                if (existing is null)
+                {
+                    throw new KeyNotFoundException($"QSO '{original.LocalId}' was not found.");
+                }
+
+                if (existing.DeletedAt is not null)
+                {
+                    throw new QsoSoftDeletedException(original.LocalId);
+                }
+
+                var analysis = ManagedQsoMerge.Analyze(original, desired, existing);
+                if (request.ResolutionCurrent is not null && !QsoRecordEquality.AreEqual(request.ResolutionCurrent, existing))
+                {
+                    return MergeConflict(existing, analysis.Groups);
+                }
+                if (request.ResolutionCurrent is null && analysis.Groups.Count != 0)
+                {
+                    return MergeConflict(existing, analysis.Groups);
+                }
+                var qso = request.ResolutionCurrent is null
+                    ? analysis.Merged
+                    : ManagedQsoMerge.Resolve(analysis, desired, request.Resolutions);
+                qso.LotwSyncStatus = existing.LotwSyncStatus is LotwSyncStatus.Uploaded or LotwSyncStatus.Confirmed
+                    ? LotwSyncStatus.Modified : existing.LotwSyncStatus;
+                qso.SyncStatus = existing.SyncStatus == SyncStatus.Synced ? SyncStatus.Modified : existing.SyncStatus;
+                ManagedQsoParity.NormalizeQsoForPersistence(qso);
+                qso.WorkedGridUnverified = existing.WorkedGridUnverified
+                    && qso.HasWorkedGrid == existing.HasWorkedGrid
+                    && string.Equals(qso.WorkedGrid, existing.WorkedGrid, StringComparison.Ordinal);
+                ValidateQsoNoLock(qso);
+                ManagedQsoParity.ValidateClientReports(qso, existing);
+                ManagedQsoParity.ValidateClientCoordinates(qso, existing);
+                FinalizeQsoForWrite(qso, isNew: false);
+                if (!Sync(_storage.Logbook.UpdateQsoIfUnchangedAsync(existing, qso)))
+                {
+                    continue;
+                }
+
+                var sync = new UpdateQsoResponse { Success = true };
+                ApplySyncFlagsNoLock(qso, request.SyncToQrz, sync);
+                ApplyLotwSyncFlagNoLock(qso, request.SyncToLotw, sync);
+                var response = new MergeQsoUpdateResponse
+                {
+                    Qso = Sync(_storage.Logbook.GetQsoAsync(qso.LocalId)) ?? qso,
+                    SyncSuccess = sync.SyncSuccess,
+                    LotwSyncSuccess = sync.LotwSyncSuccess,
+                };
+                if (sync.HasSyncError)
+                {
+                    response.SyncError = sync.SyncError;
+                }
+
+                if (sync.HasLotwSyncError)
+                {
+                    response.LotwSyncError = sync.LotwSyncError;
+                }
+
+                return response;
+            }
+        }
+        throw new QsoMergeConflictException("The QSO changed repeatedly. Retry the update.");
+    }
+
+    private static MergeQsoUpdateResponse MergeConflict(QsoRecord current, IEnumerable<QsoMergeConflictGroup> groups)
+    {
+        var conflict = new QsoMergeConflict { CurrentQso = current.Clone() };
+        conflict.Groups.Add(groups);
+        return new MergeQsoUpdateResponse { Conflict = conflict };
     }
 
     public DeleteQsoOutcome DeleteQso(string localId, bool queueRemoteDelete)
@@ -770,22 +1020,15 @@ internal sealed partial class ManagedEngineState
         lock (_gate)
         {
             var trimmed = localId.Trim();
-            var existing = Sync(_storage.Logbook.GetQsoAsync(trimmed));
-            if (existing is null)
+            var afterDelete = Sync(_storage.Logbook.SoftDeleteQsoWithRemoteIntentAsync(trimmed, DateTimeOffset.UtcNow, queueRemoteDelete));
+            if (afterDelete is null)
             {
                 return new DeleteQsoOutcome(Found: false, RemoteDeleteQueued: false, MissingQrzLogid: false);
             }
-
-            var hasLogid = !string.IsNullOrWhiteSpace(existing.QrzLogid);
-            var pending = queueRemoteDelete && hasLogid;
-
-            // Idempotent: re-deleting an already soft-deleted row is a no-op
-            // success that may upgrade pending_remote_delete if asked.
-            Sync(_storage.Logbook.SoftDeleteQsoAsync(trimmed, DateTimeOffset.UtcNow, pending));
             return new DeleteQsoOutcome(
                 Found: true,
-                RemoteDeleteQueued: pending,
-                MissingQrzLogid: queueRemoteDelete && !hasLogid);
+                RemoteDeleteQueued: afterDelete.PendingRemoteDelete,
+                MissingQrzLogid: queueRemoteDelete && string.IsNullOrWhiteSpace(afterDelete.QrzLogid));
         }
     }
 
@@ -802,25 +1045,9 @@ internal sealed partial class ManagedEngineState
                 return new RestoreQsoOutcome(Found: false, Restored: null);
             }
 
-            // Track whether we need to demote sync_status post-restore so the
-            // next sync re-uploads a row that has no remote logid yet.
-            var demoteToLocalOnly = existing.DeletedAt is not null
-                && string.IsNullOrWhiteSpace(existing.QrzLogid)
-                && existing.SyncStatus == SyncStatus.Synced;
-
-            Sync(_storage.Logbook.RestoreQsoAsync(trimmed));
-
-            if (demoteToLocalOnly)
+            if (!Sync(_storage.Logbook.RestoreQsoAsync(trimmed)))
             {
-                var afterRestore = Sync(_storage.Logbook.GetQsoAsync(trimmed));
-                if (afterRestore is not null
-                    && string.IsNullOrWhiteSpace(afterRestore.QrzLogid)
-                    && afterRestore.SyncStatus == SyncStatus.Synced)
-                {
-                    afterRestore.SyncStatus = SyncStatus.LocalOnly;
-                    afterRestore.UpdatedAt = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
-                    Sync(_storage.Logbook.UpdateQsoAsync(afterRestore));
-                }
+                return new RestoreQsoOutcome(Found: false, Restored: null);
             }
 
             var restored = Sync(_storage.Logbook.GetQsoAsync(trimmed));
@@ -852,16 +1079,38 @@ internal sealed partial class ManagedEngineState
             .Where(qso => olderThan is null || qso.DeletedAt?.ToDateTimeOffset() <= olderThan)
             .ToArray();
 
-            var purgeIds = new List<string>(candidates.Length);
             var errors = new List<string>();
+            var unresolvedIds = Sync(_storage.Logbook.ListUploadClaimsAsync())
+                .Select(static claim => claim.LocalId).ToHashSet(StringComparer.Ordinal);
             var pushed = 0;
             var failed = 0;
+            var purgedCount = 0;
 
             foreach (var candidate in candidates)
             {
-                if (!candidate.PendingRemoteDelete || string.IsNullOrWhiteSpace(candidate.QrzLogid))
+                if (unresolvedIds.Contains(candidate.LocalId))
                 {
-                    purgeIds.Add(candidate.LocalId);
+                    failed++;
+                    errors.Add($"Resolve pending uploads for QSO '{candidate.LocalId}' before purging it.");
+                    continue;
+                }
+                if (!candidate.PendingRemoteDelete)
+                {
+                    if (Sync(_storage.Logbook.PurgeDeletedQsoIfUnchangedAsync(candidate)))
+                    {
+                        purgedCount++;
+                    }
+                    else
+                    {
+                        failed++;
+                        errors.Add($"QSO '{candidate.LocalId}' changed or needs review before purge.");
+                    }
+                    continue;
+                }
+                if (string.IsNullOrWhiteSpace(candidate.QrzLogid))
+                {
+                    failed++;
+                    errors.Add($"QSO '{candidate.LocalId}' needs a QRZ log ID before remote deletion.");
                     continue;
                 }
 
@@ -874,20 +1123,31 @@ internal sealed partial class ManagedEngineState
 
                 try
                 {
-                    Sync(_syncEngine.DeleteRemoteQsoAsync(candidate.QrzLogid));
+                    var completed = Sync(_syncEngine.DeleteRemoteQsoAsync(_storage.Logbook, candidate.LocalId, candidate.QrzLogid));
+                    if (completed is null)
+                    {
+                        failed++;
+                        errors.Add($"QSO '{candidate.LocalId}' changed before QRZ deletion.");
+                        continue;
+                    }
                     pushed++;
-                    purgeIds.Add(candidate.LocalId);
+                    if (Sync(_storage.Logbook.PurgeDeletedQsoIfUnchangedAsync(completed)))
+                    {
+                        purgedCount++;
+                    }
+                    else
+                    {
+                        failed++;
+                        errors.Add($"QSO '{candidate.LocalId}' changed before purge.");
+                    }
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     failed++;
-                    errors.Add($"QRZ delete failed for QSO '{candidate.LocalId}': {ex.Message}");
+                    errors.Add($"QRZ deletion for QSO '{candidate.LocalId}' failed or its status is unknown. Retry QRZ sync.");
                 }
             }
 
-            var purgedCount = purgeIds.Count == 0
-                ? 0
-                : Sync(_storage.Logbook.PurgeDeletedQsosAsync(purgeIds, olderThan));
             return new PurgeDeletedQsosOutcome(
                 purgedCount,
                 pushed,
@@ -1183,6 +1443,7 @@ internal sealed partial class ManagedEngineState
         lock (_gate)
         {
             var response = new ImportAdifResponse();
+            uint unverifiedGridCount = 0;
             var affected = new List<WsjtxImportedQsoRef>();
             var activeStationProfile = GetEffectiveActiveProfileNoLock();
             var allExisting = Sync(_storage.Logbook.ListQsosAsync(new QsoListQuery())).ToList();
@@ -1191,6 +1452,9 @@ internal sealed partial class ManagedEngineState
             {
                 var recordNumber = index + 1;
                 var qso = qsos[index].Clone();
+                var hasUnverifiedGrid = qso.WorkedCallsign.Contains('/', StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(qso.WorkedGrid);
+                qso.WorkedGridUnverified = hasUnverifiedGrid;
                 var hadImportedStationContext = ManagedQsoParity.QsoHasStationContext(qso);
 
                 if (hadImportedStationContext)
@@ -1224,19 +1488,43 @@ internal sealed partial class ManagedEngineState
                 {
                     if (refresh)
                     {
-                        if (!string.IsNullOrWhiteSpace(wsjtxImportSource))
+                        QsoRecord? merged = null;
+                        for (var attempt = 0; attempt < 8; attempt++)
                         {
-                            var current = WsjtxImportDiagnostic.Create(wsjtxImportSource, qso, importedAt);
-                            var diagnostic = WsjtxImportDiagnostic.Resolve(
-                                allExisting[existingMatch],
-                                current);
-                            WsjtxImportDiagnostic.Apply(qso, diagnostic);
-                        }
+                            var current = Sync(_storage.Logbook.GetQsoAsync(allExisting[existingMatch].LocalId));
+                            if (current is null || current.DeletedAt is not null ||
+                                !HasSameImportIdentity(allExisting[existingMatch], current) ||
+                                !ManagedQsoParity.QsosMatchForDuplicate(current, qso))
+                            {
+                                break;
+                            }
+                            var import = qso.Clone();
+                            if (!string.IsNullOrWhiteSpace(wsjtxImportSource))
+                            {
+                                var newDiagnostic = WsjtxImportDiagnostic.Create(wsjtxImportSource, import, importedAt);
+                                var diagnostic = WsjtxImportDiagnostic.Resolve(current, newDiagnostic);
+                                WsjtxImportDiagnostic.Apply(import, diagnostic);
+                            }
 
-                        var merged = ManagedQsoParity.MergeQsoForRefresh(allExisting[existingMatch], qso);
-                        Sync(_storage.Logbook.UpdateQsoAsync(merged));
+                            var replacement = ManagedQsoParity.MergeQsoForRefresh(current, import);
+                            if (Sync(_storage.Logbook.UpdateQsoIfUnchangedAsync(current, replacement)))
+                            {
+                                merged = replacement;
+                                break;
+                            }
+                        }
+                        if (merged is null)
+                        {
+                            response.RecordsSkipped++;
+                            response.Warnings.Add($"Record {recordNumber}: refresh skipped because the existing QSO changed or is unavailable.");
+                            continue;
+                        }
                         allExisting[existingMatch] = merged;
                         response.RecordsUpdated++;
+                        if (hasUnverifiedGrid)
+                        {
+                            unverifiedGridCount++;
+                        }
                         affected.Add(new WsjtxImportedQsoRef(merged.LocalId, merged.WorkedCallsign));
                         response.Warnings.Add($"Record {recordNumber}: refreshed existing record '{merged.LocalId}'.");
                     }
@@ -1263,6 +1551,15 @@ internal sealed partial class ManagedEngineState
                 allExisting.Add(qso);
                 affected.Add(new WsjtxImportedQsoRef(qso.LocalId, qso.WorkedCallsign));
                 response.RecordsImported++;
+                if (hasUnverifiedGrid)
+                {
+                    unverifiedGridCount++;
+                }
+            }
+
+            if (unverifiedGridCount > 0)
+            {
+                response.Warnings.Add($"Imported or refreshed QSOs with slash callsigns and unverified grid sources: {unverifiedGridCount}.");
             }
 
             return new WsjtxImportDetail(response, affected);
@@ -1341,9 +1638,8 @@ internal sealed partial class ManagedEngineState
 
                 try
                 {
-                    var logid = Sync((_syncEngine ?? throw new InvalidOperationException("QRZ logbook sync is unavailable."))
+                    _ = Sync((_syncEngine ?? throw new InvalidOperationException("QRZ logbook sync is unavailable."))
                         .UploadSingleQsoAsync(_storage.Logbook, existing));
-                    Sync(_storage.Logbook.UpdateQrzSyncMetadataAsync(existing.LocalId, existing.UpdatedAt, logid));
                     outcomes.Add(new WsjtxQrzSyncOutcome(localId, existing.WorkedCallsign, Success: true, Error: null));
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -2066,6 +2362,20 @@ internal sealed partial class ManagedEngineState
         ManagedQsoParity.ValidateQsoForPersistence(qso);
     }
 
+    private static bool HasSameImportIdentity(QsoRecord original, QsoRecord current)
+    {
+#pragma warning disable CS0612 // Older records may retain the deprecated frequency field.
+        return original.StationCallsign == current.StationCallsign
+            && original.WorkedCallsign == current.WorkedCallsign
+            && Equals(original.UtcTimestamp, current.UtcTimestamp)
+            && original.Band == current.Band
+            && original.Mode == current.Mode
+            && original.HasSubmode == current.HasSubmode && original.Submode == current.Submode
+            && original.HasFrequencyHz == current.HasFrequencyHz && original.FrequencyHz == current.FrequencyHz
+            && original.HasFrequencyKhz == current.HasFrequencyKhz && original.FrequencyKhz == current.FrequencyKhz;
+#pragma warning restore CS0612
+    }
+
     private static void FinalizeQsoForWrite(QsoRecord qso, bool isNew)
     {
         if (string.IsNullOrWhiteSpace(qso.LocalId))
@@ -2086,7 +2396,7 @@ internal sealed partial class ManagedEngineState
         qso.UpdatedAt = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
     }
 
-    private void ApplySyncFlagsNoLock(QsoRecord qso, bool syncToQrz, LogQsoResponse response)
+    private void ApplySyncFlagsNoLock(QsoRecord qso, bool syncToQrz, LogQsoResponse response, string? createOperationId = null)
     {
         if (!syncToQrz)
         {
@@ -2106,7 +2416,7 @@ internal sealed partial class ManagedEngineState
         try
         {
             var logid = Sync((_syncEngine ?? throw new InvalidOperationException("QRZ logbook sync is unavailable."))
-                .UploadSingleQsoAsync(_storage.Logbook, qso));
+                .UploadSingleQsoAsync(_storage.Logbook, qso, createOperationId));
             qso.SyncStatus = SyncStatus.Synced;
             qso.QrzLogid = logid;
             response.QrzLogid = logid;
@@ -2155,12 +2465,12 @@ internal sealed partial class ManagedEngineState
         }
     }
 
-    private void ApplyLotwSyncFlagNoLock(QsoRecord qso, bool syncToLotw, LogQsoResponse response)
+    private bool ApplyLotwSyncFlagNoLock(QsoRecord qso, bool syncToLotw, LogQsoResponse response, string? createOperationId = null)
     {
         if (!syncToLotw)
         {
             response.LotwSyncSuccess = false;
-            return;
+            return true;
         }
 
         try
@@ -2168,14 +2478,22 @@ internal sealed partial class ManagedEngineState
             var (engine, ownedClient) = CreateLotwSyncEngineNoLock();
             using (ownedClient)
             {
-                Sync(engine.UploadSingleAsync(qso.Clone(), CancellationToken.None));
+                Sync(engine.UploadSingleAsync(qso.Clone(), CancellationToken.None, createOperationId));
             }
             response.LotwSyncSuccess = true;
+            return false;
+        }
+        catch (LotwConfigurationException exception)
+        {
+            response.LotwSyncSuccess = false;
+            response.LotwSyncError = exception.Message;
+            return true;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             response.LotwSyncSuccess = false;
             response.LotwSyncError = exception.Message;
+            return false;
         }
     }
 
@@ -2207,11 +2525,11 @@ internal sealed partial class ManagedEngineState
     {
         if (_lotwApi is not null)
         {
-            return (new LotwSyncEngine(_lotwApi, _storage.Logbook), null);
+            return (new LotwSyncEngine(_lotwApi, _storage.Logbook, _lotwUploadLocks), null);
         }
 
         var client = new LotwClient(_lotwSettings);
-        return (new LotwSyncEngine(client, _storage.Logbook), client);
+        return (new LotwSyncEngine(client, _storage.Logbook, _lotwUploadLocks), client);
     }
 
     private void RebuildLookupCoordinatorNoLock()
@@ -2268,7 +2586,7 @@ internal sealed partial class ManagedEngineState
             : new QrzLogbookClient(apiKey, apiUri);
         var previousOwnedSyncClient = _ownedSyncClient;
         _ownedSyncClient = nextClient;
-        _syncEngine = new QrzSyncEngine(nextClient);
+        _syncEngine = new QrzSyncEngine(nextClient, _qrzUploadLocks);
         previousOwnedSyncClient?.Dispose();
     }
 
@@ -2452,8 +2770,9 @@ internal sealed partial class ManagedEngineState
             DeletedFilter = QsoRipper.Engine.Storage.DeletedRecordsFilter.All,
         })).Select(static qso => qso.Clone()).ToList();
 
-        foreach (var qso in qsos)
+        for (var index = 0; index < qsos.Count; index++)
         {
+            var qso = qsos[index];
             if (!string.IsNullOrWhiteSpace(qso.QrzLogid))
             {
                 continue;
@@ -2465,10 +2784,21 @@ internal sealed partial class ManagedEngineState
                 continue;
             }
 
-            qso.QrzLogid = legacyLogid;
-            qso.ExtraFields.Remove("APP_QRZLOG_LOGID");
-            qso.ExtraFields.Remove("APP_QRZ_LOGID");
-            Sync(_storage.Logbook.UpdateQsoAsync(qso));
+            var backfilled = qso.Clone();
+            backfilled.QrzLogid = legacyLogid;
+            backfilled.ExtraFields.Remove("APP_QRZLOG_LOGID");
+            backfilled.ExtraFields.Remove("APP_QRZ_LOGID");
+            try
+            {
+                if (Sync(_storage.Logbook.RepairDuplicateQrzGroupAsync([qso], backfilled)))
+                {
+                    qsos[index] = backfilled;
+                }
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // Leave the original QSO intact when backfill cannot commit.
+            }
         }
 
         foreach (var group in qsos
@@ -2484,10 +2814,15 @@ internal sealed partial class ManagedEngineState
             foreach (var victim in rows.Skip(1))
             {
                 keeper = MergeRepairFields(keeper, victim);
-                Sync(_storage.Logbook.DeleteQsoAsync(victim.LocalId));
             }
-
-            Sync(_storage.Logbook.UpdateQsoAsync(keeper));
+            try
+            {
+                _ = Sync(_storage.Logbook.RepairDuplicateQrzGroupAsync(rows, keeper));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // The store rolls back the group when repair cannot commit.
+            }
         }
     }
 

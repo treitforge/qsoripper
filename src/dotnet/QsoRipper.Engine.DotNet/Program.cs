@@ -23,7 +23,7 @@ builder.Services.AddSingleton(_ =>
 var resolvedStorage = CreateStorage(persistedSetup.Config);
 builder.Services.AddSingleton(resolvedStorage.Storage);
 
-var qrzSecretStore = new PlatformQrzSecretStore();
+var qrzSecretStore = QrzSecretStoreFactory.Create(Environment.GetEnvironmentVariable);
 
 var contestCalendarMonitor = CreateContestCalendarMonitor();
 var rigControlMonitor = CreateRigControlMonitor();

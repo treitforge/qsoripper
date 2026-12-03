@@ -1,3 +1,6 @@
+using Avalonia.Controls;
+using Avalonia.Data;
+using Avalonia.Threading;
 using Google.Protobuf.WellKnownTypes;
 using QsoRipper.Domain;
 using QsoRipper.Gui.ViewModels;
@@ -124,7 +127,31 @@ public sealed class RecentQsoItemViewModelTests
 
         Assert.Equal("30", item.RxWpmDisplay);
         Assert.Equal((uint)30, item.RxWpmSortKey);
-        Assert.Contains(nameof(RecentQsoItemViewModel.RxWpmDisplay), raised);
-        Assert.Contains(nameof(RecentQsoItemViewModel.RxWpmSortKey), raised);
+        Assert.Contains(raised, name => string.IsNullOrEmpty(name));
+    }
+
+    [Fact]
+    public void AcceptSavedChangesRefreshesAvaloniaBindings()
+    {
+        Dispatcher.UIThread.Invoke(() =>
+        {
+            var qso = new QsoRecord { WorkedCallsign = "W1AW" };
+            var item = RecentQsoItemViewModel.FromQso(qso);
+            var callsign = new TextBlock();
+            var rxWpm = new TextBlock();
+            callsign.Bind(TextBlock.TextProperty, new Binding(nameof(item.WorkedCallsign)) { Source = item });
+            rxWpm.Bind(TextBlock.TextProperty, new Binding(nameof(item.RxWpmDisplay)) { Source = item });
+
+            Assert.Equal("W1AW", callsign.Text);
+            Assert.Equal("\u2014", rxWpm.Text);
+
+            var updated = qso.Clone();
+            updated.WorkedCallsign = "K1ABC";
+            updated.CwDecodeRxWpm = 30;
+            item.AcceptSavedChanges(updated);
+
+            Assert.Equal("K1ABC", callsign.Text);
+            Assert.Equal("30", rxWpm.Text);
+        });
     }
 }

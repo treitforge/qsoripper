@@ -712,6 +712,8 @@ internal static class AdifCodec
             qso.StationSnapshot = stationSnapshot;
         }
 
+        qso.WorkedGridUnverified = qso.WorkedCallsign.Contains('/', StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(qso.WorkedGrid);
         return qso;
     }
 

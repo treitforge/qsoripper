@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using KeySharp;
 
 namespace QsoRipper.Engine.DotNet;
@@ -13,6 +14,23 @@ internal interface IQrzSecretStore
     string? Get(QrzSecret secret);
 
     void Set(QrzSecret secret, string value);
+}
+
+internal static class QrzSecretStoreFactory
+{
+    internal static IQrzSecretStore Create(Func<string, string?> getEnvironmentVariable) =>
+        getEnvironmentVariable("QSORIPPER_DISABLE_SYSTEM_SECRET_STORE") == "1"
+            ? new MemoryQrzSecretStore()
+            : new PlatformQrzSecretStore();
+}
+
+internal sealed class MemoryQrzSecretStore : IQrzSecretStore
+{
+    private readonly ConcurrentDictionary<QrzSecret, string> _values = new();
+
+    public string? Get(QrzSecret secret) => _values.GetValueOrDefault(secret);
+
+    public void Set(QrzSecret secret, string value) => _values[secret] = value;
 }
 
 internal sealed class NullQrzSecretStore : IQrzSecretStore

@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+// The state of a remote upload that has no confirmed result.
+enum UnresolvedUploadState {
+  UNRESOLVED_UPLOAD_STATE_UNSPECIFIED = 0;
+  // The sender holds the upload lock. Reconciliation is not permitted.
+  UNRESOLVED_UPLOAD_STATE_IN_FLIGHT = 1;
+  // The sender no longer holds the lock and the result is not known.
+  UNRESOLVED_UPLOAD_STATE_UNKNOWN = 2;
+}

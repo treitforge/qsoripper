@@ -8,6 +8,424 @@ namespace QsoRipper.Gui.Tests;
 
 public sealed class QsoLoggerEnrichmentTests
 {
+    [Fact]
+    public async Task RejectedCreateRetainsDraftAndAllowsCorrection()
+    {
+        var engine = new FakeEngineClient
+        {
+            OnceResponseOverride = new LogQsoOnceResponse { Disposition = LogQsoOnceDisposition.Rejected },
+        };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TEST", Comment = "original" };
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Single(logger.PendingQsos, item => item.IsRejected);
+        Assert.Equal("K1TEST", logger.Callsign);
+        Assert.Contains("validation", logger.LogStatusText, StringComparison.OrdinalIgnoreCase);
+        logger.Comment = "corrected";
+        engine.OnceResponseOverride = null;
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Equal(2, engine.OnceRequests.Count);
+        Assert.NotEqual(engine.OnceRequests[0].OperationId, engine.OnceRequests[1].OperationId);
+        Assert.Equal("corrected", engine.OnceRequests[1].Qso.Comment);
+        Assert.Empty(logger.PendingQsos);
+    }
+
+    [Fact]
+    public async Task RecoveredRejectedDraftCanBeRestoredWithoutDiscardingOtherDrafts()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "qsoripper-rejected-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var engine = new FakeEngineClient
+            {
+                OnceResponseOverride = new LogQsoOnceResponse { Disposition = LogQsoOnceDisposition.Rejected },
+            };
+            var store = new PendingQsoOperations(engine, directory);
+            var original = new QsoRecord
+            {
+                WorkedCallsign = "K1OLD",
+                Band = Band._20M,
+                Mode = Mode.Cw,
+                UtcTimestamp = Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 7, 11, 2, 24, 37, TimeSpan.Zero).AddTicks(1234567)),
+                Comment = "old draft",
+                ExtraFields = { ["APP_TEST"] = "line 1\nline 2" },
+            };
+            await store.SubmitAsync(original);
+            engine.OnceResponseOverride = null;
+            engine.PendingLog = new TaskCompletionSource<LogQsoResponse>();
+            engine.PendingLog.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test")));
+            await Assert.ThrowsAsync<Grpc.Core.RpcException>(() => store.SubmitAsync(new QsoRecord { WorkedCallsign = "K2PENDING" }));
+
+            var recovered = new PendingQsoOperations(engine, directory);
+            Assert.Equal(2, recovered.Pending.Count);
+            var rejected = Assert.Single(recovered.Pending, item => item.IsRejected);
+            Assert.Equal(original, rejected.Request.Qso);
+            var logger = new QsoLoggerViewModel(engine, null, recovered) { Callsign = "K3DRAFT", SelectedPendingQso = rejected };
+            FullQsoCardViewModel? card = null;
+            logger.RestoreRejectedDraft = operation =>
+            {
+                card = FullQsoCardViewModel.ForRestoredNew(engine, logger, operation);
+                return true;
+            };
+            logger.RestoreRejectedQsoCommand.Execute(null);
+            Assert.NotNull(card);
+            Assert.Equal(2, recovered.Pending.Count);
+            card.CloseCommand.Execute(null);
+            Assert.Equal(original, Assert.Single(new PendingQsoOperations(engine, directory).Pending, item => item.IsRejected).Request.Qso);
+            logger.RestoreRejectedQsoCommand.Execute(null);
+            Assert.NotNull(card);
+            engine.PendingLog = null;
+            await card.SaveCommand.ExecuteAsync(null);
+            Assert.Equal("K2PENDING", Assert.Single(new PendingQsoOperations(engine, directory).Pending).Request.Qso.WorkedCallsign);
+            Assert.Equal(original.UtcTimestamp, engine.OnceRequests.Last().Qso.UtcTimestamp);
+            Assert.Equal("line 1\nline 2", engine.OnceRequests.Last().Qso.ExtraFields["APP_TEST"]);
+            Assert.Equal("K3DRAFT", logger.Callsign);
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RejectedDraftDiscardRequiresConfirmation()
+    {
+        var engine = new FakeEngineClient { OnceResponseOverride = new LogQsoOnceResponse { Disposition = LogQsoOnceDisposition.Rejected } };
+        var store = new PendingQsoOperations(engine);
+        await store.SubmitAsync(new QsoRecord { WorkedCallsign = "K1OLD" });
+        var logger = new QsoLoggerViewModel(engine, null, store);
+        logger.DiscardRejectedQsoCommand.Execute(null);
+        Assert.Single(store.Pending);
+        Assert.True(logger.ConfirmDiscardRejected);
+        logger.DiscardRejectedQsoCommand.Execute(null);
+        Assert.Empty(store.Pending);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task MalformedRejectedResponseKeepsPendingOperation(int variant)
+    {
+        var response = new LogQsoOnceResponse { Disposition = LogQsoOnceDisposition.Rejected };
+        switch (variant)
+        {
+            case 0:
+                response.LocalId = "9a8ec6aa-c36c-4e72-bd16-6a378508e7fa";
+                break;
+            case 1:
+                response.QsoState = LogQsoOnceQsoState.Active;
+                break;
+            case 2:
+                response.QrzSyncState = LogQsoOnceSyncState.Unknown;
+                break;
+            case 3:
+                response.QrzSyncError = "unexpected";
+                break;
+        }
+        var engine = new FakeEngineClient { OnceResponseOverride = response };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TEST" };
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Single(logger.PendingQsos);
+        Assert.Contains("UNKNOWN", logger.LogStatusText, StringComparison.Ordinal);
+    }
+    [Fact]
+    public async Task PendingSaveSurvivesRestartAndRejectsDifferentLogbook()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "qsoripper-pending-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };
+            var store = new PendingQsoOperations(engine, directory);
+            var qso = new QsoRecord { WorkedCallsign = "K1TEST", UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow) };
+            var attempt = store.SubmitAsync(qso);
+            engine.PendingLog.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test")));
+            await Assert.ThrowsAsync<Grpc.Core.RpcException>(() => attempt);
+            var original = Assert.Single(engine.OnceRequests).Clone();
+            qso.WorkedCallsign = "CHANGED";
+
+            var recovered = new PendingQsoOperations(engine, directory);
+            var pending = Assert.Single(recovered.Pending);
+            engine.LogbookId = "different";
+            await Assert.ThrowsAsync<InvalidOperationException>(() => recovered.RetryAsync(pending));
+            Assert.Single(engine.OnceRequests);
+            engine.LogbookId = "test-logbook";
+            engine.PendingLog = null;
+            await recovered.RetryAsync(pending);
+            Assert.Equal(original, engine.OnceRequests[1]);
+            Assert.Empty(recovered.Pending);
+            Assert.Empty(Directory.GetFiles(directory, "*.pending"));
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ModifiedUnresolvedDraftCannotCreateAnotherQso()
+    {
+        var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TEST" };
+        var attempt = logger.LogQsoCommand.ExecuteAsync(null);
+        engine.PendingLog.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test")));
+        await attempt;
+        logger.Comment = "later edit";
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Single(engine.OnceRequests);
+        Assert.Contains("pending", logger.LogStatusText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void MalformedPendingFileIsReportedAndValidFilesRemainAccessible()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "qsoripper-pending-test-" + Guid.NewGuid().ToString("N"));
+        CreatePrivateDirectory(directory);
+        try
+        {
+            WritePrivateFile(Path.Combine(directory, "invalid.pending"), []);
+            var id = Guid.NewGuid().ToString("D");
+            var request = new LogQsoOnceRequest { OperationId = id, ExpectedLogbookId = "test-logbook", Qso = new QsoRecord { WorkedCallsign = "K1OK" } };
+            WritePrivateFile(Path.Combine(directory, id + ".pending"), Google.Protobuf.MessageExtensions.ToByteArray(request));
+            var store = new PendingQsoOperations(new FakeEngineClient(), directory);
+            Assert.True(store.LoadError);
+            Assert.Equal("K1OK", Assert.Single(store.Pending).Request.Qso.WorkedCallsign);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task OperatorCanSelectPendingQsoFromCurrentLogbook()
+    {
+        var engine = new FakeEngineClient();
+        var store = new PendingQsoOperations(engine);
+        engine.PendingLog = new TaskCompletionSource<LogQsoResponse>();
+        engine.PendingLog.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test")));
+        await Assert.ThrowsAsync<Grpc.Core.RpcException>(() => store.SubmitAsync(new QsoRecord { WorkedCallsign = "K1OLD" }));
+        engine.LogbookId = "new-logbook";
+        await Assert.ThrowsAsync<Grpc.Core.RpcException>(() => store.SubmitAsync(new QsoRecord { WorkedCallsign = "K1NEW" }));
+        var logger = new QsoLoggerViewModel(engine, null, store) { SelectedPendingQso = store.Pending[1] };
+        engine.PendingLog = null;
+        await logger.RetryPendingQsoCommand.ExecuteAsync(null);
+        Assert.Equal("K1OLD", Assert.Single(store.Pending).Request.Qso.WorkedCallsign);
+        Assert.Equal("K1NEW", engine.OnceRequests.Last().Qso.WorkedCallsign);
+    }
+
+    [Fact]
+    public async Task MalformedEngineResponseKeepsPendingQso()
+    {
+        var engine = new FakeEngineClient { OnceResponseOverride = new LogQsoOnceResponse() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TEST" };
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Single(logger.PendingQsos);
+        Assert.Contains("UNKNOWN", logger.LogStatusText, StringComparison.Ordinal);
+        await logger.RetryPendingQsoCommand.ExecuteAsync(null);
+        Assert.Single(logger.PendingQsos);
+        Assert.Contains("UNKNOWN", logger.LogStatusText, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("not-a-uuid")]
+    [InlineData("00000000-0000-0000-0000-000000000000")]
+    [InlineData("9A8EC6AA-C36C-4E72-BD16-6A378508E7FA")]
+    public async Task InvalidCreateResponseIdRetainsPendingOperation(string localId)
+    {
+        var engine = new FakeEngineClient
+        {
+            OnceResponseOverride = new LogQsoOnceResponse
+            {
+                LocalId = localId,
+                Disposition = LogQsoOnceDisposition.Inserted,
+                QsoState = LogQsoOnceQsoState.Active,
+                QrzSyncState = LogQsoOnceSyncState.NotRequested,
+                LotwSyncState = LogQsoOnceSyncState.NotRequested,
+            },
+        };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TEST" };
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Single(logger.PendingQsos);
+        Assert.Contains("UNKNOWN", logger.LogStatusText, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(LogQsoOnceSyncState.Unspecified, LogQsoOnceSyncState.NotRequested)]
+    [InlineData(LogQsoOnceSyncState.Unknown, LogQsoOnceSyncState.NotRequested)]
+    [InlineData(LogQsoOnceSyncState.NotRequested, LogQsoOnceSyncState.Pending)]
+    [InlineData((LogQsoOnceSyncState)99, LogQsoOnceSyncState.NotRequested)]
+    public async Task InvalidSyncStatesKeepPendingOperation(LogQsoOnceSyncState qrz, LogQsoOnceSyncState lotw)
+    {
+        var engine = new FakeEngineClient
+        {
+            OnceResponseOverride = new LogQsoOnceResponse
+            {
+                LocalId = "9a8ec6aa-c36c-4e72-bd16-6a378508e7fa",
+                Disposition = LogQsoOnceDisposition.Inserted,
+                QsoState = LogQsoOnceQsoState.Active,
+                QrzSyncState = qrz,
+                LotwSyncState = lotw,
+            },
+        };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TEST" };
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Single(logger.PendingQsos);
+        Assert.Contains("UNKNOWN", logger.LogStatusText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RequestedSyncAcceptsSucceededAndUnknownOutcomes()
+    {
+        var engine = new FakeEngineClient
+        {
+            OnceResponseOverride = new LogQsoOnceResponse
+            {
+                LocalId = "9a8ec6aa-c36c-4e72-bd16-6a378508e7fa",
+                Disposition = LogQsoOnceDisposition.Replayed,
+                QsoState = LogQsoOnceQsoState.Active,
+                QrzSyncState = LogQsoOnceSyncState.Unknown,
+                LotwSyncState = LogQsoOnceSyncState.Succeeded,
+            },
+        };
+        var store = new PendingQsoOperations(engine);
+        var operation = new PendingQsoOperation(new LogQsoOnceRequest
+        {
+            OperationId = Guid.NewGuid().ToString("D"),
+            ExpectedLogbookId = "test-logbook",
+            Qso = new QsoRecord { WorkedCallsign = "K1TEST" },
+            SyncToQrz = true,
+            SyncToLotw = true,
+        });
+        store.Pending.Add(operation);
+        await store.RetryAsync(operation);
+        Assert.Empty(store.Pending);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task RequestedSyncAcceptsDefinitelyUnsentOutcome(bool qrz, bool lotw)
+    {
+        var response = new LogQsoOnceResponse
+        {
+            LocalId = "9a8ec6aa-c36c-4e72-bd16-6a378508e7fa",
+            Disposition = LogQsoOnceDisposition.Inserted,
+            QsoState = LogQsoOnceQsoState.Active,
+            QrzSyncState = qrz ? LogQsoOnceSyncState.Failed : LogQsoOnceSyncState.NotRequested,
+            LotwSyncState = lotw ? LogQsoOnceSyncState.Failed : LogQsoOnceSyncState.NotRequested,
+        };
+        var engine = new FakeEngineClient { OnceResponseOverride = response };
+        var store = new PendingQsoOperations(engine);
+        var operation = new PendingQsoOperation(new LogQsoOnceRequest
+        {
+            OperationId = Guid.NewGuid().ToString("D"),
+            ExpectedLogbookId = "test-logbook",
+            Qso = new QsoRecord { WorkedCallsign = "K1TEST" },
+            SyncToQrz = qrz,
+            SyncToLotw = lotw,
+        });
+        store.Pending.Add(operation);
+        var result = await store.RetryAsync(operation);
+        Assert.Empty(store.Pending);
+        var notice = PendingQsoOperations.SyncNotice(result);
+        Assert.Equal(qrz, notice.Contains("QRZ sync was not sent.", StringComparison.Ordinal));
+        Assert.Equal(lotw, notice.Contains("LoTW sync was not sent.", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void SyncNoticeOnlyDisplaysKnownSafeDuplicateText()
+    {
+        const string duplicate = "QRZ reports a possible duplicate. Check the remote log before retrying.";
+        var response = new LogQsoOnceResponse { QrzSyncState = LogQsoOnceSyncState.Unknown, QrzSyncError = duplicate };
+        Assert.Contains(duplicate, PendingQsoOperations.SyncNotice(response), StringComparison.Ordinal);
+        response.QrzSyncError = "secret provider error";
+        response.LotwSyncError = "secret LoTW error";
+        Assert.DoesNotContain("secret", PendingQsoOperations.SyncNotice(response), StringComparison.Ordinal);
+        Assert.Contains("UNKNOWN", PendingQsoOperations.SyncNotice(response), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RecoveredPendingCallsignBlocksFreshLoggerAndCardSave()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "qsoripper-pending-test-" + Guid.NewGuid().ToString("N"));
+        CreatePrivateDirectory(directory);
+        try
+        {
+            var id = Guid.NewGuid().ToString("D");
+            var request = new LogQsoOnceRequest { OperationId = id, ExpectedLogbookId = "test-logbook", Qso = new QsoRecord { WorkedCallsign = "K1TEST" } };
+            WritePrivateFile(Path.Combine(directory, id + ".pending"), Google.Protobuf.MessageExtensions.ToByteArray(request));
+            var engine = new FakeEngineClient();
+            var logger = new QsoLoggerViewModel(engine, null, new PendingQsoOperations(engine, directory)) { Callsign = "k1test" };
+            await logger.LogQsoCommand.ExecuteAsync(null);
+            Assert.Empty(engine.OnceRequests);
+            Assert.Contains("pending", logger.LogStatusText, StringComparison.OrdinalIgnoreCase);
+
+            var card = FullQsoCardViewModel.ForNew(engine, logger);
+            await card.SaveCommand.ExecuteAsync(null);
+            Assert.Empty(engine.OnceRequests);
+            Assert.Contains("pending", card.StatusText, StringComparison.OrdinalIgnoreCase);
+
+            logger.ClearCommand.Execute(null);
+            logger.Callsign = "K2NEXT";
+            await logger.LogQsoCommand.ExecuteAsync(null);
+            Assert.Single(engine.OnceRequests);
+            Assert.Equal("K2NEXT", engine.OnceRequests[0].Qso.WorkedCallsign);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+    private static void CreatePrivateDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+        }
+        else
+        {
+            Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    private static void WritePrivateFile(string path, byte[] contents)
+    {
+        File.WriteAllBytes(path, contents);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
+    [Theory]
+    [InlineData(LookupState.NotFound, "Not found")]
+    [InlineData(LookupState.Error, "Lookup error")]
+    public async Task LookupDisplaysProviderOutcome(LookupState state, string expected)
+    {
+        var engine = new CapturingEngineClient
+        {
+            LookupResponse = new LookupResponse { Result = new LookupResult { State = state } },
+        };
+        var logger = new QsoLoggerViewModel(engine);
+        var completed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        logger.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(logger.LookupStatusText)
+                && logger.LookupStatusText is "Not found" or "Lookup error")
+            {
+                completed.TrySetResult(logger.LookupStatusText);
+            }
+        };
+
+        logger.Callsign = "W1AW";
+
+        Assert.Equal(expected, await completed.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(string.Empty, logger.LookupGrid);
+    }
+
     [Theory]
     [InlineData("W1AW/8")]
     [InlineData("W1AW/P")]
@@ -820,10 +1238,44 @@ public sealed class QsoLoggerEnrichmentTests
             >= engine.LastLoggedQso.UtcTimestamp.ToDateTimeOffset());
     }
 
-    private sealed class FakeEngineClient : IEngineClient
+    internal sealed class FakeEngineClient : IEngineClient
     {
         public QsoRecord? LastLoggedQso { get; private set; }
         public TaskCompletionSource<LogQsoResponse>? PendingLog { get; set; }
+        public string LogbookId { get; set; } = "test-logbook";
+        public List<LogQsoOnceRequest> OnceRequests { get; } = [];
+        public LogQsoOnceResponse? OnceResponseOverride { get; set; }
+        public ListUnresolvedUploadsResponse Uploads { get; set; } = new();
+        public Grpc.Core.RpcException? UploadListError { get; set; }
+        public Grpc.Core.RpcException? UploadResolveError { get; set; }
+        public ListUnresolvedUploadsRequest? LastUploadListRequest { get; private set; }
+        public List<ResolveUnresolvedUploadRequest> UploadResolveRequests { get; } = [];
+
+        public Task<ListUnresolvedUploadsResponse> ListUnresolvedUploadsAsync(ListUnresolvedUploadsRequest request, CancellationToken ct = default)
+        {
+            LastUploadListRequest = request.Clone();
+            return UploadListError is null ? Task.FromResult(Uploads.Clone()) : Task.FromException<ListUnresolvedUploadsResponse>(UploadListError);
+        }
+
+        public Task<ResolveUnresolvedUploadResponse> ResolveUnresolvedUploadAsync(ResolveUnresolvedUploadRequest request, CancellationToken ct = default)
+        {
+            UploadResolveRequests.Add(request.Clone());
+            return UploadResolveError is null ? Task.FromResult(new ResolveUnresolvedUploadResponse()) : Task.FromException<ResolveUnresolvedUploadResponse>(UploadResolveError);
+        }
+
+        public Task<GetLogbookIdentityResponse> GetLogbookIdentityAsync(CancellationToken ct = default) =>
+            Task.FromResult(new GetLogbookIdentityResponse { LogbookId = LogbookId });
+
+        public async Task<LogQsoOnceResponse> LogQsoOnceAsync(LogQsoOnceRequest request, CancellationToken ct = default)
+        {
+            OnceRequests.Add(request.Clone());
+            if (OnceResponseOverride is { } response)
+            {
+                return response.Clone();
+            }
+            await LogQsoAsync(request.Qso, request.SyncToQrz, ct);
+            return new LogQsoOnceResponse { LocalId = "9a8ec6aa-c36c-4e72-bd16-6a378508e7fa", Disposition = LogQsoOnceDisposition.Inserted, QsoState = LogQsoOnceQsoState.Active, QrzSyncState = LogQsoOnceSyncState.NotRequested, LotwSyncState = LogQsoOnceSyncState.NotRequested };
+        }
 
         public Task<GetSetupWizardStateResponse> GetWizardStateAsync(CancellationToken ct = default) =>
             throw new NotImplementedException();
@@ -882,6 +1334,16 @@ public sealed class QsoLoggerEnrichmentTests
     private sealed class CapturingEngineClient : IEngineClient
     {
         public QsoRecord? LastLoggedQso { get; private set; }
+        public LookupResponse? LookupResponse { get; set; }
+
+        public Task<GetLogbookIdentityResponse> GetLogbookIdentityAsync(CancellationToken ct = default) =>
+            Task.FromResult(new GetLogbookIdentityResponse { LogbookId = "test-logbook" });
+
+        public async Task<LogQsoOnceResponse> LogQsoOnceAsync(LogQsoOnceRequest request, CancellationToken ct = default)
+        {
+            await LogQsoAsync(request.Qso, request.SyncToQrz, ct);
+            return new LogQsoOnceResponse { LocalId = "9a8ec6aa-c36c-4e72-bd16-6a378508e7fa", Disposition = LogQsoOnceDisposition.Inserted, QsoState = LogQsoOnceQsoState.Active, QrzSyncState = LogQsoOnceSyncState.NotRequested, LotwSyncState = LogQsoOnceSyncState.NotRequested };
+        }
 
         public Task<LogQsoResponse> LogQsoAsync(QsoRecord qso, bool syncToQrz = false, CancellationToken ct = default)
         {
@@ -920,7 +1382,7 @@ public sealed class QsoLoggerEnrichmentTests
             throw new NotImplementedException();
 
         public Task<LookupResponse> LookupCallsignAsync(string callsign, CancellationToken ct = default) =>
-            throw new NotImplementedException();
+            LookupResponse is { } response ? Task.FromResult(response) : throw new NotImplementedException();
 
         public Task<DeleteQsoResponse> DeleteQsoAsync(string localId, bool deleteFromQrz = false, CancellationToken ct = default) =>
             throw new NotImplementedException();

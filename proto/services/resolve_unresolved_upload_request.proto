@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "services/remote_upload_provider.proto";
+import "services/upload_reconciliation_action.proto";
+
+message ResolveUnresolvedUploadRequest {
+  string expected_logbook_id = 1;
+  string local_id = 2;
+  RemoteUploadProvider provider = 3;
+  string expected_revision = 4;
+  UploadReconciliationAction action = 5;
+  // Required only when the operator confirms an upload to QRZ.
+  optional string qrz_logid = 6;
+}

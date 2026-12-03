@@ -5,6 +5,85 @@ use crate::proto::qsoripper::domain::{
 };
 use uuid::Uuid;
 
+/// Compare optional protobuf doubles by representation, including presence.
+/// NaNs with the same representation compare equal, as in .NET protobuf.
+#[must_use]
+pub fn optional_double_semantically_equal(left: Option<f64>, right: Option<f64>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Compare complete records without treating an unchanged NaN as an edit.
+///
+/// Protobuf double values retain presence. Their other equality semantics
+/// match the generated .NET message comparer.
+#[must_use]
+pub fn qso_semantically_equal(left: &QsoRecord, right: &QsoRecord) -> bool {
+    let has_nan = |qso: &QsoRecord| {
+        [
+            qso.worked_latitude,
+            qso.worked_longitude,
+            qso.worked_altitude_meters,
+        ]
+        .into_iter()
+        .flatten()
+        .any(f64::is_nan)
+            || qso.station_snapshot.as_ref().is_some_and(|snapshot| {
+                [
+                    snapshot.latitude,
+                    snapshot.longitude,
+                    snapshot.altitude_meters,
+                ]
+                .into_iter()
+                .flatten()
+                .any(f64::is_nan)
+            })
+    };
+    if !optional_double_semantically_equal(left.worked_latitude, right.worked_latitude)
+        || !optional_double_semantically_equal(left.worked_longitude, right.worked_longitude)
+        || !optional_double_semantically_equal(
+            left.worked_altitude_meters,
+            right.worked_altitude_meters,
+        )
+    {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (&left.station_snapshot, &right.station_snapshot) {
+        if !optional_double_semantically_equal(a.latitude, b.latitude)
+            || !optional_double_semantically_equal(a.longitude, b.longitude)
+            || !optional_double_semantically_equal(a.altitude_meters, b.altitude_meters)
+        {
+            return false;
+        }
+    }
+    if left == right {
+        return true;
+    }
+    if !has_nan(left) && !has_nan(right) {
+        return false;
+    }
+    let mut a = left.clone();
+    let mut b = right.clone();
+    a.worked_latitude = None;
+    b.worked_latitude = None;
+    a.worked_longitude = None;
+    b.worked_longitude = None;
+    a.worked_altitude_meters = None;
+    b.worked_altitude_meters = None;
+    for snapshot in [&mut a.station_snapshot, &mut b.station_snapshot]
+        .into_iter()
+        .flatten()
+    {
+        snapshot.latitude = None;
+        snapshot.longitude = None;
+        snapshot.altitude_meters = None;
+    }
+    a == b
+}
+
 /// Map an ADIF QSL Sent/Received status character to the `QslStatus` enum.
 #[must_use]
 pub fn qsl_status_from_adif(s: &str) -> QslStatus {
@@ -169,6 +248,19 @@ pub fn new_local_id() -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn optional_double_equality_matches_protobuf_semantics() {
+        use super::optional_double_semantically_equal as equal;
+        assert!(!equal(
+            Some(f64::NAN),
+            Some(f64::from_bits(0x7ff8_0000_0000_0001))
+        ));
+        assert!(equal(Some(f64::NAN), Some(f64::NAN)));
+        assert!(!equal(Some(0.0), Some(-0.0)));
+        assert!(!equal(Some(f64::NAN), Some(0.0)));
+        assert!(!equal(Some(f64::NAN), None));
+        assert!(!equal(Some(f64::INFINITY), Some(f64::NEG_INFINITY)));
+    }
     use super::*;
 
     #[test]

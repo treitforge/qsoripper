@@ -66,12 +66,15 @@ use qsoripper_core::proto::qsoripper::services::{
     GetCachedCallsignRequest, GetCachedCallsignResponse, GetCurrentSpaceWeatherRequest,
     GetCurrentSpaceWeatherResponse, GetCwKeyerStatusRequest, GetCwKeyerStatusResponse,
     GetDxccEntityRequest, GetDxccEntityResponse, GetEngineInfoRequest, GetEngineInfoResponse,
-    GetQsoRequest, GetQsoResponse, GetRigSnapshotRequest, GetRigSnapshotResponse,
-    GetRigStatusRequest, GetRigStatusResponse, GetRuntimeConfigRequest, GetRuntimeConfigResponse,
-    GetSyncStatusRequest, GetSyncStatusResponse, ImportAdifRequest, ImportAdifResponse,
-    ListCwMacrosRequest, ListCwMacrosResponse, ListQsosRequest, ListQsosResponse, LogQsoRequest,
-    LogQsoResponse, LookupRequest, LookupResponse, PurgeDeletedQsosRequest,
-    PurgeDeletedQsosResponse, QsoSortOrder as ProtoQsoSortOrder, RefreshContestCalendarRequest,
+    GetLogbookIdentityRequest, GetLogbookIdentityResponse, GetQsoRequest, GetQsoResponse,
+    GetRigSnapshotRequest, GetRigSnapshotResponse, GetRigStatusRequest, GetRigStatusResponse,
+    GetRuntimeConfigRequest, GetRuntimeConfigResponse, GetSyncStatusRequest, GetSyncStatusResponse,
+    ImportAdifRequest, ImportAdifResponse, ListCwMacrosRequest, ListCwMacrosResponse,
+    ListQsosRequest, ListQsosResponse, LogQsoOnceDisposition, LogQsoOnceQsoState,
+    LogQsoOnceRequest, LogQsoOnceResponse, LogQsoOnceSyncState, LogQsoRequest, LogQsoResponse,
+    LookupRequest, LookupResponse, MergeQsoUpdateRequest, MergeQsoUpdateResponse,
+    PurgeDeletedQsosRequest, PurgeDeletedQsosResponse, QsoMergeConflict,
+    QsoSortOrder as ProtoQsoSortOrder, RefreshContestCalendarRequest,
     RefreshContestCalendarResponse, RefreshSpaceWeatherRequest, RefreshSpaceWeatherResponse,
     ResetRuntimeConfigRequest, ResetRuntimeConfigResponse, RestoreQsoRequest, RestoreQsoResponse,
     SendCwMacroRequest, SendCwMacroResponse, SendCwTextRequest, SendCwTextResponse,
@@ -467,17 +470,39 @@ impl DeveloperLogbookService {
     /// the QRZ-assigned logid and `Synced` status, mirroring what the bulk
     /// sync Phase 2 writes back to local storage.
     ///
-    /// Returns `(sync_success, sync_error)` shaped for the gRPC response.
+    /// Returns success, an error, and whether the request definitely was not sent.
     /// Failure leaves `stored` untouched; the local row keeps its current
     /// status (`LocalOnly` or `Modified`) and the next bulk sync will retry.
     async fn run_per_op_qrz_sync(
         &self,
         engine: &qsoripper_core::application::logbook::LogbookEngine,
         stored: &mut qsoripper_core::proto::qsoripper::domain::QsoRecord,
-    ) -> (bool, Option<String>) {
+        original_create: Option<&str>,
+    ) -> (bool, Option<String>, bool) {
+        let _upload_guard = self.qrz_upload_lock.lock().await;
+        if original_create.is_none() {
+            if let Err(error) = ensure_resolved_create_sync(
+                engine.logbook_store(),
+                &stored.local_id,
+                qsoripper_core::storage::CreateSyncProvider::Qrz,
+            )
+            .await
+            {
+                return (false, Some(error), false);
+            }
+        }
         let client = match self.build_qrz_logbook_client().await {
             Ok(client) => client,
-            Err(err) => return (false, Some(err)),
+            Err(err) => {
+                let unsent = mark_create_upload_not_sent(
+                    engine.logbook_store(),
+                    &stored.local_id,
+                    qsoripper_core::storage::CreateSyncProvider::Qrz,
+                    original_create,
+                )
+                .await;
+                return (false, Some(err), unsent);
+            }
         };
 
         let cached_metadata = engine
@@ -487,20 +512,30 @@ impl DeveloperLogbookService {
             .unwrap_or_default();
         let book_owner = sync::resolve_book_owner_for_upload(&client, &cached_metadata).await;
 
-        let _upload_guard = self.qrz_upload_lock.lock().await;
-        match sync::sync_single_qso(
-            &client,
-            engine.logbook_store(),
-            stored,
-            book_owner.as_deref(),
-        )
-        .await
-        {
+        let result = if let Some(operation_id) = original_create {
+            sync::sync_created_qso(
+                &client,
+                engine.logbook_store(),
+                stored,
+                book_owner.as_deref(),
+                operation_id,
+            )
+            .await
+        } else {
+            sync::sync_single_qso(
+                &client,
+                engine.logbook_store(),
+                stored,
+                book_owner.as_deref(),
+            )
+            .await
+        };
+        match result {
             Ok(outcome) => {
                 *stored = outcome.qso;
-                (true, None)
+                (true, None, false)
             }
-            Err(err) => (false, Some(err)),
+            Err(err) => (false, Some(err), false),
         }
     }
 
@@ -508,19 +543,102 @@ impl DeveloperLogbookService {
         &self,
         engine: &qsoripper_core::application::logbook::LogbookEngine,
         stored: &mut qsoripper_core::proto::qsoripper::domain::QsoRecord,
-    ) -> (bool, Option<String>) {
+        original_create: Option<&str>,
+    ) -> (bool, Option<String>, bool) {
+        let _upload_guard = self.lotw_upload_lock.lock().await;
+        if original_create.is_none() {
+            if let Err(error) = ensure_resolved_create_sync(
+                engine.logbook_store(),
+                &stored.local_id,
+                qsoripper_core::storage::CreateSyncProvider::Lotw,
+            )
+            .await
+            {
+                return (false, Some(error), false);
+            }
+        }
         let client = match self.build_lotw_client().await {
             Ok(client) => client,
-            Err(error) => return (false, Some(error)),
+            Err(error) => {
+                let unsent = mark_create_upload_not_sent(
+                    engine.logbook_store(),
+                    &stored.local_id,
+                    qsoripper_core::storage::CreateSyncProvider::Lotw,
+                    original_create,
+                )
+                .await;
+                return (false, Some(error), unsent);
+            }
         };
-        let _upload_guard = self.lotw_upload_lock.lock().await;
-        match lotw::upload_single_qso(&client, engine.logbook_store(), stored).await {
+        let result = if let Some(operation_id) = original_create {
+            lotw::upload_created_qso(&client, engine.logbook_store(), stored, operation_id).await
+        } else {
+            lotw::upload_single_qso(&client, engine.logbook_store(), stored).await
+        };
+        match result {
             Ok(updated) => {
                 *stored = updated;
-                (true, None)
+                (true, None, false)
             }
-            Err(error) => (false, Some(error.to_string())),
+            Err(error) => (false, Some(error.to_string()), false),
         }
+    }
+}
+
+async fn mark_create_upload_not_sent(
+    store: &dyn qsoripper_core::storage::LogbookStore,
+    local_id: &str,
+    provider: qsoripper_core::storage::CreateSyncProvider,
+    operation_id: Option<&str>,
+) -> bool {
+    use qsoripper_core::storage::UploadCompletion;
+    let Some(operation_id) = operation_id else {
+        return true;
+    };
+    let Ok(Some(_lease)) = store.try_upload_lease(local_id, provider).await else {
+        return false;
+    };
+    let Ok(Some(operation)) = store.get_create_operation(operation_id).await else {
+        return false;
+    };
+    let state = match provider {
+        qsoripper_core::storage::CreateSyncProvider::Qrz => operation.qrz_sync_state,
+        qsoripper_core::storage::CreateSyncProvider::Lotw => operation.lotw_sync_state,
+    };
+    if operation.local_id != local_id
+        || state != qsoripper_core::proto::qsoripper::services::LogQsoOnceSyncState::Pending as i32
+    {
+        return false;
+    }
+    let Ok(claims) = store.list_upload_claims().await else {
+        return false;
+    };
+    let Some(claim) = claims.into_iter().find(|claim| {
+        claim.attempted_qso.local_id == local_id
+            && claim.provider == provider
+            && claim.revision == operation_id
+            && claim.create_operation_id.as_deref() == Some(operation_id)
+    }) else {
+        return false;
+    };
+    store
+        .complete_upload_claim(&claim, UploadCompletion::NotSent, None)
+        .await
+        .unwrap_or(false)
+}
+
+async fn ensure_resolved_create_sync(
+    store: &dyn qsoripper_core::storage::LogbookStore,
+    local_id: &str,
+    provider: qsoripper_core::storage::CreateSyncProvider,
+) -> Result<(), String> {
+    match store.has_unresolved_create_sync(local_id, provider).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(
+            "The prior upload result is unknown. Check the remote log before another upload."
+                .to_string(),
+        ),
+        Err(_) => Err("Could not check the prior upload.".to_string()),
     }
 }
 
@@ -546,15 +664,15 @@ impl LogbookService for DeveloperLogbookService {
             .log_qso_with_station_profile(qso, active_station_profile.as_ref())
             .await
             .map_err(map_logbook_error)?;
-        let (sync_success, sync_error) = if request.sync_to_qrz {
-            self.run_per_op_qrz_sync(&engine, &mut stored).await
+        let (sync_success, sync_error, _) = if request.sync_to_qrz {
+            self.run_per_op_qrz_sync(&engine, &mut stored, None).await
         } else {
-            (false, None)
+            (false, None, false)
         };
-        let (lotw_sync_success, lotw_sync_error) = if request.sync_to_lotw {
-            self.run_per_op_lotw_sync(&engine, &mut stored).await
+        let (lotw_sync_success, lotw_sync_error, _) = if request.sync_to_lotw {
+            self.run_per_op_lotw_sync(&engine, &mut stored, None).await
         } else {
-            (false, None)
+            (false, None, false)
         };
 
         Ok(Response::new(LogQsoResponse {
@@ -577,20 +695,357 @@ impl LogbookService for DeveloperLogbookService {
             .qso
             .ok_or_else(|| Status::invalid_argument("UpdateQso requires a qso payload."))?;
         let mut stored = engine.update_qso(qso).await.map_err(map_logbook_error)?;
-        let (sync_success, sync_error) = if request.sync_to_qrz {
-            self.run_per_op_qrz_sync(&engine, &mut stored).await
+        let (sync_success, sync_error, _) = if request.sync_to_qrz {
+            self.run_per_op_qrz_sync(&engine, &mut stored, None).await
         } else {
-            (false, None)
+            (false, None, false)
         };
-        let (lotw_sync_success, lotw_sync_error) = if request.sync_to_lotw {
-            self.run_per_op_lotw_sync(&engine, &mut stored).await
+        let (lotw_sync_success, lotw_sync_error, _) = if request.sync_to_lotw {
+            self.run_per_op_lotw_sync(&engine, &mut stored, None).await
         } else {
-            (false, None)
+            (false, None, false)
         };
 
         Ok(Response::new(UpdateQsoResponse {
             success: true,
             error: None,
+            sync_success,
+            sync_error,
+            lotw_sync_success,
+            lotw_sync_error,
+        }))
+    }
+
+    async fn get_logbook_identity(
+        &self,
+        _request: Request<GetLogbookIdentityRequest>,
+    ) -> Result<Response<GetLogbookIdentityResponse>, Status> {
+        let engine = self.runtime_config.logbook_engine().await;
+        let logbook_id = engine
+            .logbook_store()
+            .logbook_identity()
+            .await
+            .map_err(map_storage_error)?;
+        Ok(Response::new(GetLogbookIdentityResponse { logbook_id }))
+    }
+
+    async fn list_unresolved_uploads(
+        &self,
+        request: Request<qsoripper_core::proto::qsoripper::services::ListUnresolvedUploadsRequest>,
+    ) -> Result<
+        Response<qsoripper_core::proto::qsoripper::services::ListUnresolvedUploadsResponse>,
+        Status,
+    > {
+        use qsoripper_core::proto::qsoripper::services::{
+            ListUnresolvedUploadsResponse, UnresolvedUpload, UnresolvedUploadState,
+        };
+        let engine = self.runtime_config.logbook_engine().await;
+        let store = engine.logbook_store();
+        if store.logbook_identity().await.map_err(map_storage_error)?
+            != request.into_inner().expected_logbook_id
+        {
+            return Err(Status::failed_precondition(
+                "The active logbook has changed.",
+            ));
+        }
+        let mut uploads = Vec::new();
+        for claim in store
+            .list_upload_claims()
+            .await
+            .map_err(map_storage_error)?
+        {
+            let lease = store
+                .try_upload_lease(&claim.attempted_qso.local_id, claim.provider)
+                .await
+                .map_err(map_storage_error)?;
+            let state = if lease.is_some() {
+                UnresolvedUploadState::Unknown
+            } else {
+                UnresolvedUploadState::InFlight
+            };
+            uploads.push(UnresolvedUpload {
+                local_id: claim.attempted_qso.local_id.clone(),
+                provider: i32::from(claim.provider.number()),
+                revision: claim.revision,
+                attempted_qso: Some(claim.attempted_qso),
+                attempted_at: Some(claim.attempted_at),
+                state: state as i32,
+            });
+        }
+        Ok(Response::new(ListUnresolvedUploadsResponse { uploads }))
+    }
+
+    async fn resolve_unresolved_upload(
+        &self,
+        request: Request<
+            qsoripper_core::proto::qsoripper::services::ResolveUnresolvedUploadRequest,
+        >,
+    ) -> Result<
+        Response<qsoripper_core::proto::qsoripper::services::ResolveUnresolvedUploadResponse>,
+        Status,
+    > {
+        use qsoripper_core::proto::qsoripper::services::{
+            RemoteUploadProvider, ResolveUnresolvedUploadResponse, UploadReconciliationAction,
+        };
+        use qsoripper_core::storage::{CreateSyncProvider, UploadCompletion};
+        let request = request.into_inner();
+        let provider = match RemoteUploadProvider::try_from(request.provider) {
+            Ok(RemoteUploadProvider::Qrz) => CreateSyncProvider::Qrz,
+            Ok(RemoteUploadProvider::Lotw) => CreateSyncProvider::Lotw,
+            _ => return Err(Status::invalid_argument("A valid provider is required.")),
+        };
+        let action = UploadReconciliationAction::try_from(request.action)
+            .map_err(|_| Status::invalid_argument("A valid decision is required."))?;
+        let completion = match action {
+            UploadReconciliationAction::AlreadyUploaded => {
+                if provider == CreateSyncProvider::Qrz
+                    && request.qrz_logid.as_deref().is_none_or(|id| {
+                        id.is_empty()
+                            || id.len() > 256
+                            || !id.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                            })
+                    })
+                {
+                    return Err(Status::invalid_argument(
+                        "A verified QRZ record ID is required.",
+                    ));
+                }
+                if provider == CreateSyncProvider::Lotw && request.qrz_logid.is_some() {
+                    return Err(Status::invalid_argument(
+                        "LoTW does not use a QRZ record ID.",
+                    ));
+                }
+                UploadCompletion::Succeeded {
+                    qrz_logid: request.qrz_logid.map(|id| id.trim().to_string()),
+                }
+            }
+            UploadReconciliationAction::VerifiedNotUploadedAllowRetry => {
+                if request.qrz_logid.is_some() {
+                    return Err(Status::invalid_argument(
+                        "A QRZ record ID is not valid for this decision.",
+                    ));
+                }
+                UploadCompletion::NotSent
+            }
+            UploadReconciliationAction::Unspecified => {
+                return Err(Status::invalid_argument("A valid decision is required."))
+            }
+        };
+        let engine = self.runtime_config.logbook_engine().await;
+        let store = engine.logbook_store();
+        if store.logbook_identity().await.map_err(map_storage_error)? != request.expected_logbook_id
+        {
+            return Err(Status::failed_precondition(
+                "The active logbook has changed.",
+            ));
+        }
+        let _lease = store
+            .try_upload_lease(&request.local_id, provider)
+            .await
+            .map_err(map_storage_error)?
+            .ok_or_else(|| Status::failed_precondition("The upload is still in progress."))?;
+        let claim = store
+            .list_upload_claims()
+            .await
+            .map_err(map_storage_error)?
+            .into_iter()
+            .find(|claim| {
+                claim.attempted_qso.local_id == request.local_id
+                    && claim.provider == provider
+                    && claim.revision == request.expected_revision
+            })
+            .ok_or_else(|| Status::aborted("The upload changed. Refresh the list."))?;
+        if !store
+            .complete_upload_claim(&claim, completion, Some(action as i32))
+            .await
+            .map_err(map_storage_error)?
+        {
+            return Err(Status::aborted("The upload changed. Refresh the list."));
+        }
+        Ok(Response::new(ResolveUnresolvedUploadResponse {}))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the RPC coordinates one atomic local save and its remote outcomes"
+    )]
+    async fn log_qso_once(
+        &self,
+        request: Request<LogQsoOnceRequest>,
+    ) -> Result<Response<LogQsoOnceResponse>, Status> {
+        use qsoripper_core::storage::{CreateOnceResult, CreateOperation};
+        let request = request.into_inner();
+        let parse_id = |value: &str| -> Result<String, Status> {
+            let id = uuid::Uuid::parse_str(value)
+                .map_err(|_| Status::invalid_argument("A valid UUID is required."))?;
+            if id.is_nil() {
+                return Err(Status::invalid_argument("A nonzero UUID is required."));
+            }
+            Ok(id.to_string())
+        };
+        let operation_id = parse_id(&request.operation_id)?;
+        let expected_logbook_id = parse_id(&request.expected_logbook_id)?;
+        let input = request
+            .qso
+            .ok_or_else(|| Status::invalid_argument("QSO is required."))?;
+        let digest = qsoripper_core::application::idempotency_digest::canonical_log_qso_digest(
+            &input,
+            request.sync_to_qrz,
+            request.sync_to_lotw,
+        )
+        .map_err(|_| Status::invalid_argument("Invalid QSO request."))?
+        .to_vec();
+        let (engine, station) = self.runtime_config.logbook_context().await;
+        let store = engine.logbook_store();
+        if store.logbook_identity().await.map_err(map_storage_error)? != expected_logbook_id {
+            return Err(Status::failed_precondition(
+                "The active logbook has changed.",
+            ));
+        }
+        if let Some(existing) = store
+            .get_create_operation(&operation_id)
+            .await
+            .map_err(map_storage_error)?
+        {
+            if existing.request_digest != digest {
+                return Err(Status::already_exists(
+                    "Operation ID was used for a different request.",
+                ));
+            }
+            return Ok(Response::new(
+                create_once_response(store, existing, false).await?,
+            ));
+        }
+        let mut qso = match qsoripper_core::application::logbook::LogbookEngine::prepare_log_qso_with_station_profile(input, station.as_ref()) {
+            Ok(qso) => qso,
+            Err(LogbookError::Validation(_)) => {
+                let rejected = CreateOperation {
+                    operation_id,
+                    request_digest: digest,
+                    local_id: String::new(),
+                    qrz_sync_state: 0,
+                    lotw_sync_state: 0,
+                    qrz_logid: None,
+                };
+                let winner = match store.reject_qso_once(&expected_logbook_id, &rejected).await.map_err(map_storage_error)? {
+                    CreateOnceResult::Inserted(winner) | CreateOnceResult::Replayed(winner) => winner,
+                    CreateOnceResult::DifferentRequest => return Err(Status::already_exists("Operation ID was used for a different request.")),
+                    CreateOnceResult::WrongLogbook => return Err(Status::failed_precondition("The active logbook has changed.")),
+                };
+                return Ok(Response::new(create_once_response(store, winner, false).await?));
+            }
+            Err(error) => return Err(map_logbook_error(error)),
+        };
+        let mut operation = CreateOperation {
+            operation_id,
+            request_digest: digest,
+            local_id: qso.local_id.clone(),
+            qrz_sync_state: if request.sync_to_qrz {
+                LogQsoOnceSyncState::Pending as i32
+            } else {
+                LogQsoOnceSyncState::NotRequested as i32
+            },
+            lotw_sync_state: if request.sync_to_lotw {
+                LogQsoOnceSyncState::Pending as i32
+            } else {
+                LogQsoOnceSyncState::NotRequested as i32
+            },
+            qrz_logid: None,
+        };
+        match store
+            .create_qso_once(&expected_logbook_id, &operation, &qso)
+            .await
+            .map_err(map_storage_error)?
+        {
+            CreateOnceResult::Replayed(existing) => {
+                return Ok(Response::new(
+                    create_once_response(store, existing, false).await?,
+                ))
+            }
+            CreateOnceResult::DifferentRequest => {
+                return Err(Status::already_exists(
+                    "Operation ID was used for a different request.",
+                ))
+            }
+            CreateOnceResult::WrongLogbook => {
+                return Err(Status::failed_precondition(
+                    "The active logbook has changed.",
+                ))
+            }
+            CreateOnceResult::Inserted(_) => {}
+        }
+        let mut duplicate_review = false;
+        if request.sync_to_qrz {
+            let (_, error, _) = self
+                .run_per_op_qrz_sync(&engine, &mut qso, Some(&operation.operation_id))
+                .await;
+            duplicate_review = error.as_deref() == Some(sync::DUPLICATE_REVIEW_MESSAGE);
+            operation = store
+                .get_create_operation(&operation.operation_id)
+                .await
+                .map_err(map_storage_error)?
+                .ok_or_else(|| Status::internal("Create operation is unavailable."))?;
+        }
+        if request.sync_to_lotw {
+            self.run_per_op_lotw_sync(&engine, &mut qso, Some(&operation.operation_id))
+                .await;
+            operation = store
+                .get_create_operation(&operation.operation_id)
+                .await
+                .map_err(map_storage_error)?
+                .ok_or_else(|| Status::internal("Create operation is unavailable."))?;
+        }
+        let mut response = create_once_response(store, operation, true).await?;
+        if duplicate_review && response.qrz_sync_state == LogQsoOnceSyncState::Unknown as i32 {
+            response.qrz_sync_error = Some(sync::DUPLICATE_REVIEW_MESSAGE.to_string());
+        }
+        Ok(Response::new(response))
+    }
+
+    async fn merge_qso_update(
+        &self,
+        request: Request<MergeQsoUpdateRequest>,
+    ) -> Result<Response<MergeQsoUpdateResponse>, Status> {
+        let engine = self.runtime_config.logbook_engine().await;
+        let request = request.into_inner();
+        let base = request
+            .base_qso
+            .ok_or_else(|| Status::invalid_argument("Original QSO is required."))?;
+        let desired = request
+            .qso
+            .ok_or_else(|| Status::invalid_argument("Updated QSO is required."))?;
+        let mut stored = match engine
+            .merge_qso_update_resolved(
+                base,
+                desired,
+                request.resolution_current,
+                &request.resolutions,
+            )
+            .await
+        {
+            Ok(qso) => qso,
+            Err(LogbookError::EditConflict { current, groups }) => {
+                return Ok(Response::new(merge_conflict_response(*current, groups)));
+            }
+            Err(error) => return Err(map_logbook_error(error)),
+        };
+        let (sync_success, sync_error, _) = if request.sync_to_qrz {
+            self.run_per_op_qrz_sync(&engine, &mut stored, None).await
+        } else {
+            (false, None, false)
+        };
+        let (lotw_sync_success, lotw_sync_error, _) = if request.sync_to_lotw {
+            self.run_per_op_lotw_sync(&engine, &mut stored, None).await
+        } else {
+            (false, None, false)
+        };
+        Ok(Response::new(MergeQsoUpdateResponse {
+            result: Some(
+                qsoripper_core::proto::qsoripper::services::merge_qso_update_response::Result::Qso(
+                    stored,
+                ),
+            ),
             sync_success,
             sync_error,
             lotw_sync_success,
@@ -614,8 +1069,8 @@ impl LogbookService for DeveloperLogbookService {
             .map_err(map_logbook_error)?;
 
         let has_logid = deleted.qrz_logid.as_deref().is_some_and(|s| !s.is_empty());
-        let queued = request.delete_from_qrz && has_logid;
-        let qrz_delete_error = if request.delete_from_qrz && !has_logid {
+        let queued = deleted.pending_remote_delete;
+        let qrz_delete_error = if request.delete_from_qrz && !has_logid && !queued {
             Some("QSO has no QRZ logid — it may not have been synced yet.".into())
         } else {
             None
@@ -1856,9 +2311,76 @@ fn parse_storage_backend(value: &str) -> Result<StorageBackendKind, Box<dyn std:
     }
 }
 
+fn merge_conflict_response(
+    current: qsoripper_core::proto::qsoripper::domain::QsoRecord,
+    groups: Vec<qsoripper_core::proto::qsoripper::services::QsoMergeConflictGroup>,
+) -> MergeQsoUpdateResponse {
+    use qsoripper_core::proto::qsoripper::services::merge_qso_update_response::Result as MergeResult;
+    MergeQsoUpdateResponse {
+        result: Some(MergeResult::Conflict(QsoMergeConflict {
+            current_qso: Some(current),
+            groups,
+        })),
+        sync_success: false,
+        sync_error: None,
+        lotw_sync_success: false,
+        lotw_sync_error: None,
+    }
+}
+
+async fn create_once_response(
+    store: &dyn qsoripper_core::storage::LogbookStore,
+    operation: qsoripper_core::storage::CreateOperation,
+    inserted: bool,
+) -> Result<LogQsoOnceResponse, Status> {
+    if operation.local_id.is_empty() {
+        return Ok(LogQsoOnceResponse {
+            disposition: LogQsoOnceDisposition::Rejected as i32,
+            ..Default::default()
+        });
+    }
+    let stored = store
+        .get_qso(&operation.local_id)
+        .await
+        .map_err(map_storage_error)?;
+    let state = match &stored {
+        Some(qso) if qso.deleted_at.is_some() => LogQsoOnceQsoState::Deleted,
+        Some(_) => LogQsoOnceQsoState::Active,
+        None => LogQsoOnceQsoState::Purged,
+    };
+    let reported_sync = |value: i32| {
+        if value == LogQsoOnceSyncState::Pending as i32 {
+            LogQsoOnceSyncState::Unknown as i32
+        } else {
+            value
+        }
+    };
+    Ok(LogQsoOnceResponse {
+        local_id: operation.local_id,
+        disposition: if inserted {
+            LogQsoOnceDisposition::Inserted as i32
+        } else {
+            LogQsoOnceDisposition::Replayed as i32
+        },
+        qso_state: state as i32,
+        qrz_sync_state: reported_sync(operation.qrz_sync_state),
+        lotw_sync_state: reported_sync(operation.lotw_sync_state),
+        qrz_logid: stored.and_then(|qso| qso.qrz_logid),
+        qrz_sync_error: None,
+        lotw_sync_error: None,
+    })
+}
+
+fn map_storage_error(error: StorageError) -> Status {
+    map_logbook_error(LogbookError::Storage(error))
+}
+
 fn map_logbook_error(error: LogbookError) -> Status {
     match error {
-        LogbookError::NoActiveStationProfile => Status::failed_precondition(error.to_string()),
+        LogbookError::NoActiveStationProfile
+        | LogbookError::AtomicUpdateUnsupported
+        | LogbookError::RemoteDeleteInProgress
+        | LogbookError::RemoteDeleteUnknown => Status::failed_precondition(error.to_string()),
         LogbookError::Validation(message) => Status::invalid_argument(message),
         LogbookError::NotFound(local_id) => {
             Status::not_found(format!("QSO '{local_id}' was not found."))
@@ -1866,10 +2388,14 @@ fn map_logbook_error(error: LogbookError) -> Status {
         LogbookError::AlreadyDeleted(local_id) => Status::failed_precondition(format!(
             "QSO '{local_id}' is deleted; restore it before updating."
         )),
+        LogbookError::EditConflict { .. } => Status::aborted("QSO changed in another client."),
+        LogbookError::ConcurrentUpdate => Status::aborted(error.to_string()),
         LogbookError::Storage(StorageError::Duplicate { entity, key }) => {
             Status::already_exists(format!("{entity} '{key}' already exists."))
         }
-        LogbookError::Storage(other) => Status::internal(other.to_string()),
+        LogbookError::Storage(_) => {
+            Status::internal("The logbook operation could not be completed.")
+        }
     }
 }
 
@@ -1979,6 +2505,41 @@ fn non_empty_string(value: &str) -> Option<String> {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn create_storage_errors_do_not_expose_backend_details() {
+        for error in [
+            super::StorageError::backend("synthetic-sensitive-marker"),
+            super::StorageError::CorruptData("synthetic-sensitive-marker".into()),
+        ] {
+            let status = super::map_storage_error(error);
+            assert_eq!(status.code(), tonic::Code::Internal);
+            assert!(!status.message().contains("synthetic-sensitive-marker"));
+        }
+    }
+    #[test]
+    fn merge_conflict_response_contains_large_current_record_and_groups() {
+        use qsoripper_core::proto::qsoripper::domain::QsoRecord;
+        use qsoripper_core::proto::qsoripper::services::{
+            merge_qso_update_response::Result as MergeResult, QsoMergeConflictGroup,
+        };
+        let current = QsoRecord {
+            local_id: "id".into(),
+            notes: Some("x".repeat(32_000)),
+            ..Default::default()
+        };
+        let group = QsoMergeConflictGroup {
+            field_paths: vec!["extra_fields".into()],
+            extra_field_keys: vec!["APP_TEST".into()],
+        };
+        let response = super::merge_conflict_response(current.clone(), vec![group.clone()]);
+        assert!(matches!(response.result, Some(MergeResult::Conflict(_))));
+        let Some(MergeResult::Conflict(conflict)) = response.result else {
+            return;
+        };
+        assert_eq!(conflict.current_qso, Some(current));
+        assert_eq!(conflict.groups, vec![group]);
+        assert!(!response.sync_success);
+    }
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
@@ -2403,6 +2964,107 @@ mod tests {
             .error
             .as_deref()
             .is_some_and(|error| error.contains("network request failed")));
+    }
+
+    #[tokio::test]
+    async fn unsent_create_cleanup_handles_a_concurrent_delete() {
+        use qsoripper_core::proto::qsoripper::services::LogQsoOnceSyncState;
+        use qsoripper_core::storage::{CreateOperation, CreateSyncProvider, EngineStorage};
+        for storage in [
+            Arc::new(qsoripper_storage_memory::MemoryStorage::new()) as Arc<dyn EngineStorage>,
+            Arc::new(
+                qsoripper_storage_sqlite::SqliteStorageBuilder::new()
+                    .in_memory()
+                    .build()
+                    .unwrap(),
+            ),
+        ] {
+            let store = storage.logbook();
+            let mut qso = sample_qso_without_station_callsign("W1AW");
+            qso.local_id = "deleted-create".into();
+            let operation = CreateOperation {
+                operation_id: "op-deleted".into(),
+                request_digest: vec![1],
+                local_id: qso.local_id.clone(),
+                qrz_sync_state: LogQsoOnceSyncState::Pending as i32,
+                lotw_sync_state: LogQsoOnceSyncState::NotRequested as i32,
+                qrz_logid: None,
+            };
+            store
+                .create_qso_once(&store.logbook_identity().await.unwrap(), &operation, &qso)
+                .await
+                .unwrap();
+            let engine = qsoripper_core::application::logbook::LogbookEngine::new(storage.clone());
+            assert!(
+                engine
+                    .delete_qso(&qso.local_id, true)
+                    .await
+                    .unwrap()
+                    .pending_remote_delete
+            );
+            assert!(
+                super::mark_create_upload_not_sent(
+                    store,
+                    &qso.local_id,
+                    CreateSyncProvider::Qrz,
+                    Some(&operation.operation_id)
+                )
+                .await
+            );
+            assert!(store.list_upload_claims().await.unwrap().is_empty());
+            assert!(
+                !store
+                    .get_qso(&qso.local_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pending_remote_delete
+            );
+            assert_eq!(
+                store
+                    .get_create_operation(&operation.operation_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .qrz_sync_state,
+                LogQsoOnceSyncState::Failed as i32
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn later_per_operation_uploads_block_unresolved_creates() {
+        use qsoripper_core::proto::qsoripper::services::LogQsoOnceSyncState;
+        use qsoripper_core::storage::CreateOperation;
+        let service = test_logbook_service(test_runtime_config_with_logbook(
+            StorageBackendKind::Memory,
+            None,
+            true,
+        ));
+        let engine = service.runtime_config.logbook_engine().await;
+        let store = engine.logbook_store();
+        let mut qso = sample_qso_without_station_callsign("W1AW");
+        qso.local_id = "pending-upload".to_string();
+        let operation = CreateOperation {
+            operation_id: "op".into(),
+            request_digest: vec![1],
+            local_id: qso.local_id.clone(),
+            qrz_sync_state: LogQsoOnceSyncState::Unknown as i32,
+            lotw_sync_state: LogQsoOnceSyncState::Pending as i32,
+            qrz_logid: None,
+        };
+        store
+            .create_qso_once(&store.logbook_identity().await.unwrap(), &operation, &qso)
+            .await
+            .unwrap();
+        for (_, error, _) in [
+            service.run_per_op_qrz_sync(&engine, &mut qso, None).await,
+            service.run_per_op_lotw_sync(&engine, &mut qso, None).await,
+        ] {
+            assert!(error
+                .as_deref()
+                .is_some_and(|message| message.contains("prior upload result is unknown")));
+        }
     }
 
     #[tokio::test]
@@ -3162,6 +3824,189 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idempotent_log_marks_unsent_provider_preflight_failures_failed() {
+        use crate::{LogQsoOnceRequest, LogQsoOnceSyncState};
+        use qsoripper_core::storage::CreateSyncProvider;
+        let service = test_logbook_service(test_runtime_config_with_logbook(
+            StorageBackendKind::Memory,
+            None,
+            true,
+        ));
+        let engine = service.runtime_config.logbook_engine().await;
+        let identity = engine.logbook_store().logbook_identity().await.unwrap();
+        let request = LogQsoOnceRequest {
+            operation_id: "bdd0f40c-e80c-4f2c-9814-8ad4b3ed551a".into(),
+            expected_logbook_id: identity,
+            qso: Some(QsoRecord {
+                worked_callsign: "K1TEST".into(),
+                utc_timestamp: Some(Timestamp {
+                    seconds: 1_731_600_000,
+                    nanos: 123,
+                }),
+                band: Band::Band20m as i32,
+                mode: Mode::Cw as i32,
+                ..Default::default()
+            }),
+            sync_to_qrz: true,
+            sync_to_lotw: true,
+        };
+        let first = LogbookService::log_qso_once(&service, Request::new(request.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(first.qrz_sync_state, LogQsoOnceSyncState::Failed as i32);
+        assert_eq!(first.lotw_sync_state, LogQsoOnceSyncState::Failed as i32);
+        let replay = LogbookService::log_qso_once(&service, Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(replay.qrz_sync_state, LogQsoOnceSyncState::Failed as i32);
+        assert_eq!(replay.lotw_sync_state, LogQsoOnceSyncState::Failed as i32);
+        assert!(!engine
+            .logbook_store()
+            .has_unresolved_create_sync(&first.local_id, CreateSyncProvider::Qrz)
+            .await
+            .unwrap());
+        assert!(!engine
+            .logbook_store()
+            .has_unresolved_create_sync(&first.local_id, CreateSyncProvider::Lotw)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn idempotent_log_replays_and_survives_purge() {
+        use crate::{
+            GetLogbookIdentityRequest, LogQsoOnceDisposition, LogQsoOnceQsoState, LogQsoOnceRequest,
+        };
+        let service = test_logbook_service(test_runtime_config_with_logbook(
+            StorageBackendKind::Memory,
+            None,
+            true,
+        ));
+        let identity = LogbookService::get_logbook_identity(
+            &service,
+            Request::new(GetLogbookIdentityRequest {}),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .logbook_id;
+        let request = LogQsoOnceRequest {
+            operation_id: "398fb924-d975-4bc2-952e-cda764b7fc90".into(),
+            expected_logbook_id: identity,
+            qso: Some(QsoRecord {
+                worked_callsign: "K1TEST".into(),
+                utc_timestamp: Some(Timestamp {
+                    seconds: 1_731_600_000,
+                    nanos: 123,
+                }),
+                band: Band::Band20m as i32,
+                mode: Mode::Cw as i32,
+                ..Default::default()
+            }),
+            sync_to_qrz: false,
+            sync_to_lotw: false,
+        };
+        let first = LogbookService::log_qso_once(&service, Request::new(request.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(first.disposition, LogQsoOnceDisposition::Inserted as i32);
+        assert_eq!(first.qso_state, LogQsoOnceQsoState::Active as i32);
+        let replay = LogbookService::log_qso_once(&service, Request::new(request.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(replay.disposition, LogQsoOnceDisposition::Replayed as i32);
+        assert_eq!(replay.local_id, first.local_id);
+        let mut changed = request.clone();
+        changed.qso.as_mut().unwrap().worked_callsign = "K2TEST".into();
+        assert_eq!(
+            LogbookService::log_qso_once(&service, Request::new(changed))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::AlreadyExists
+        );
+        let mut wrong = request.clone();
+        wrong.expected_logbook_id = "b9673a8e-e791-42bf-86bc-001c81f1397e".into();
+        assert_eq!(
+            LogbookService::log_qso_once(&service, Request::new(wrong))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        let engine = service.runtime_config.logbook_engine().await;
+        assert!(engine
+            .logbook_store()
+            .delete_qso(&first.local_id)
+            .await
+            .unwrap());
+        let purged = LogbookService::log_qso_once(&service, Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(purged.qso_state, LogQsoOnceQsoState::Purged as i32);
+        assert_eq!(purged.local_id, first.local_id);
+    }
+
+    #[tokio::test]
+    async fn idempotent_log_rejection_is_stable_and_does_not_save() {
+        use crate::{GetLogbookIdentityRequest, LogQsoOnceDisposition, LogQsoOnceRequest};
+        let service = test_logbook_service(test_runtime_config_with_logbook(
+            StorageBackendKind::Memory,
+            None,
+            true,
+        ));
+        let identity = LogbookService::get_logbook_identity(
+            &service,
+            Request::new(GetLogbookIdentityRequest {}),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .logbook_id;
+        let request = LogQsoOnceRequest {
+            operation_id: "398fb924-d975-4bc2-952e-cda764b7fc90".into(),
+            expected_logbook_id: identity,
+            qso: Some(QsoRecord::default()),
+            ..Default::default()
+        };
+        let first = LogbookService::log_qso_once(&service, Request::new(request.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(first.disposition, LogQsoOnceDisposition::Rejected as i32);
+        assert!(first.local_id.is_empty());
+        let replay = LogbookService::log_qso_once(&service, Request::new(request.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(first, replay);
+        let mut changed = request;
+        changed.qso.as_mut().unwrap().worked_callsign = "K7TEST".into();
+        assert_eq!(
+            LogbookService::log_qso_once(&service, Request::new(changed))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::AlreadyExists
+        );
+        let engine = service.runtime_config.logbook_engine().await;
+        assert_eq!(
+            engine
+                .logbook_store()
+                .qso_counts()
+                .await
+                .unwrap()
+                .local_qso_count,
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn log_qso_replaces_caller_owned_identity_station_and_sync_metadata() {
         let service = test_logbook_service(test_runtime_config_with_logbook(
             StorageBackendKind::Memory,
@@ -3247,6 +4092,34 @@ mod tests {
         drop(service);
         if sqlite_path.exists() {
             fs::remove_file(sqlite_path).expect("remove sqlite test database");
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_delete_reports_existing_remote_intent() {
+        let service = test_logbook_service(test_runtime_config_with_logbook(
+            StorageBackendKind::Memory,
+            None,
+            true,
+        ));
+        let engine = service.runtime_config.logbook_engine().await;
+        let mut qso = sample_qso_without_station_callsign("W1AW");
+        qso.local_id = "queued-delete".into();
+        qso.qrz_logid = Some("12345".into());
+        engine.logbook_store().insert_qso(&qso).await.unwrap();
+        for requested in [true, false] {
+            let response = LogbookService::delete_qso(
+                &service,
+                Request::new(DeleteQsoRequest {
+                    local_id: qso.local_id.clone(),
+                    delete_from_qrz: requested,
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert!(response.remote_delete_queued);
+            assert!(response.qrz_delete_error.is_none());
         }
     }
 

@@ -349,6 +349,12 @@ const ADV_METADATA_FIELDS: &[Field] = &[
     Field::ExtraFields,
 ];
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReportOwnership {
+    pub(crate) sent: bool,
+    pub(crate) received: bool,
+}
+
 /// State of the QSO entry form (basic + advanced fields).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LogForm {
@@ -388,6 +394,8 @@ pub(crate) struct LogForm {
     pub(crate) rst_sent: String,
     /// RST received report string.
     pub(crate) rst_rcvd: String,
+    /// Whether each report was explicitly changed by the operator.
+    pub(crate) report_ownership: ReportOwnership,
     /// Short comment.
     pub(crate) comment: String,
     /// Operator notes.
@@ -544,6 +552,7 @@ impl LogForm {
             station_callsign: String::new(),
             rst_sent: String::new(),
             rst_rcvd: String::new(),
+            report_ownership: ReportOwnership::default(),
             comment: String::new(),
             notes: String::new(),
             tx_power: String::new(),
@@ -738,8 +747,12 @@ impl LogForm {
     /// Update RST defaults to match the currently selected mode.
     pub(crate) fn on_mode_change(&mut self) {
         let rst = default_rst_for_mode(self.mode_idx);
-        self.rst_sent = rst.to_string();
-        self.rst_rcvd = rst.to_string();
+        if !self.report_ownership.sent {
+            self.rst_sent = rst.to_string();
+        }
+        if !self.report_ownership.received {
+            self.rst_rcvd = rst.to_string();
+        }
     }
 
     /// Return a mutable reference to the focused field's text buffer.

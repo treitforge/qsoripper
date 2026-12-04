@@ -11,6 +11,18 @@ namespace QsoRipper.Engine.QrzLogbook.Tests;
 public sealed class AdifCodecTests
 {
     [Fact]
+    public void Parse_marks_portable_import_grids_unverified()
+    {
+        const string adif = "<CALL:6>W1AW/8<GRIDSQUARE:4>FN31<EOR><CALL:4>W1AW<GRIDSQUARE:4>FN31<EOR><CALL:6>W1AW/8<EOR>";
+        var records = AdifCodec.ParseAdif(adif);
+        Assert.Equal(3, records.Count);
+        Assert.Equal("FN31", records[0].WorkedGrid);
+        Assert.True(records[0].WorkedGridUnverified);
+        Assert.False(records[1].WorkedGridUnverified);
+        Assert.False(records[2].WorkedGridUnverified);
+    }
+
+    [Fact]
     public void Parse_valid_adif_with_header()
     {
         const string adif = """

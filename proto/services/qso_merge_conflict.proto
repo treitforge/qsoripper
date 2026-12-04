@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/qso_record.proto";
+import "services/qso_merge_conflict_group.proto";
+
+// The current record and groups that need operator choices.
+message QsoMergeConflict {
+  // The exact current QSO used to identify the conflicts.
+  qsoripper.domain.QsoRecord current_qso = 1;
+  repeated QsoMergeConflictGroup groups = 2;
+}

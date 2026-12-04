@@ -32,7 +32,20 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     };
 
     let title = if app.qso_list_focused {
-        format!(" QSOs  {count_str}  \u{2191}\u{2193} navigate  Enter load  F2 card  D delete  Esc exit ")
+        let selected_call = app
+            .qso_selected
+            .and_then(|index| {
+                let source_index = if let Some(indices) = filtered.as_ref() {
+                    indices.get(index).copied()?
+                } else {
+                    index
+                };
+                app.recent_qsos
+                    .get(source_index)
+                    .map(|qso| qso.callsign.as_str())
+            })
+            .unwrap_or("");
+        format!(" QSOs  {count_str}  {selected_call}  \u{2191}\u{2193} navigate  Enter load  F2 card  D delete  Esc exit ")
     } else if app.search_focused {
         format!(" QSOs  {count_str}  Esc clear  \u{2193}/Enter\u{2192}list ")
     } else if !app.search_text.is_empty() {
@@ -89,21 +102,42 @@ fn visible_start(selected: Option<usize>, visible_count: usize) -> usize {
 }
 
 fn render_search_row(app: &App, frame: &mut Frame, area: Rect) {
-    let max_text = (area.width as usize).saturating_sub(10);
+    use unicode_width::UnicodeWidthChar;
+    let max_text = usize::from(area.width).saturating_sub(9);
     let chars: Vec<char> = app.search_text.chars().collect();
-    let visible: String = if chars.len() > max_text {
-        chars
-            .get(chars.len() - max_text..)
-            .map(|s| s.iter().collect())
-            .unwrap_or_default()
-    } else {
-        app.search_text.clone()
-    };
+    let cursor = app.search_cursor.min(chars.len());
+    let mut start = 0;
+    let mut width_before: usize = chars
+        .iter()
+        .take(cursor)
+        .map(|ch| ch.width().unwrap_or(0))
+        .sum();
+    while width_before > max_text {
+        if let Some(ch) = chars.get(start) {
+            width_before = width_before.saturating_sub(ch.width().unwrap_or(0));
+        }
+        start += 1;
+    }
+    let mut width = 0;
+    let mut before = String::new();
+    let mut after = String::new();
+    for (index, ch) in chars.iter().enumerate().skip(start) {
+        let next = width + ch.width().unwrap_or(0);
+        if next > max_text {
+            break;
+        }
+        width = next;
+        if index < cursor {
+            before.push(*ch);
+        } else {
+            after.push(*ch);
+        }
+    }
 
     let mut spans = vec![
         Span::styled("Search: ", Style::default().fg(Color::Magenta)),
         Span::styled(
-            visible,
+            before,
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -112,10 +146,20 @@ fn render_search_row(app: &App, frame: &mut Frame, area: Rect) {
     if app.search_focused {
         spans.push(Span::styled("|", Style::default().fg(Color::Yellow)));
     }
+    spans.push(Span::styled(
+        after,
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    ));
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "table layout and rendering are kept together"
+)]
 fn render_table(
     app: &App,
     filtered: &[&crate::app::RecentQso],
@@ -123,6 +167,14 @@ fn render_table(
     frame: &mut Frame,
     area: Rect,
 ) {
+    let callsign_cap = if area.width < 98 { 16 } else { 24 };
+    let callsign_min = if area.width < 98 { 9 } else { 10 };
+    let callsign_width = filtered
+        .iter()
+        .map(|qso| qso.callsign.chars().count())
+        .max()
+        .unwrap_or_default()
+        .clamp(callsign_min, callsign_cap);
     let header_cells = [
         "Date",
         "UTC",
@@ -155,7 +207,7 @@ fn render_table(
         Row::new(vec![
             Cell::from(qso.date.as_str()),
             Cell::from(qso.utc.as_str()),
-            Cell::from(qso.callsign.as_str()).style(
+            Cell::from(visible_callsign(&qso.callsign, callsign_width)).style(
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -175,7 +227,7 @@ fn render_table(
     let wide_widths = [
         Constraint::Length(10),
         Constraint::Length(5),
-        Constraint::Length(10),
+        Constraint::Length(u16::try_from(callsign_width).unwrap_or(24)),
         Constraint::Length(5),
         Constraint::Length(6),
         Constraint::Length(5),
@@ -187,7 +239,7 @@ fn render_table(
     let compact_widths = [
         Constraint::Length(10),
         Constraint::Length(5),
-        Constraint::Length(9),
+        Constraint::Length(u16::try_from(callsign_width).unwrap_or(16)),
         Constraint::Length(4),
         Constraint::Length(5),
         Constraint::Length(4),
@@ -226,6 +278,15 @@ fn render_table(
     });
 
     frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn visible_callsign(callsign: &str, width: usize) -> String {
+    if callsign.chars().count() <= width {
+        return callsign.to_string();
+    }
+    let mut text: String = callsign.chars().take(width.saturating_sub(1)).collect();
+    text.push('…');
+    text
 }
 
 #[cfg(test)]
@@ -300,7 +361,10 @@ mod tests {
             .draw(|frame| render(&app, frame, frame.area()))
             .unwrap();
         let text = screen_text(&terminal);
-        let selected_line = text.lines().find(|line| line.contains("N0TWO")).unwrap();
+        let selected_line = text
+            .lines()
+            .find(|line| line.contains("N0TWO") && line.contains("2026-07-08"))
+            .unwrap();
         assert!(
             selected_line.contains("> "),
             "selection marker missing:\n{text}"
@@ -314,6 +378,46 @@ mod tests {
         let text = screen_text(&terminal);
         let row = text.lines().find(|line| line.contains("N0TWO")).unwrap();
         assert!(!row.contains("> "), "inactive row marked:\n{text}");
+    }
+
+    #[test]
+    fn portable_callsign_is_visible_in_compact_table() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut app = App::new("http://localhost:50051".to_string());
+        app.recent_qsos.push(sample_qso("KH6/K7ABC/P", ""));
+        terminal
+            .draw(|frame| render(&app, frame, frame.area()))
+            .unwrap();
+        assert!(screen_text(&terminal).contains("KH6/K7ABC/P"));
+    }
+
+    #[test]
+    fn selected_long_callsign_is_available_in_the_title() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut app = App::new("http://localhost:50051".to_string());
+        app.recent_qsos
+            .push(sample_qso("PREFIX/K7ABC/VERY-LONG-PORTABLE", ""));
+        app.qso_list_focused = true;
+        app.qso_selected = Some(0);
+        terminal
+            .draw(|frame| render(&app, frame, frame.area()))
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("PREFIX/K7ABC/VERY-LONG-PORTABLE"));
+        assert!(text.contains('…'));
+    }
+
+    #[test]
+    fn search_cursor_renders_at_the_edit_position() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut app = App::new("http://localhost:50051".to_string());
+        app.search_focused = true;
+        app.search_text = "A雪B".into();
+        app.search_cursor = 1;
+        terminal
+            .draw(|frame| render(&app, frame, frame.area()))
+            .unwrap();
+        assert!(screen_text(&terminal).contains("Search: A|雪"));
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect) {
         ("F5/F6", "Adv tabs"),
         ("F8", "Rig ctrl"),
         ("F10", "Log QSO (Alt+Enter)"),
+        ("F11", "Uploads"),
         ("Esc", "Clear QSO"),
         ("Ctrl+Bksp", "Clear field"),
         ("Ctrl+Q", "Quit"),

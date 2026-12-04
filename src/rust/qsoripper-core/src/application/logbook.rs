@@ -81,6 +81,19 @@ impl LogbookEngine {
     /// [`LogbookError::Storage`] when the configured backend rejects the write.
     pub async fn log_qso_with_station_profile(
         &self,
+        qso: QsoRecord,
+        active_station_profile: Option<&crate::proto::qsoripper::domain::StationProfile>,
+    ) -> Result<QsoRecord, LogbookError> {
+        let qso = Self::prepare_log_qso_with_station_profile(qso, active_station_profile)?;
+        self.storage.logbook().insert_qso(&qso).await?;
+        Ok(qso)
+    }
+
+    /// Prepare a validated QSO for atomic creation by a storage adapter.
+    ///
+    /// # Errors
+    /// Returns an error when station context or required values are missing.
+    pub fn prepare_log_qso_with_station_profile(
         mut qso: QsoRecord,
         active_station_profile: Option<&crate::proto::qsoripper::domain::StationProfile>,
     ) -> Result<QsoRecord, LogbookError> {
@@ -97,6 +110,7 @@ impl LogbookEngine {
         qso.qrz_bookid = None;
         qso.deleted_at = None;
         qso.pending_remote_delete = false;
+        qso.worked_grid_unverified = false;
         qso.lotw_sent = None;
         qso.lotw_received = None;
         qso.lotw_sent_status = QslStatus::Unspecified as i32;
@@ -108,12 +122,13 @@ impl LogbookEngine {
         materialize_station_snapshot_for_create(&mut qso, Some(active_station_profile));
         normalize_qso_for_persistence(&mut qso);
         validate_qso_for_persistence(&qso)?;
+        validate_client_reports(&qso, None)?;
+        validate_client_coordinates(&qso, None)?;
 
         let now = now_timestamp();
         qso.created_at = Some(now);
         qso.updated_at = Some(now);
 
-        self.storage.logbook().insert_qso(&qso).await?;
         Ok(qso)
     }
 
@@ -125,7 +140,15 @@ impl LogbookEngine {
     /// fields, [`LogbookError::NotFound`] when the local ID does not exist,
     /// [`LogbookError::AlreadyDeleted`] when the existing record is soft-deleted,
     /// and [`LogbookError::Storage`] when the backend write fails.
-    pub async fn update_qso(&self, mut qso: QsoRecord) -> Result<QsoRecord, LogbookError> {
+    pub async fn update_qso(&self, qso: QsoRecord) -> Result<QsoRecord, LogbookError> {
+        self.update_qso_inner(qso, true).await
+    }
+
+    async fn update_qso_inner(
+        &self,
+        mut qso: QsoRecord,
+        validate_reports: bool,
+    ) -> Result<QsoRecord, LogbookError> {
         let local_id = qso.local_id.trim().to_string();
         if local_id.is_empty() {
             return Err(LogbookError::Validation(
@@ -139,52 +162,7 @@ impl LogbookEngine {
         if existing.deleted_at.is_some() {
             return Err(LogbookError::AlreadyDeleted(qso.local_id));
         }
-        qso.local_id.clone_from(&existing.local_id);
-        qso.station_callsign.clone_from(&existing.station_callsign);
-        qso.station_snapshot.clone_from(&existing.station_snapshot);
-        qso.deleted_at.clone_from(&existing.deleted_at);
-        qso.pending_remote_delete = existing.pending_remote_delete;
-        qso.lotw_sent = existing.lotw_sent;
-        qso.lotw_received = existing.lotw_received;
-        qso.lotw_sent_status = existing.lotw_sent_status;
-        qso.lotw_received_status = existing.lotw_received_status;
-        qso.lotw_sent_date.clone_from(&existing.lotw_sent_date);
-        qso.lotw_received_date
-            .clone_from(&existing.lotw_received_date);
-        qso.lotw_sync_status = if matches!(
-            LotwSyncStatus::try_from(existing.lotw_sync_status),
-            Ok(LotwSyncStatus::Uploaded | LotwSyncStatus::Confirmed)
-        ) {
-            LotwSyncStatus::Modified as i32
-        } else {
-            existing.lotw_sync_status
-        };
-        normalize_qso_for_persistence(&mut qso);
-        validate_qso_for_persistence(&qso)?;
-
-        qso.created_at = existing.created_at.or_else(|| Some(now_timestamp()));
-        qso.updated_at = Some(now_timestamp());
-
-        // The engine — not the client — is the source of truth for `sync_status`.
-        // Per the engine specification (docs/architecture/engine-specification.md
-        // §UpdateQso step 4): "If the QSO was previously synced, set
-        // `sync_status` to `SYNC_STATUS_MODIFIED`." This keeps the QRZ logid
-        // attached to the row so the next bulk sync can issue a REPLACE instead
-        // of stranding the local correction.
-        //
-        // For any other prior state (LocalOnly, Modified, Conflict) we preserve
-        // `existing.sync_status` rather than trust the inbound record, since
-        // clients typically round-trip whatever value they read and have no
-        // authority to advance the sync state on their own. A per-operation
-        // sync attempted by the server layer is what flips Modified → Synced
-        // after a successful REPLACE.
-        qso.sync_status = if existing.sync_status == SyncStatus::Synced as i32 {
-            SyncStatus::Modified as i32
-        } else {
-            existing.sync_status
-        };
-        qso.qrz_logid.clone_from(&existing.qrz_logid);
-        qso.qrz_bookid.clone_from(&existing.qrz_bookid);
+        let qso = prepare_qso_update(qso, &existing, validate_reports)?;
 
         let updated = self.storage.logbook().update_qso(&qso).await?;
         if updated {
@@ -192,6 +170,92 @@ impl LogbookEngine {
         } else {
             Err(LogbookError::NotFound(qso.local_id))
         }
+    }
+
+    /// Merge a client's changes against the current record and commit atomically.
+    ///
+    /// # Errors
+    /// Returns a conflict when both sides changed the same field differently.
+    pub async fn merge_qso_update(
+        &self,
+        base: QsoRecord,
+        desired: QsoRecord,
+    ) -> Result<QsoRecord, LogbookError> {
+        self.merge_qso_update_resolved(base, desired, None, &[])
+            .await
+    }
+
+    /// Merge a QSO with optional choices for the exact conflict snapshot.
+    ///
+    /// # Errors
+    /// Returns a conflict if the record changed or a choice is invalid.
+    pub async fn merge_qso_update_resolved(
+        &self,
+        base: QsoRecord,
+        desired: QsoRecord,
+        resolution_current: Option<QsoRecord>,
+        resolutions: &[crate::proto::qsoripper::services::QsoMergeResolution],
+    ) -> Result<QsoRecord, LogbookError> {
+        let local_id = desired.local_id.trim();
+        if local_id.is_empty() || base.local_id != local_id {
+            return Err(LogbookError::Validation(
+                "base and updated QSO must have the same local_id.".into(),
+            ));
+        }
+        if !self
+            .storage
+            .logbook()
+            .supports_atomic_qso_compare_and_swap()
+        {
+            return Err(LogbookError::AtomicUpdateUnsupported);
+        }
+        if resolution_current.is_none() && !resolutions.is_empty() {
+            return Err(LogbookError::Validation(
+                "Conflict choices require the displayed current QSO.".into(),
+            ));
+        }
+        // Re-read and re-merge when another writer wins the conditional update.
+        for _ in 0..8 {
+            let existing = self
+                .storage
+                .logbook()
+                .get_qso(local_id)
+                .await?
+                .ok_or_else(|| LogbookError::NotFound(local_id.to_string()))?;
+            if existing.deleted_at.is_some() {
+                return Err(LogbookError::AlreadyDeleted(local_id.to_string()));
+            }
+            let merged = if let Some(shown) = &resolution_current {
+                if !crate::domain::qso::qso_semantically_equal(shown, &existing) {
+                    let groups = super::qso_merge::merge_qso(&base, &desired, &existing)
+                        .err()
+                        .unwrap_or_default();
+                    return Err(LogbookError::EditConflict {
+                        current: Box::new(existing),
+                        groups,
+                    });
+                }
+                super::qso_merge::resolve_qso(&base, &desired, &existing, resolutions)
+                    .map_err(|message| LogbookError::Validation(message.into()))?
+            } else {
+                super::qso_merge::merge_qso(&base, &desired, &existing).map_err(|groups| {
+                    LogbookError::EditConflict {
+                        current: Box::new(existing.clone()),
+                        groups,
+                    }
+                })?
+            };
+            let replacement = prepare_qso_update(merged, &existing, true)?;
+            if self
+                .storage
+                .logbook()
+                .update_qso_if_unchanged(&existing, &replacement)
+                .await?
+            {
+                return Ok(replacement);
+            }
+        }
+        Err(LogbookError::ConcurrentUpdate)
     }
 
     /// Soft-delete a QSO by local identifier, optionally queuing a remote delete
@@ -213,29 +277,29 @@ impl LogbookEngine {
             ));
         }
 
-        let existing = self.storage.logbook().get_qso(local_id).await?;
-        let mut existing = existing.ok_or_else(|| LogbookError::NotFound(local_id.to_string()))?;
-
-        // Idempotent: re-deleting an already soft-deleted row is a no-op
-        // success that may upgrade pending_remote_delete if the caller asks.
-        let already_deleted = existing.deleted_at.is_some();
-        let now = now_timestamp();
-        let pending =
-            queue_remote_delete && !existing.qrz_logid.as_deref().unwrap_or("").is_empty();
-
-        if !already_deleted {
-            existing.deleted_at = Some(now);
+        let store = self.storage.logbook();
+        if !store.supports_atomic_qso_compare_and_swap() {
+            return Err(LogbookError::AtomicUpdateUnsupported);
         }
-        if pending {
-            existing.pending_remote_delete = true;
+        for _ in 0..8 {
+            let existing = store
+                .get_qso(local_id)
+                .await?
+                .ok_or_else(|| LogbookError::NotFound(local_id.to_string()))?;
+            let mut replacement = existing.clone();
+            let now = now_timestamp();
+            if replacement.deleted_at.is_none() {
+                replacement.deleted_at = Some(now);
+            }
+            replacement.updated_at = Some(now);
+            if let Some(stored) = store
+                .soft_delete_qso_if_unchanged(&existing, &replacement, queue_remote_delete)
+                .await?
+            {
+                return Ok(stored);
+            }
         }
-        existing.updated_at = Some(now);
-
-        let updated = self.storage.logbook().update_qso(&existing).await?;
-        if !updated {
-            return Err(LogbookError::NotFound(local_id.to_string()));
-        }
-        Ok(existing)
+        Err(LogbookError::ConcurrentUpdate)
     }
 
     /// Restore a soft-deleted QSO by clearing `deleted_at` and
@@ -254,28 +318,42 @@ impl LogbookEngine {
             ));
         }
 
-        let existing = self.storage.logbook().get_qso(local_id).await?;
-        let mut existing = existing.ok_or_else(|| LogbookError::NotFound(local_id.to_string()))?;
-
-        let was_deleted = existing.deleted_at.is_some();
-        existing.deleted_at = None;
-        existing.pending_remote_delete = false;
-
-        // If the row was never synced (no qrz_logid), restoring should mark it
-        // for upload again so a future sync picks it up.
-        if was_deleted
-            && existing.sync_status == SyncStatus::Synced as i32
-            && existing.qrz_logid.as_deref().unwrap_or("").is_empty()
-        {
-            existing.sync_status = SyncStatus::LocalOnly as i32;
+        let store = self.storage.logbook();
+        if !store.supports_atomic_qso_compare_and_swap() {
+            return Err(LogbookError::AtomicUpdateUnsupported);
         }
-        existing.updated_at = Some(now_timestamp());
-
-        let updated = self.storage.logbook().update_qso(&existing).await?;
-        if !updated {
-            return Err(LogbookError::NotFound(local_id.to_string()));
+        let _lease = store
+            .try_upload_lease(local_id, crate::storage::CreateSyncProvider::Qrz)
+            .await?
+            .ok_or(LogbookError::RemoteDeleteInProgress)?;
+        if store.has_unresolved_qrz_delete(local_id).await? {
+            return Err(LogbookError::RemoteDeleteUnknown);
         }
-        Ok(existing)
+        for _ in 0..8 {
+            let existing = store
+                .get_qso(local_id)
+                .await?
+                .ok_or_else(|| LogbookError::NotFound(local_id.to_string()))?;
+            let mut replacement = existing.clone();
+            let was_deleted = replacement.deleted_at.is_some();
+            replacement.deleted_at = None;
+            replacement.pending_remote_delete = false;
+
+            if was_deleted
+                && replacement.sync_status == SyncStatus::Synced as i32
+                && replacement.qrz_logid.as_deref().unwrap_or("").is_empty()
+            {
+                replacement.sync_status = SyncStatus::LocalOnly as i32;
+            }
+            replacement.updated_at = Some(now_timestamp());
+            if store
+                .update_qso_if_unchanged(&existing, &replacement)
+                .await?
+            {
+                return Ok(replacement);
+            }
+        }
+        Err(LogbookError::ConcurrentUpdate)
     }
 
     /// Retrieve a persisted QSO by local identifier.
@@ -376,18 +454,36 @@ impl LogbookEngine {
         diagnostic: Option<&AdifImportDiagnostic>,
     ) -> Result<AdifImportSummary, LogbookError> {
         let mut summary = AdifImportSummary::default();
+        let mut unverified_grid_count = 0_u32;
 
-        for (index, qso) in qsos.into_iter().enumerate() {
-            let outcome = self
-                .import_single_adif_qso(index + 1, qso, active_station_profile, refresh, diagnostic)
-                .await?;
+        for (index, mut qso) in qsos.into_iter().enumerate() {
+            let has_unverified_grid = qso.worked_callsign.contains('/')
+                && qso
+                    .worked_grid
+                    .as_deref()
+                    .is_some_and(|grid| !grid.trim().is_empty());
+            qso.worked_grid_unverified = has_unverified_grid;
+            let outcome = Box::pin(self.import_single_adif_qso(
+                index + 1,
+                qso,
+                active_station_profile,
+                refresh,
+                diagnostic,
+            ))
+            .await?;
 
             match outcome.kind {
                 AdifImportOutcomeKind::Imported => {
                     summary.records_imported = summary.records_imported.saturating_add(1);
+                    if has_unverified_grid {
+                        unverified_grid_count = unverified_grid_count.saturating_add(1);
+                    }
                 }
                 AdifImportOutcomeKind::Updated => {
                     summary.records_updated = summary.records_updated.saturating_add(1);
+                    if has_unverified_grid {
+                        unverified_grid_count = unverified_grid_count.saturating_add(1);
+                    }
                 }
                 AdifImportOutcomeKind::Skipped => {
                     summary.records_skipped = summary.records_skipped.saturating_add(1);
@@ -398,6 +494,12 @@ impl LogbookEngine {
                 summary.affected_qsos.push(qso);
             }
             summary.warnings.extend(outcome.warnings);
+        }
+
+        if unverified_grid_count > 0 {
+            summary.warnings.push(format!(
+                "Imported or refreshed QSOs with slash callsigns and unverified grid sources: {unverified_grid_count}."
+            ));
         }
 
         Ok(summary)
@@ -491,40 +593,9 @@ impl LogbookEngine {
             }
 
             if refresh {
-                if let Some(diagnostic) = diagnostic {
-                    if let Some(current_note) =
-                        qso.extra_fields.get(&diagnostic.extra_field_key).cloned()
-                    {
-                        let effective_note = existing
-                            .extra_fields
-                            .get(&diagnostic.extra_field_key)
-                            .map_or(current_note.as_str(), String::as_str);
-                        set_import_diagnostic(&mut qso, diagnostic, effective_note);
-                    }
-                }
-                let merged = merge_qso_for_refresh(existing.clone(), &qso);
-                let mut comparable_existing = existing;
-                comparable_existing.updated_at = merged.updated_at;
-                if comparable_existing == merged {
-                    warnings.push(format!(
-                        "Record {record_number}: duplicate skipped; matched an existing QSO and import data did not change it."
-                    ));
-                    return Ok(AdifImportOutcome {
-                        kind: AdifImportOutcomeKind::Skipped,
-                        affected_qso: None,
-                        warnings,
-                    });
-                }
-                let updated = self.update_qso(merged).await?;
-                warnings.push(format!(
-                    "Record {record_number}: refreshed existing record '{}'.",
-                    updated.local_id
-                ));
-                return Ok(AdifImportOutcome {
-                    kind: AdifImportOutcomeKind::Updated,
-                    affected_qso: Some(updated),
-                    warnings,
-                });
+                return self
+                    .refresh_import_duplicate(record_number, &existing, &qso, diagnostic, warnings)
+                    .await;
             }
 
             warnings.push(format!(
@@ -546,6 +617,80 @@ impl LogbookEngine {
         Ok(AdifImportOutcome {
             kind: AdifImportOutcomeKind::Imported,
             affected_qso: Some(stored),
+            warnings,
+        })
+    }
+
+    async fn refresh_import_duplicate(
+        &self,
+        record_number: usize,
+        existing: &QsoRecord,
+        qso: &QsoRecord,
+        diagnostic: Option<&AdifImportDiagnostic>,
+        mut warnings: Vec<String>,
+    ) -> Result<AdifImportOutcome, LogbookError> {
+        if !self
+            .storage
+            .logbook()
+            .supports_atomic_qso_compare_and_swap()
+        {
+            return Err(LogbookError::AtomicUpdateUnsupported);
+        }
+        // Rebuild the import from the latest row after each competing write.
+        for _ in 0..8 {
+            let Some(current) = self.storage.logbook().get_qso(&existing.local_id).await? else {
+                break;
+            };
+            if current.deleted_at.is_some() || !same_refresh_identity(existing, &current) {
+                break;
+            }
+            let mut import = qso.clone();
+            if let Some(diagnostic) = diagnostic {
+                if let Some(current_note) = import
+                    .extra_fields
+                    .get(&diagnostic.extra_field_key)
+                    .cloned()
+                {
+                    let effective_note = current
+                        .extra_fields
+                        .get(&diagnostic.extra_field_key)
+                        .map_or(current_note.as_str(), String::as_str);
+                    set_import_diagnostic(&mut import, diagnostic, effective_note);
+                }
+            }
+            let merged = merge_qso_for_refresh(current.clone(), &import);
+            let mut comparable_current = current.clone();
+            comparable_current.updated_at = merged.updated_at;
+            if crate::domain::qso::qso_semantically_equal(&comparable_current, &merged) {
+                warnings.push(format!("Record {record_number}: duplicate skipped; matched an existing QSO and import data did not change it."));
+                return Ok(AdifImportOutcome {
+                    kind: AdifImportOutcomeKind::Skipped,
+                    affected_qso: None,
+                    warnings,
+                });
+            }
+            let updated = prepare_qso_update(merged, &current, false)?;
+            if self
+                .storage
+                .logbook()
+                .update_qso_if_unchanged(&current, &updated)
+                .await?
+            {
+                warnings.push(format!(
+                    "Record {record_number}: refreshed existing record '{}'.",
+                    updated.local_id
+                ));
+                return Ok(AdifImportOutcome {
+                    kind: AdifImportOutcomeKind::Updated,
+                    affected_qso: Some(updated),
+                    warnings,
+                });
+            }
+        }
+        warnings.push(format!("Record {record_number}: refresh skipped because the existing QSO changed or is unavailable."));
+        Ok(AdifImportOutcome {
+            kind: AdifImportOutcomeKind::Skipped,
+            affected_qso: None,
             warnings,
         })
     }
@@ -652,6 +797,53 @@ impl LogbookSyncStatus {
     }
 }
 
+fn prepare_qso_update(
+    mut qso: QsoRecord,
+    existing: &QsoRecord,
+    validate_reports: bool,
+) -> Result<QsoRecord, LogbookError> {
+    qso.local_id.clone_from(&existing.local_id);
+    qso.station_callsign.clone_from(&existing.station_callsign);
+    qso.station_snapshot.clone_from(&existing.station_snapshot);
+    qso.deleted_at.clone_from(&existing.deleted_at);
+    qso.pending_remote_delete = existing.pending_remote_delete;
+    qso.lotw_sent = existing.lotw_sent;
+    qso.lotw_received = existing.lotw_received;
+    qso.lotw_sent_status = existing.lotw_sent_status;
+    qso.lotw_received_status = existing.lotw_received_status;
+    qso.lotw_sent_date.clone_from(&existing.lotw_sent_date);
+    qso.lotw_received_date
+        .clone_from(&existing.lotw_received_date);
+    qso.lotw_sync_status = if matches!(
+        LotwSyncStatus::try_from(existing.lotw_sync_status),
+        Ok(LotwSyncStatus::Uploaded | LotwSyncStatus::Confirmed)
+    ) {
+        LotwSyncStatus::Modified as i32
+    } else {
+        existing.lotw_sync_status
+    };
+    normalize_qso_for_persistence(&mut qso);
+    if validate_reports {
+        qso.worked_grid_unverified =
+            qso.worked_grid == existing.worked_grid && existing.worked_grid_unverified;
+    }
+    validate_qso_for_persistence(&qso)?;
+    if validate_reports {
+        validate_client_reports(&qso, Some(existing))?;
+        validate_client_coordinates(&qso, Some(existing))?;
+    }
+    qso.created_at = existing.created_at.or_else(|| Some(now_timestamp()));
+    qso.updated_at = Some(now_timestamp());
+    qso.sync_status = if existing.sync_status == SyncStatus::Synced as i32 {
+        SyncStatus::Modified as i32
+    } else {
+        existing.sync_status
+    };
+    qso.qrz_logid.clone_from(&existing.qrz_logid);
+    qso.qrz_bookid.clone_from(&existing.qrz_bookid);
+    Ok(qso)
+}
+
 /// Errors returned by logbook workflows before they are translated to transport status codes.
 #[derive(Debug, Error)]
 pub enum LogbookError {
@@ -667,6 +859,26 @@ pub enum LogbookError {
     /// The QSO is soft-deleted and must be restored before it can be updated.
     #[error("QSO '{0}' is deleted; restore it before updating.")]
     AlreadyDeleted(String),
+    /// The operator's changes conflict with changes already stored.
+    #[error("QSO changed in another client.")]
+    EditConflict {
+        /// The exact record used to identify the conflict.
+        current: Box<QsoRecord>,
+        /// Fields that must be resolved together.
+        groups: Vec<crate::proto::qsoripper::services::QsoMergeConflictGroup>,
+    },
+    /// The row changed repeatedly while attempting a conditional update.
+    #[error("QSO changed repeatedly during update; try again.")]
+    ConcurrentUpdate,
+    /// The storage adapter cannot safely apply a protected update.
+    #[error("The active storage backend does not support atomic protected updates.")]
+    AtomicUpdateUnsupported,
+    /// A QRZ operation holds the QSO lock.
+    #[error("A QRZ operation is in progress. Retry restore after sync finishes.")]
+    RemoteDeleteInProgress,
+    /// A prior QRZ deletion has no confirmed outcome.
+    #[error("QRZ deletion status is unknown. Retry QRZ sync before restoring.")]
+    RemoteDeleteUnknown,
     /// The underlying storage layer failed to complete the requested operation.
     #[error(transparent)]
     Storage(#[from] StorageError),
@@ -723,6 +935,79 @@ fn set_import_diagnostic(
         diagnostic.extra_field_key.clone(),
         effective_note.to_string(),
     );
+}
+
+fn validate_client_coordinates(
+    qso: &QsoRecord,
+    existing: Option<&QsoRecord>,
+) -> Result<(), LogbookError> {
+    use crate::domain::qso::optional_double_semantically_equal;
+    for (name, value, previous) in [
+        (
+            "worked_latitude",
+            qso.worked_latitude,
+            existing.and_then(|q| q.worked_latitude),
+        ),
+        (
+            "worked_longitude",
+            qso.worked_longitude,
+            existing.and_then(|q| q.worked_longitude),
+        ),
+        (
+            "worked_altitude_meters",
+            qso.worked_altitude_meters,
+            existing.and_then(|q| q.worked_altitude_meters),
+        ),
+    ] {
+        if value.is_some_and(|v| !v.is_finite())
+            && !optional_double_semantically_equal(value, previous)
+        {
+            return Err(LogbookError::Validation(format!("{name} must be finite.")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_client_reports(
+    qso: &QsoRecord,
+    existing: Option<&QsoRecord>,
+) -> Result<(), LogbookError> {
+    for (name, report, previous) in [
+        (
+            "rst_sent",
+            qso.rst_sent.as_ref(),
+            existing.and_then(|q| q.rst_sent.as_ref()),
+        ),
+        (
+            "rst_received",
+            qso.rst_received.as_ref(),
+            existing.and_then(|q| q.rst_received.as_ref()),
+        ),
+    ] {
+        let Some(report) = report else { continue };
+        for (field, value, old_value, max) in [
+            (
+                "readability",
+                report.readability,
+                previous.and_then(|r| r.readability),
+                5,
+            ),
+            (
+                "strength",
+                report.strength,
+                previous.and_then(|r| r.strength),
+                9,
+            ),
+            ("tone", report.tone, previous.and_then(|r| r.tone), 9),
+        ] {
+            if value != old_value && value.is_some_and(|value| value == 0 || value > max) {
+                return Err(LogbookError::Validation(format!(
+                    "{name}.{field} must be between 1 and {max}."
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_qso_for_persistence(qso: &QsoRecord) -> Result<(), LogbookError> {
@@ -876,6 +1161,18 @@ fn adif_import_fingerprint(qso: &QsoRecord) -> String {
 /// `created_at`, `sync_status`, `qrz_logid`, `qrz_bookid`) and QSL confirmation
 /// fields are always preserved from the existing record. Extra fields are merged
 /// key-by-key (import keys overwrite, existing keys not in import are preserved).
+#[allow(deprecated)]
+fn same_refresh_identity(original: &QsoRecord, current: &QsoRecord) -> bool {
+    original.station_callsign == current.station_callsign
+        && original.worked_callsign == current.worked_callsign
+        && original.utc_timestamp == current.utc_timestamp
+        && original.band == current.band
+        && original.mode == current.mode
+        && original.submode == current.submode
+        && original.frequency_hz == current.frequency_hz
+        && original.frequency_khz == current.frequency_khz
+}
+
 fn merge_qso_for_refresh(mut existing: QsoRecord, import: &QsoRecord) -> QsoRecord {
     // Core contact fields — always take from import (they matched for duplicate).
     existing
@@ -917,7 +1214,14 @@ fn merge_qso_for_refresh(mut existing: QsoRecord, import: &QsoRecord) -> QsoReco
         &mut existing.worked_operator_name,
         import.worked_operator_name.as_deref(),
     );
-    merge_optional_str(&mut existing.worked_grid, import.worked_grid.as_deref());
+    if import
+        .worked_grid
+        .as_deref()
+        .is_some_and(|grid| !grid.trim().is_empty())
+    {
+        merge_optional_str(&mut existing.worked_grid, import.worked_grid.as_deref());
+        existing.worked_grid_unverified = import.worked_grid_unverified;
+    }
     merge_optional_str(
         &mut existing.worked_country,
         import.worked_country.as_deref(),

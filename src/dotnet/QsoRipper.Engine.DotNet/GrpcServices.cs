@@ -4,6 +4,7 @@ using Grpc.Core;
 using QsoRipper.Domain;
 using QsoRipper.Engine.DotNet.Lotw;
 using QsoRipper.Engine.Lookup;
+using QsoRipper.Engine.Storage;
 using QsoRipper.Services;
 using Timestamp = Google.Protobuf.WellKnownTypes.Timestamp;
 
@@ -254,6 +255,41 @@ internal sealed class ManagedLogbookGrpcService(ManagedEngineState state)
 {
     private const int ListFlushInterval = 32;
     private static readonly WriteOptions BufferedListWrite = new(WriteFlags.BufferHint);
+
+    public override Task<GetLogbookIdentityResponse> GetLogbookIdentity(GetLogbookIdentityRequest request, ServerCallContext context)
+        => Task.FromResult(state.GetLogbookIdentity());
+
+    public override Task<ListUnresolvedUploadsResponse> ListUnresolvedUploads(ListUnresolvedUploadsRequest request, ServerCallContext context)
+    {
+        try
+        { return Task.FromResult(state.ListUnresolvedUploads(request)); }
+        catch (LogbookIdentityMismatchException ex) { throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message)); }
+        catch (LogQsoOnceValidationException ex) { throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message)); }
+    }
+
+    public override Task<ResolveUnresolvedUploadResponse> ResolveUnresolvedUpload(ResolveUnresolvedUploadRequest request, ServerCallContext context)
+    {
+        try
+        { return Task.FromResult(state.ResolveUnresolvedUpload(request)); }
+        catch (LogbookIdentityMismatchException ex) { throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message)); }
+        catch (LogQsoOnceValidationException ex) { throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message)); }
+        catch (ArgumentException ex) { throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message)); }
+        catch (InvalidOperationException ex) { throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message)); }
+    }
+
+    public override Task<LogQsoOnceResponse> LogQsoOnce(LogQsoOnceRequest request, ServerCallContext context)
+    {
+        try
+        {
+            return Task.FromResult(state.LogQsoOnce(request));
+        }
+        catch (LogbookIdentityMismatchException ex) { throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message)); }
+        catch (LogQsoOperationMismatchException ex) { throw new RpcException(new Status(StatusCode.AlreadyExists, ex.Message)); }
+        catch (NoActiveStationProfileException ex) { throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message)); }
+        catch (LogQsoOnceValidationException ex) { throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message)); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { throw new RpcException(new Status(StatusCode.Internal, "The QSO operation could not be completed.")); }
+    }
+
     public override Task<LogQsoResponse> LogQso(LogQsoRequest request, ServerCallContext context)
     {
         try
@@ -294,6 +330,17 @@ internal sealed class ManagedLogbookGrpcService(ManagedEngineState state)
         }
     }
 
+    public override Task<MergeQsoUpdateResponse> MergeQsoUpdate(MergeQsoUpdateRequest request, ServerCallContext context)
+    {
+        try
+        { return Task.FromResult(state.MergeQsoUpdate(request)); }
+        catch (QsoMergeConflictException ex) { throw new RpcException(new Status(StatusCode.Aborted, ex.Message)); }
+        catch (QsoSoftDeletedException ex) { throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message)); }
+        catch (KeyNotFoundException ex) { throw new RpcException(new Status(StatusCode.NotFound, ex.Message)); }
+        catch (ArgumentException ex) { throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message)); }
+        catch (InvalidOperationException ex) { throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message)); }
+    }
+
     public override Task<DeleteQsoResponse> DeleteQso(DeleteQsoRequest request, ServerCallContext context)
     {
         DeleteQsoOutcome outcome;
@@ -304,6 +351,10 @@ internal sealed class ManagedLogbookGrpcService(ManagedEngineState state)
         catch (ArgumentException ex)
         {
             throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message));
         }
         if (!outcome.Found)
         {
@@ -333,7 +384,15 @@ internal sealed class ManagedLogbookGrpcService(ManagedEngineState state)
             throw new RpcException(new Status(StatusCode.InvalidArgument, "RestoreQso requires a non-empty local_id."));
         }
 
-        var outcome = state.RestoreQso(request.LocalId);
+        RestoreQsoOutcome outcome;
+        try
+        {
+            outcome = state.RestoreQso(request.LocalId);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message));
+        }
         if (!outcome.Found)
         {
             throw new RpcException(new Status(StatusCode.NotFound, $"QSO '{request.LocalId}' was not found."));
@@ -364,10 +423,15 @@ internal sealed class ManagedLogbookGrpcService(ManagedEngineState state)
         var localIds = request.LocalIds.Count > 0 ? (IReadOnlyList<string>)request.LocalIds : null;
         var olderThan = request.OlderThan is not null ? request.OlderThan.ToDateTimeOffset() : (DateTimeOffset?)null;
 
-        var outcome = state.PurgeDeletedQsos(
-            localIds,
-            olderThan,
-            request.IncludePendingRemoteDeletes);
+        PurgeDeletedQsosOutcome outcome;
+        try
+        {
+            outcome = state.PurgeDeletedQsos(localIds, olderThan, request.IncludePendingRemoteDeletes);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message));
+        }
 
         return Task.FromResult(new PurgeDeletedQsosResponse
         {

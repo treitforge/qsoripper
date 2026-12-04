@@ -17,11 +17,16 @@
 #include <string.h>
 #include <time.h>
 #include <stdint.h>
+#include <limits.h>
 #include <ctype.h>
 #include "qsoripper_ffi.h"
 #include "backend_ffi_gate.h"
 #include "json_parser.h"
 #include "app.h"
+#include "extra_fields.h"
+#include "extra_editor.h"
+#include "conflict_editor.h"
+#include "upload_review.h"
 
 /* ── Compile-time settings ─────────────────────────────────────────────── */
 
@@ -44,6 +49,8 @@
 /* ── Menu item IDs ─────────────────────────────────────────────────────── */
 
 #define IDM_FILE_EXIT        1001
+#define IDM_FILE_PENDING     1002
+#define IDM_FILE_UPLOAD_REVIEW 1003
 #define IDM_HELP_KEYBOARD    1101
 #define IDM_HELP_ABOUT       1102
 
@@ -55,6 +62,9 @@
 #define WM_APP_WEATHER_DONE  (WM_APP + 5)
 #define WM_APP_QSO_DETAIL_DONE (WM_APP + 6)
 #define WM_APP_QSO_DELETE_DONE (WM_APP + 7)
+#define WM_APP_PENDING_DONE  (WM_APP + 8)
+#define WM_APP_PENDING_ACK_FAILED (WM_APP + 9)
+#define WM_APP_UPLOAD_REVIEW_DONE (WM_APP + 10)
 
 /* ── Color palette (Win2K classic theme) ────────────────────────────────── */
 
@@ -261,6 +271,8 @@ typedef struct {
     int loaded;
     char local_id[64];
     QsrQsoDetail detail;
+    struct QsrEditSession *session;
+    ExtraMap extra_fields;
 } QsoDetailLoadResult;
 
 typedef struct {
@@ -335,6 +347,8 @@ typedef struct {
     char worked_operator_callsign[32];
     char worked_name[64];
     char worked_grid[16];
+    char imported_grid[16];
+    int imported_grid_unverified;
     char worked_country[64];
     char worked_dxcc[16];
     char worked_cq_zone[16];
@@ -504,6 +518,31 @@ typedef int32_t (*fn_qsr_update_qso_hz)(struct QsrClient *, const struct QsrUpda
 typedef int32_t (*fn_qsr_log_qso_hz_reports)(struct QsrClient *, const struct QsrLogQsoRequest *, struct QsrLogQsoResult *, uint64_t, const char *, const char *);
 typedef int32_t (*fn_qsr_update_qso_hz_reports)(struct QsrClient *, const struct QsrUpdateQsoRequest *, uint64_t, const char *, const char *, uint32_t);
 typedef int32_t (*fn_qsr_get_qso)(struct QsrClient *, const char *, struct QsrQsoDetail *);
+typedef int32_t (*fn_qsr_edit_open)(struct QsrClient *, const char *, struct QsrQsoDetail *, struct QsrEditSession **);
+typedef struct QsrEditSession *(*fn_qsr_edit_session_clone)(const struct QsrEditSession *);
+typedef void (*fn_qsr_edit_session_free)(struct QsrEditSession *);
+typedef struct QsrExtraFields *(*fn_qsr_edit_extra_fields)(const struct QsrEditSession *);
+typedef int32_t (*fn_qsr_edit_grid_unverified)(const struct QsrEditSession *);
+typedef size_t (*fn_qsr_extra_fields_count)(const struct QsrExtraFields *);
+typedef int32_t (*fn_qsr_extra_fields_get)(const struct QsrExtraFields *, size_t, struct QsrExtraField *);
+typedef void (*fn_qsr_extra_fields_free)(struct QsrExtraFields *);
+typedef int32_t (*fn_qsr_log_qso_structured)(struct QsrClient *, const struct QsrLogQsoRequest *, struct QsrLogQsoResult *, uint64_t, const char *, const char *, const struct QsrExtraField *, size_t);
+typedef int32_t (*fn_qsr_log_qso_once_structured)(struct QsrClient *, const struct QsrLogQsoRequest *, struct QsrLogQsoResult *, int32_t *, uint8_t *, size_t, uint64_t, const char *, const char *, const struct QsrExtraField *, size_t);
+typedef int32_t (*fn_qsr_pending_create_count)(void);
+typedef int32_t (*fn_qsr_pending_create_details)(size_t, uint8_t *, size_t, uint8_t *, size_t);
+typedef int32_t (*fn_qsr_pending_create_open)(const char *, struct QsrQsoDetail *, struct QsrExtraFields **);
+typedef int32_t (*fn_qsr_retry_pending_create)(struct QsrClient *, const char *, struct QsrLogQsoResult *, int32_t *);
+typedef int32_t (*fn_qsr_ack_pending_create)(const char *);
+typedef int32_t (*fn_qsr_list_unresolved_uploads)(struct QsrClient *, struct QsrUnresolvedUploadList **);
+typedef size_t (*fn_qsr_unresolved_upload_count)(const struct QsrUnresolvedUploadList *);
+typedef int32_t (*fn_qsr_unresolved_upload_get)(const struct QsrUnresolvedUploadList *, size_t, QsrUnresolvedUploadEntry *);
+typedef void (*fn_qsr_unresolved_upload_free)(struct QsrUnresolvedUploadList *);
+typedef int32_t (*fn_qsr_resolve_unresolved_upload)(struct QsrClient *, const char *, const char *, int32_t, const char *, int32_t, const char *);
+typedef int32_t (*fn_qsr_edit_save_structured)(struct QsrClient *, const struct QsrEditSession *, const struct QsrUpdateQsoRequest *, uint64_t, const char *, const char *, uint32_t, const struct QsrExtraField *, size_t, uint32_t, struct QsrMergeConflict **);
+typedef size_t (*fn_qsr_merge_conflict_count)(const struct QsrMergeConflict *);
+typedef struct QsrExtraFields *(*fn_qsr_merge_conflict_fields)(const struct QsrMergeConflict *, size_t, uint32_t);
+typedef int32_t (*fn_qsr_merge_conflict_resolve)(struct QsrClient *, const struct QsrMergeConflict *, const uint32_t *, size_t, struct QsrMergeConflict **);
+typedef void (*fn_qsr_merge_conflict_free)(struct QsrMergeConflict *);
 typedef int32_t (*fn_qsr_delete_qso)(struct QsrClient *, const char *);
 typedef int32_t (*fn_qsr_list_qsos)(struct QsrClient *, struct QsrQsoList *);
 typedef void (*fn_qsr_free_qso_list)(struct QsrQsoList *);
@@ -527,6 +566,31 @@ static struct {
     fn_qsr_log_qso_hz_reports pf_log_qso_hz_reports;
     fn_qsr_update_qso_hz_reports pf_update_qso_hz_reports;
     fn_qsr_get_qso          pf_get_qso;
+    fn_qsr_edit_open pf_edit_open;
+    fn_qsr_edit_session_clone pf_edit_session_clone;
+    fn_qsr_edit_session_free pf_edit_session_free;
+    fn_qsr_edit_extra_fields pf_edit_extra_fields;
+    fn_qsr_edit_grid_unverified pf_edit_grid_unverified;
+    fn_qsr_extra_fields_count pf_extra_fields_count;
+    fn_qsr_extra_fields_get pf_extra_fields_get;
+    fn_qsr_extra_fields_free pf_extra_fields_free;
+    fn_qsr_log_qso_structured pf_log_qso_structured;
+    fn_qsr_log_qso_once_structured pf_log_qso_once_structured;
+    fn_qsr_pending_create_count pf_pending_create_count;
+    fn_qsr_pending_create_details pf_pending_create_details;
+    fn_qsr_pending_create_open pf_pending_create_open;
+    fn_qsr_retry_pending_create pf_retry_pending_create;
+    fn_qsr_ack_pending_create pf_ack_pending_create;
+    fn_qsr_list_unresolved_uploads pf_list_unresolved_uploads;
+    fn_qsr_unresolved_upload_count pf_unresolved_upload_count;
+    fn_qsr_unresolved_upload_get pf_unresolved_upload_get;
+    fn_qsr_unresolved_upload_free pf_unresolved_upload_free;
+    fn_qsr_resolve_unresolved_upload pf_resolve_unresolved_upload;
+    fn_qsr_edit_save_structured pf_edit_save_structured;
+    fn_qsr_merge_conflict_count pf_merge_conflict_count;
+    fn_qsr_merge_conflict_fields pf_merge_conflict_fields;
+    fn_qsr_merge_conflict_resolve pf_merge_conflict_resolve;
+    fn_qsr_merge_conflict_free pf_merge_conflict_free;
     fn_qsr_delete_qso       pf_delete_qso;
     fn_qsr_list_qsos        pf_list_qsos;
     fn_qsr_free_qso_list    pf_free_qso_list;
@@ -539,6 +603,30 @@ static struct {
     char cli_path[MAX_PATH];
 } g_backend;
 
+static ExtraMap g_extra_map;
+static struct QsrEditSession *g_edit_session;
+static unsigned long long g_extra_revision;
+static unsigned long long g_submitted_extra_revision;
+static int g_extra_modified;
+static int g_extra_available;
+static char *g_cli_base_qso;
+static size_t g_cli_base_qso_len;
+static struct QsrMergeConflict *g_pending_conflict;
+static AppState g_conflict_form;
+static unsigned long long g_conflict_extra_revision;
+static char g_restored_rejected_id[37];
+static int g_upload_review_busy;
+
+static int StructuredFfiAvailable(void)
+{
+    return g_backend.pf_edit_open && g_backend.pf_edit_session_clone && g_backend.pf_edit_session_free &&
+           g_backend.pf_edit_extra_fields && g_backend.pf_extra_fields_count &&
+           g_backend.pf_extra_fields_get && g_backend.pf_extra_fields_free &&
+           g_backend.pf_log_qso_structured && g_backend.pf_edit_save_structured &&
+           g_backend.pf_merge_conflict_count && g_backend.pf_merge_conflict_fields &&
+           g_backend.pf_merge_conflict_resolve && g_backend.pf_merge_conflict_free;
+}
+
 /* ── Forward declarations ──────────────────────────────────────────────── */
 
 static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
@@ -546,6 +634,12 @@ static void PaintAll(HWND hwnd, HDC hdc, RECT *rc);
 static void OnKeyDown(HWND hwnd, WPARAM vk, LPARAM lp);
 static void OnChar(HWND hwnd, WPARAM ch);
 static void OnTimer(HWND hwnd);
+static int IsOperationId(const char *id);
+static void StartPendingAck(HWND hwnd, const char *id);
+static void ReviewRejectedCreate(HWND hwnd, const char *id);
+static void StartUploadReview(HWND hwnd);
+static int ParseCliQso(const char *json, QsrQsoDetail *detail);
+static void ApplyLoadedQsoDetail(const char *local_id, const QsrQsoDetail *detail);
 static void InitState(void);
 static void ClearForm(void);
 static void ApplyLookupResult(LookupResultMsg *res);
@@ -658,7 +752,9 @@ static double freq_parse_mhz(const char *s)
             size_t tail_len = strlen(tail);
             if (tail_len > 0) {
                 fractional_hz = strtoull(tail, NULL, 10);
-                if (tail_len <= 2)
+                if (tail_len == 1)
+                    fractional_hz *= 100;
+                else if (tail_len == 2)
                     fractional_hz *= 10;
             }
             return (double)whole_mhz + (double)khz / 1000.0 + (double)fractional_hz / 1000000.0;
@@ -750,16 +846,46 @@ static void FindCliPath(void)
     wcscpy_s(g_cli_path, MAX_PATH, L"QsoRipper.Cli.exe");
 }
 
-static char *RunQrCommandWithExit(const char *args, DWORD *exit_code_out)
+typedef struct {
+    HANDLE pipe;
+    unsigned char *bytes;
+    size_t length;
+} CliInput;
+
+static unsigned __stdcall WriteCliInput(void *param)
+{
+    CliInput *input = (CliInput *)param;
+    size_t offset = 0;
+    while (offset < input->length) {
+        DWORD wrote = 0;
+        DWORD chunk = input->length - offset > 65536 ? 65536 : (DWORD)(input->length - offset);
+        if (!WriteFile(input->pipe, input->bytes + offset, chunk, &wrote, NULL) || !wrote) break;
+        offset += wrote;
+    }
+    CloseHandle(input->pipe);
+    free(input->bytes);
+    free(input);
+    return 0;
+}
+
+static char *RunQrCommandWithInputExit(const char *args, const unsigned char *input_bytes,
+                                       size_t input_length, DWORD *exit_code_out, size_t *output_length_out)
 {
     SECURITY_ATTRIBUTES sa = {0};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
 
-    HANDLE hReadPipe, hWritePipe;
+    HANDLE hReadPipe, hWritePipe, inputRead = NULL, inputWrite = NULL;
     if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0))
         return NULL;
     SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
+    if (input_bytes && (!CreatePipe(&inputRead, &inputWrite, &sa, 0) ||
+        !SetHandleInformation(inputWrite, HANDLE_FLAG_INHERIT, 0))) {
+        if (inputRead) CloseHandle(inputRead);
+        if (inputWrite) CloseHandle(inputWrite);
+        CloseHandle(hReadPipe); CloseHandle(hWritePipe);
+        return NULL;
+    }
 
     /* Build wide command line: "<g_cli_path>" <args>
        g_cli_path is already wide; args is ASCII — widen it in place.
@@ -767,12 +893,16 @@ static char *RunQrCommandWithExit(const char *args, DWORD *exit_code_out)
     enum { CMD_CHARS = 8192 };
     WCHAR *wcmdline = (WCHAR *)malloc(CMD_CHARS * sizeof(WCHAR));
     if (!wcmdline) {
+        if (inputRead) CloseHandle(inputRead);
+        if (inputWrite) CloseHandle(inputWrite);
         CloseHandle(hReadPipe);
         CloseHandle(hWritePipe);
         return NULL;
     }
     int pos = _snwprintf(wcmdline, CMD_CHARS, L"\"%s\" ", g_cli_path);
     if (pos < 0 || pos >= CMD_CHARS) { /* overflow */
+        if (inputRead) CloseHandle(inputRead);
+        if (inputWrite) CloseHandle(inputWrite);
         free(wcmdline);
         CloseHandle(hReadPipe);
         CloseHandle(hWritePipe);
@@ -780,6 +910,8 @@ static char *RunQrCommandWithExit(const char *args, DWORD *exit_code_out)
     }
     /* Convert the narrow args to wide and append */
     if (!MultiByteToWideChar(CP_UTF8, 0, args, -1, wcmdline + pos, CMD_CHARS - pos)) {
+        if (inputRead) CloseHandle(inputRead);
+        if (inputWrite) CloseHandle(inputWrite);
         free(wcmdline);
         CloseHandle(hReadPipe);
         CloseHandle(hWritePipe);
@@ -791,21 +923,50 @@ static char *RunQrCommandWithExit(const char *args, DWORD *exit_code_out)
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.hStdOutput = hWritePipe;
-    si.hStdError  = hWritePipe;
-    si.hStdInput  = INVALID_HANDLE_VALUE;
+    HANDLE nullError = INVALID_HANDLE_VALUE;
+    if (input_bytes || output_length_out)
+        nullError = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if ((input_bytes || output_length_out) && nullError == INVALID_HANDLE_VALUE) {
+        if (inputRead) CloseHandle(inputRead);
+        if (inputWrite) CloseHandle(inputWrite);
+        free(wcmdline); CloseHandle(hReadPipe); CloseHandle(hWritePipe);
+        return NULL;
+    }
+    si.hStdError  = nullError != INVALID_HANDLE_VALUE ? nullError : hWritePipe;
+    si.hStdInput  = inputRead ? inputRead : INVALID_HANDLE_VALUE;
     si.wShowWindow = SW_HIDE;
 
     PROCESS_INFORMATION pi = {0};
 
     if (!CreateProcessW(NULL, wcmdline, NULL, NULL, TRUE,
                         CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        if (nullError != INVALID_HANDLE_VALUE) CloseHandle(nullError);
+        if (inputRead) CloseHandle(inputRead);
+        if (inputWrite) CloseHandle(inputWrite);
         free(wcmdline);
         CloseHandle(hReadPipe);
         CloseHandle(hWritePipe);
         return NULL;
     }
+    if (nullError != INVALID_HANDLE_VALUE) CloseHandle(nullError);
     free(wcmdline);
     CloseHandle(hWritePipe);
+    if (inputRead) CloseHandle(inputRead);
+    if (inputWrite) {
+        CliInput *input = (CliInput *)calloc(1, sizeof(*input));
+        if (input) {
+            input->bytes = (unsigned char *)malloc(input_length ? input_length : 1);
+            if (input->bytes) {
+                if (input_length) memcpy(input->bytes, input_bytes, input_length);
+                input->length = input_length;
+                input->pipe = inputWrite;
+                uintptr_t writer = _beginthreadex(NULL, 0, WriteCliInput, input, 0, NULL);
+                if (writer) CloseHandle((HANDLE)writer);
+                else { CloseHandle(inputWrite); free(input->bytes); free(input); }
+            } else { CloseHandle(inputWrite); free(input); }
+        } else CloseHandle(inputWrite);
+    }
 
     /* Read all stdout (byte stream — CLI outputs UTF-8) */
     char *output = (char *)malloc(8192);
@@ -819,7 +980,11 @@ static char *RunQrCommandWithExit(const char *args, DWORD *exit_code_out)
     DWORD totalRead = 0;
     DWORD capacity = 8192;
     for (;;) {
-        if (totalRead + 1024 > capacity) {
+        if (totalRead + 1024 >= capacity) {
+            if (capacity > MAXDWORD / 2) {
+                free(output); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(hReadPipe);
+                return NULL;
+            }
             DWORD newCapacity = capacity * 2;
             char *grown = (char *)realloc(output, newCapacity);
             if (!grown) {
@@ -839,6 +1004,7 @@ static char *RunQrCommandWithExit(const char *args, DWORD *exit_code_out)
         totalRead += bytesRead;
     }
     output[totalRead] = 0;
+    if (output_length_out) *output_length_out = totalRead;
 
     DWORD wait_result = WaitForSingleObject(pi.hProcess, 5000);
     DWORD exit_code = 1;
@@ -856,6 +1022,11 @@ static char *RunQrCommandWithExit(const char *args, DWORD *exit_code_out)
     return output;
 }
 
+static char *RunQrCommandWithExit(const char *args, DWORD *exit_code_out)
+{
+    return RunQrCommandWithInputExit(args, NULL, 0, exit_code_out, NULL);
+}
+
 static char *RunQrCommand(const char *args)
 {
     DWORD exit_code = 1;
@@ -865,6 +1036,13 @@ static char *RunQrCommand(const char *args)
 }
 
 #ifdef QSORIPPER_WIN32_TESTING
+char *qsr_test_run_qr_command_input(const char *args, const unsigned char *bytes, size_t length)
+{
+    DWORD exit_code = 1;
+    char *output = RunQrCommandWithInputExit(args, bytes, length, &exit_code, NULL);
+    if (exit_code != 0) { free(output); return NULL; }
+    return output;
+}
 void qsr_test_set_cli_path(const WCHAR *path)
 {
     if (!path) {
@@ -894,7 +1072,40 @@ void qsr_test_reset_state(void)
 {
     InitState();
     ZeroMemory(&g_backend, sizeof(g_backend));
+    g_restored_rejected_id[0] = 0;
 }
+
+static int qsr_test_pending_count_value;
+static int qsr_test_safe_log_result;
+static char qsr_test_pending_id[37];
+static int32_t qsr_test_pending_count(void) { return qsr_test_pending_count_value; }
+static int32_t qsr_test_pending_details(size_t i, uint8_t *id, size_t id_len, uint8_t *call, size_t call_len)
+{
+    if (i != 0 || !qsr_test_pending_id[0]) return -1;
+    safe_strcpy((char *)id, id_len, qsr_test_pending_id);
+    safe_strcpy((char *)call, call_len, "K1REJ");
+    return 0;
+}
+static int32_t qsr_test_pending_open(const char *id, QsrQsoDetail *detail, struct QsrExtraFields **fields)
+{ (void)id; (void)detail; (void)fields; return -1; }
+static int32_t qsr_test_pending_retry(struct QsrClient *client, const char *id, QsrLogQsoResult *out, int32_t *state)
+{ (void)client; (void)id; (void)out; (void)state; return -1; }
+static int32_t qsr_test_pending_ack(const char *id) { (void)id; return 0; }
+static int32_t qsr_test_safe_log(struct QsrClient *client, const QsrLogQsoRequest *req,
+    QsrLogQsoResult *out, int32_t *state, uint8_t *id, size_t id_size, uint64_t hz, const char *sent, const char *received,
+    const QsrExtraField *fields, size_t count)
+{
+    (void)hz; (void)sent; (void)received; (void)fields; (void)count;
+    if (qsr_test_safe_log_result) return qsr_test_safe_log_result;
+    safe_strcpy((char *)id, id_size, "00000000-0000-4000-8000-000000000001");
+    safe_strcpy((char *)out->local_id, sizeof(out->local_id), "00000000-0000-4000-8000-000000000002");
+    *state = 1;
+    return g_backend.pf_log_qso(client, req, out);
+}
+
+void qsr_test_set_pending_count(int count) { qsr_test_pending_count_value = count; }
+void qsr_test_set_safe_log_result(int result) { qsr_test_safe_log_result = result; }
+void qsr_test_disable_safe_log(void) { g_backend.pf_log_qso_once_structured = NULL; }
 
 void qsr_test_set_backend_ffi(struct QsrClient *client,
                               fn_qsr_log_qso log_qso_fn,
@@ -903,6 +1114,15 @@ void qsr_test_set_backend_ffi(struct QsrClient *client,
     g_backend.mode = BACKEND_FFI;
     g_backend.pf_log_qso = log_qso_fn;
     g_backend.pf_update_qso = update_qso_fn;
+    qsr_test_pending_count_value = 0;
+    qsr_test_safe_log_result = 0;
+    qsr_test_pending_id[0] = 0;
+    g_backend.pf_log_qso_once_structured = qsr_test_safe_log;
+    g_backend.pf_pending_create_count = qsr_test_pending_count;
+    g_backend.pf_pending_create_details = qsr_test_pending_details;
+    g_backend.pf_pending_create_open = qsr_test_pending_open;
+    g_backend.pf_retry_pending_create = qsr_test_pending_retry;
+    g_backend.pf_ack_pending_create = qsr_test_pending_ack;
     backend_ffi_gate_init(&g_backend.ffi_gate, client);
 }
 
@@ -1380,6 +1600,8 @@ static int BuildCliSaveCommand(char *cmd, size_t size, int is_update)
         SetStatus("Load the QSO before editing", 1); return 0;
     }
     if (!AppendArg(cmd, size, "", is_update ? g_state.editing_local_id : g_state.callsign)) return 0;
+    if (is_update) safe_strcat(cmd, size, " --edit-stdin-v1");
+    else safe_strcat(cmd, size, " --protected-stdin-v1");
     size_t base_length = strlen(cmd);
     if (!is_update) {
         if (!AppendArg(cmd, size, "", BANDS[g_state.band_idx]) ||
@@ -1421,7 +1643,7 @@ static int BuildCliSaveCommand(char *cmd, size_t size, int is_update)
         enum Field field = (enum Field)i;
         if (field == FIELD_CALLSIGN || field == FIELD_BAND || field == FIELD_MODE ||
             field == FIELD_DATE || field == FIELD_TIME || field == FIELD_TIME_OFF ||
-            field == FIELD_FREQ || field == FIELD_QTH || FieldIsEngineManaged(field)) continue;
+            field == FIELD_FREQ || field == FIELD_QTH || field == FIELD_EXTRA_FIELDS || FieldIsEngineManaged(field)) continue;
         const char *value = FieldBufferForState(&g_state, field);
         const char *original = FieldBufferForState(&g_loaded_form, field);
         if (!value || !original || (is_update ? strcmp(value, original) == 0 : !value[0])) continue;
@@ -1435,7 +1657,7 @@ static int BuildCliSaveCommand(char *cmd, size_t size, int is_update)
     if (!is_update && (!CliReportSupported(g_state.rst_sent) || !CliReportSupported(g_state.rst_rcvd))) {
         SetStatus("This backend cannot save that report", 1); return 0;
     }
-    if (is_update && strlen(cmd) == base_length) { SetStatus("No changes to save", 0); return 0; }
+    if (is_update && strlen(cmd) == base_length && !g_extra_modified) { SetStatus("No changes to save", 0); return 0; }
     return 1;
 }
 
@@ -1671,6 +1893,32 @@ static void SetFocusField(enum Field f)
     g_state.focused_field = f;
     g_state.field_all_selected = (f != FIELD_BAND && f != FIELD_MODE);
     if (FieldIsEngineManaged(f)) SetStatus("Read-only: managed by the engine", 0);
+    else if (f == FIELD_EXTRA_FIELDS) SetStatus("Press Enter to edit extra fields", 0);
+}
+
+static void OpenExtraEditor(HWND hwnd)
+{
+    if ((g_backend.mode == BACKEND_FFI && (!StructuredFfiAvailable() ||
+         (g_state.editing_local_id[0] && !g_edit_session))) ||
+        (g_backend.mode == BACKEND_CLI && g_state.editing_local_id[0] && !g_extra_available)) {
+        SetStatus("Structured extra fields need an updated backend", 1);
+        return;
+    }
+    ExtraMap before = {0};
+    if (!extra_map_clone(&before, &g_extra_map)) {
+        SetStatus("Could not open extra fields", 1);
+        return;
+    }
+    int result = extra_editor_show(hwnd, &g_extra_map);
+    if (result < 0) SetStatus("Could not open extra fields", 1);
+    else if (result && !extra_map_equal(&before, &g_extra_map)) {
+        g_extra_modified = 1;
+        g_extra_revision++;
+        snprintf(g_state.extra_fields, sizeof(g_state.extra_fields), "%llu fields - Enter to edit", (unsigned long long)g_extra_map.count);
+        SetStatus("Extra fields updated in draft", 0);
+    }
+    extra_map_free(&before);
+    InvalidateRect(hwnd, NULL, FALSE);
 }
 
 /* ── Initialize application state ──────────────────────────────────────── */
@@ -1696,6 +1944,16 @@ static void InitState(void)
 
 static void ClearForm(void)
 {
+    g_restored_rejected_id[0] = 0;
+    extra_map_free(&g_extra_map);
+    if (g_edit_session && g_backend.pf_edit_session_free) g_backend.pf_edit_session_free(g_edit_session);
+    g_edit_session = NULL;
+    free(g_cli_base_qso);
+    g_cli_base_qso = NULL;
+    g_cli_base_qso_len = 0;
+    g_extra_modified = 0;
+    g_extra_available = 0;
+    g_extra_revision++;
     g_state.rst_sent_manual = 0;
     g_state.rst_rcvd_manual = 0;
     g_state.rst_sent_revision = 0;
@@ -1743,6 +2001,8 @@ static void ClearForm(void)
     g_state.qth[0] = 0;
     g_state.worked_name[0] = 0;
     g_state.worked_grid[0] = 0;
+    g_state.imported_grid[0] = 0;
+    g_state.imported_grid_unverified = 0;
     g_state.worked_country[0] = 0;
     g_state.worked_dxcc[0] = 0;
     g_state.worked_cq_zone[0] = 0;
@@ -1917,19 +2177,44 @@ typedef struct {
     char callsign[32];
     int band_idx;
     int mode_idx;
+    ExtraMap extra_fields;
+    struct QsrEditSession *edit_session;
+    uint32_t replace_extra;
+    int is_recovery;
+    char pending_id[37];
+    char replaced_rejected_id[37];
 } LogQsoThreadArg;
 
 typedef struct {
     int is_update;
     int success;
+    int conflict;
+    int is_resolution;
+    int resolution_failed;
+    int is_recovery;
+    int unknown;
+    int rejected;
+    int32_t qso_state;
+    char error_text[192];
+    char pending_id[37];
+    char replaced_rejected_id[37];
+    struct QsrMergeConflict *conflict_handle;
     char callsign[32];
     int band_idx;
     int mode_idx;
 } LogQsoResultMsg;
 
-static int FormMatchesSubmitted(AppState *submitted)
+typedef struct {
+    HWND hwnd;
+    struct QsrMergeConflict *conflict;
+    uint32_t *choices;
+    size_t count;
+} ConflictResolveArg;
+
+static int FormMatchesSnapshot(AppState *submitted, unsigned long long extra_revision)
 {
-    if (g_state.band_idx != submitted->band_idx ||
+    if (g_extra_revision != extra_revision ||
+        g_state.band_idx != submitted->band_idx ||
         g_state.mode_idx != submitted->mode_idx ||
         g_state.qso_timer_active != submitted->qso_timer_active ||
         g_state.qso_started_at != submitted->qso_started_at ||
@@ -1948,10 +2233,225 @@ static int FormMatchesSubmitted(AppState *submitted)
     return 1;
 }
 
+static int FormMatchesSubmitted(AppState *submitted)
+{
+    return FormMatchesSnapshot(submitted, g_submitted_extra_revision);
+}
+
+static wchar_t *ConflictSideText(const struct QsrMergeConflict *conflict, size_t index, uint32_t side)
+{
+    struct QsrExtraFields *fields = g_backend.pf_merge_conflict_fields(conflict, index, side);
+    if (!fields) return NULL;
+    size_t count = g_backend.pf_extra_fields_count(fields), length = 0;
+    for (size_t i = 0; i < count; ++i) {
+        QsrExtraField field = {0};
+        if (g_backend.pf_extra_fields_get(fields, i, &field) != 0 ||
+            field.key_len > 16u * 1024u * 1024u - length ||
+            field.value_len > 16u * 1024u * 1024u - length - field.key_len ||
+            length + field.key_len + field.value_len > 16u * 1024u * 1024u - 4) {
+            g_backend.pf_extra_fields_free(fields); return NULL;
+        }
+        length += field.key_len + field.value_len + 4;
+    }
+    char *text = (char *)malloc(length + 1);
+    if (!text) { g_backend.pf_extra_fields_free(fields); return NULL; }
+    size_t offset = 0;
+    for (size_t i = 0; i < count; ++i) {
+        QsrExtraField field = {0};
+        if (g_backend.pf_extra_fields_get(fields, i, &field) != 0) {
+            free(text); g_backend.pf_extra_fields_free(fields); return NULL;
+        }
+        if (field.key_len) memcpy(text + offset, field.key, field.key_len);
+        offset += field.key_len;
+        memcpy(text + offset, ": ", 2); offset += 2;
+        if (field.value_len) memcpy(text + offset, field.value, field.value_len);
+        offset += field.value_len;
+        memcpy(text + offset, "\r\n", 2); offset += 2;
+    }
+    text[offset] = 0;
+    g_backend.pf_extra_fields_free(fields);
+    if (offset > INT_MAX || memchr(text, 0, offset)) { free(text); return NULL; }
+    int chars = offset ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)offset, NULL, 0) : 0;
+    if (offset && !chars) { free(text); return NULL; }
+    wchar_t *wide = (wchar_t *)calloc((size_t)chars + 1, sizeof(*wide));
+    if (!wide) { free(text); return NULL; }
+    if (chars && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)offset, wide, chars)) {
+        free(wide); free(text); return NULL;
+    }
+    free(text);
+    return wide;
+}
+
+static void FreeConflictGroups(ConflictGroup *groups, size_t count)
+{
+    if (!groups) return;
+    for (size_t i = 0; i < count; ++i) {
+        free((void *)groups[i].label);
+        free((void *)groups[i].original);
+        free((void *)groups[i].current);
+        free((void *)groups[i].draft);
+    }
+    free(groups);
+}
+
+static ConflictGroup *BuildConflictGroups(const struct QsrMergeConflict *conflict, size_t count)
+{
+    if (!count || count > 4096) return NULL;
+    ConflictGroup *groups = (ConflictGroup *)calloc(count, sizeof(*groups));
+    if (!groups) return NULL;
+    for (size_t i = 0; i < count; ++i) {
+        groups[i].original = ConflictSideText(conflict, i, 0);
+        groups[i].current = ConflictSideText(conflict, i, 1);
+        groups[i].draft = ConflictSideText(conflict, i, 2);
+        if (groups[i].original) {
+            const wchar_t *end = wcschr(groups[i].original, L':');
+            size_t length = end ? (size_t)(end - groups[i].original) : wcslen(groups[i].original);
+            if (length > 80) length = 80;
+            wchar_t *label = (wchar_t *)calloc(length + 1, sizeof(*label));
+            if (label) memcpy(label, groups[i].original, length * sizeof(*label));
+            groups[i].label = label;
+        }
+        if (!groups[i].label || !groups[i].original || !groups[i].current || !groups[i].draft) {
+            FreeConflictGroups(groups, count);
+            return NULL;
+        }
+    }
+    return groups;
+}
+
+static wchar_t *ConflictJsonText(const char *object, const char *key)
+{
+    char *text = json_get_string(object, key);
+    if (!text) return NULL;
+    int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
+    wchar_t *wide = chars ? (wchar_t *)malloc((size_t)chars * sizeof(*wide)) : NULL;
+    if (wide && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, chars)) {
+        free(wide);
+        wide = NULL;
+    }
+    free(text);
+    return wide;
+}
+
+static int ReviewCliConflict(HWND hwnd, const char *cmd, char **output, DWORD *exit_code)
+{
+    while (*output && *exit_code == 2) {
+        char *conflict = json_get_object(*output, "conflict");
+        char *array = json_get_array(*output, "display");
+        size_t count = 0;
+        if (array) while (count <= 4096 && json_array_nth(array, (int)count)) count++;
+        ConflictGroup *groups = count && count <= 4096 ? (ConflictGroup *)calloc(count, sizeof(*groups)) : NULL;
+        uint32_t *choices = groups ? (uint32_t *)calloc(count, sizeof(*choices)) : NULL;
+        int valid = conflict && array && groups && choices;
+        for (size_t i = 0; valid && i < count; ++i) {
+            char *entry = json_extract_object(json_array_nth(array, (int)i));
+            if (!entry) { valid = 0; break; }
+            groups[i].label = ConflictJsonText(entry, "label");
+            groups[i].original = ConflictJsonText(entry, "original");
+            groups[i].current = ConflictJsonText(entry, "current");
+            groups[i].draft = ConflictJsonText(entry, "draft");
+            valid = groups[i].label && groups[i].original && groups[i].current && groups[i].draft;
+            free(entry);
+        }
+        free(array);
+        if (!valid || conflict_editor_show(hwnd, groups, count, choices) != 1) {
+            FreeConflictGroups(groups, count); free(choices); free(conflict);
+            return 0;
+        }
+        FreeConflictGroups(groups, count);
+        unsigned char *frame = NULL;
+        size_t length = 0;
+        int encoded = extra_frame_encode_resolution(g_cli_base_qso, g_cli_base_qso_len, g_extra_modified,
+            &g_extra_map, conflict, strlen(conflict), choices, count, &frame, &length);
+        free(choices); free(conflict);
+        if (!encoded) return 0;
+        free(*output);
+        *output = RunQrCommandWithInputExit(cmd, frame, length, exit_code, NULL);
+        free(frame);
+    }
+    return *output && *exit_code == 0;
+}
+
+static unsigned __stdcall ResolveConflictThread(void *param)
+{
+    ConflictResolveArg *arg = (ConflictResolveArg *)param;
+    LogQsoResultMsg *res = (LogQsoResultMsg *)calloc(1, sizeof(*res));
+    struct QsrClient *ffi_client = NULL;
+    if (res) { res->is_update = 1; res->is_resolution = 1; }
+    if (AcquireFfiClient(&ffi_client)) {
+        if (res) {
+            int result = g_backend.pf_merge_conflict_resolve(ffi_client, arg->conflict, arg->choices, arg->count,
+                                                            &res->conflict_handle);
+            res->success = result == 0;
+            res->conflict = result == -2;
+            if (result != 0 && result != -2) {
+                res->conflict = 1;
+                res->resolution_failed = 1;
+                res->conflict_handle = arg->conflict;
+                arg->conflict = NULL;
+            }
+        }
+        if (arg->conflict) g_backend.pf_merge_conflict_free(arg->conflict);
+        if (!PostMessage(arg->hwnd, WM_APP_LOG_DONE, 0, (LPARAM)res)) {
+            if (res && res->conflict_handle) g_backend.pf_merge_conflict_free(res->conflict_handle);
+            free(res);
+        }
+        res = NULL;
+        ReleaseFfiClient();
+    } else {
+        if (res) {
+            res->conflict = 1;
+            res->resolution_failed = 1;
+            res->conflict_handle = arg->conflict;
+        }
+        if (!PostMessage(arg->hwnd, WM_APP_LOG_DONE, 0, (LPARAM)res)) free(res);
+        res = NULL;
+    }
+    free(arg->choices);
+    free(arg);
+    return 0;
+}
+
+static void ReviewPendingConflict(HWND hwnd)
+{
+    if (!g_pending_conflict) { SetStatus("No QSO conflict to review", 1); return; }
+    if (g_state.log_in_progress) { SetStatus("A save is in progress", 1); return; }
+    size_t count = g_backend.pf_merge_conflict_count(g_pending_conflict);
+    ConflictGroup *groups = BuildConflictGroups(g_pending_conflict, count);
+    uint32_t *choices = count && count <= 4096 ? (uint32_t *)calloc(count, sizeof(*choices)) : NULL;
+    if (!groups || !choices) {
+        FreeConflictGroups(groups, count); free(choices);
+        SetStatus("Could not display the conflict; the draft is unchanged", 1);
+        return;
+    }
+    int result = conflict_editor_show(hwnd, groups, count, choices);
+    FreeConflictGroups(groups, count);
+    if (result != 1) { free(choices); return; }
+    ConflictResolveArg *arg = (ConflictResolveArg *)calloc(1, sizeof(*arg));
+    if (!arg) { free(choices); SetStatus("Could not resolve the conflict", 1); return; }
+    arg->hwnd = hwnd;
+    arg->conflict = g_pending_conflict;
+    arg->choices = choices;
+    arg->count = count;
+    g_state.log_in_progress = 1;
+    HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, ResolveConflictThread, arg, 0, NULL);
+    if (!thread) { g_state.log_in_progress = 0; free(arg); free(choices); SetStatus("Could not start conflict resolution", 1); return; }
+    g_pending_conflict = NULL;
+    CloseHandle(thread);
+    SetStatus("Resolving QSO changes...", 0);
+}
+
 static void ApplyLogQsoResult(LogQsoResultMsg *res)
 {
     if (res) {
-        if (res->success) {
+        if (res->success && res->qso_state == 2) {
+            SetStatus("The saved QSO was deleted", 1);
+        } else if (res->success && res->qso_state == 3) {
+            SetStatus("The saved QSO was purged", 1);
+        } else if (res->success) {
+            if (res->is_recovery) {
+                SetStatus("Pending QSO resolved", 0);
+            } else
             if (res->is_update) {
                 SetStatus("QSO updated", 0);
             } else {
@@ -1960,18 +2460,27 @@ static void ApplyLogQsoResult(LogQsoResultMsg *res)
                          res->callsign, BANDS[res->band_idx], MODES[res->mode_idx]);
                 SetStatus(status_msg, 0);
             }
+        } else if (res->rejected) {
+            SetStatus("QSO rejected. Review pending QSOs to restore or discard the draft", 1);
+        } else if (res->unknown) {
+            SetStatus(res->error_text[0] ? res->error_text :
+                      "Save result unknown. Use File > Pending QSOs to retry", 1);
+        } else if (res->error_text[0]) {
+            SetStatus(res->error_text, 1);
+        } else if (res->conflict) {
+            SetStatus("QSO changed in another client; review the conflict", 1);
         } else {
             SetStatus(res->is_update ? "Failed to update QSO" : "Failed to log QSO", 1);
         }
     } else {
         SetStatus("Failed to log QSO", 1);
     }
-    if (res && res->success && FormMatchesSubmitted(&g_submitted_form))
+    if (res && !res->is_recovery && res->success && FormMatchesSubmitted(&g_submitted_form))
         ClearFormAfterSave();
 }
 
 #ifdef QSORIPPER_WIN32_TESTING
-void qsr_test_capture_submitted_form(void) { g_submitted_form = g_state; g_state.log_in_progress = 1; }
+void qsr_test_capture_submitted_form(void) { g_submitted_form = g_state; g_submitted_extra_revision = g_extra_revision; g_state.log_in_progress = 1; }
 const char *qsr_test_get_callsign(void) { return g_state.callsign; }
 void qsr_test_complete_log(int success)
 {
@@ -1981,10 +2490,58 @@ void qsr_test_complete_log(int success)
     ApplyLogQsoResult(&result);
     g_state.log_in_progress = 0;
 }
+void qsr_test_complete_log_unknown(void)
+{
+    LogQsoResultMsg result = {0};
+    result.unknown = 1;
+    ApplyLogQsoResult(&result);
+    g_state.log_in_progress = 0;
+}
+void qsr_test_complete_log_rejected(void)
+{
+    LogQsoResultMsg result = {0};
+    result.rejected = 1;
+    ApplyLogQsoResult(&result);
+    g_state.log_in_progress = 0;
+}
 #endif
 
-static int SaveQsoWithFfi(struct QsrClient *ffi_client, const LogQsoThreadArg *arg)
+static int SaveQsoWithFfi(struct QsrClient *ffi_client, const LogQsoThreadArg *arg, struct QsrMergeConflict **conflict_out, int32_t *state_out, char *pending_id)
 {
+    QsrExtraField *fields = NULL;
+    if (arg->extra_fields.count) {
+        fields = (QsrExtraField *)calloc(arg->extra_fields.count, sizeof(*fields));
+        if (!fields) return 0;
+        for (size_t i = 0; i < arg->extra_fields.count; ++i) {
+            const ExtraField *item = &arg->extra_fields.items[i];
+            fields[i].key = (const uint8_t *)item->key;
+            fields[i].key_len = item->key_len;
+            fields[i].value = (const uint8_t *)item->value;
+            fields[i].value_len = item->value_len;
+        }
+    }
+    if (arg->is_update && arg->edit_session && g_backend.pf_edit_save_structured) {
+        int result = g_backend.pf_edit_save_structured(ffi_client, arg->edit_session, &arg->ureq,
+            arg->frequency_hz, arg->rst_sent, arg->rst_rcvd, arg->report_changes,
+            arg->replace_extra ? fields : NULL, arg->replace_extra ? arg->extra_fields.count : 0,
+            arg->replace_extra, conflict_out);
+        free(fields);
+        return result == 0 ? 1 : (result == -2 ? -1 : 0);
+    }
+    if (!arg->is_update && g_backend.pf_log_qso_once_structured) {
+        QsrLogQsoResult log_res = {0};
+        int32_t state = 0;
+        uint8_t id[37] = {0};
+        int result = g_backend.pf_log_qso_once_structured(ffi_client, &arg->req, &log_res, &state,
+            id, sizeof(id), arg->frequency_hz, arg->rst_sent, arg->rst_rcvd, fields, arg->extra_fields.count);
+        if (result == 0 && (!IsOperationId((const char *)id) ||
+            !IsOperationId((const char *)log_res.local_id) || state < 1 || state > 3)) result = -2;
+        if (state_out) *state_out = state;
+        if (pending_id) safe_strcpy(pending_id, 37, (const char *)id);
+        free(fields);
+        return result == 0 ? 1 : (result == -2 ? -2 : (result == -3 ? -3 : 0));
+    }
+    free(fields);
     if (arg->is_update) {
         if (g_backend.pf_update_qso_hz_reports)
             return g_backend.pf_update_qso_hz_reports(ffi_client, &arg->ureq, arg->frequency_hz, arg->rst_sent, arg->rst_rcvd, arg->report_changes) == 0;
@@ -2002,6 +2559,11 @@ static int SaveQsoWithFfi(struct QsrClient *ffi_client, const LogQsoThreadArg *a
 }
 
 #ifdef QSORIPPER_WIN32_TESTING
+int qsr_test_safe_dispatch(void)
+{
+    LogQsoThreadArg arg = {0};
+    return SaveQsoWithFfi((struct QsrClient *)1, &arg, NULL, NULL, NULL);
+}
 int qsr_test_dispatch_report_save(int is_update, uint64_t hz, const char *sent, const char *received, uint32_t changes)
 {
     LogQsoThreadArg arg;
@@ -2011,7 +2573,74 @@ int qsr_test_dispatch_report_save(int is_update, uint64_t hz, const char *sent, 
     arg.report_changes = changes;
     safe_strcpy(arg.rst_sent, sizeof(arg.rst_sent), sent);
     safe_strcpy(arg.rst_rcvd, sizeof(arg.rst_rcvd), received);
-    return SaveQsoWithFfi((struct QsrClient *)1, &arg);
+    fn_qsr_log_qso_once_structured previous = g_backend.pf_log_qso_once_structured;
+    g_backend.pf_log_qso_once_structured = NULL;
+    int result = SaveQsoWithFfi((struct QsrClient *)1, &arg, NULL, NULL, NULL);
+    g_backend.pf_log_qso_once_structured = previous;
+    return result;
+}
+
+static int32_t test_structured_save(struct QsrClient *client, const struct QsrEditSession *session,
+    const QsrUpdateQsoRequest *req, uint64_t hz, const char *sent, const char *received,
+    uint32_t changes, const QsrExtraField *fields, size_t count, uint32_t replace,
+    struct QsrMergeConflict **conflict)
+{
+    (void)client; (void)session; (void)req; (void)hz; (void)sent; (void)received; (void)changes; (void)conflict;
+    return !replace && !fields && !count ? 0 : -1;
+}
+
+int qsr_test_unchanged_extra_dispatch(void)
+{
+    LogQsoThreadArg arg = {0};
+    arg.is_update = 1;
+    arg.edit_session = (struct QsrEditSession *)1;
+    if (!extra_map_append(&arg.extra_fields, "OLD KEY=1", 9, "value", 5)) return 0;
+    fn_qsr_edit_save_structured previous = g_backend.pf_edit_save_structured;
+    g_backend.pf_edit_save_structured = test_structured_save;
+    int result = SaveQsoWithFfi((struct QsrClient *)1, &arg, NULL, NULL, NULL);
+    g_backend.pf_edit_save_structured = previous;
+    extra_map_free(&arg.extra_fields);
+    return result == 1;
+}
+#endif
+
+static int CliSavedOperation(const char *json, const char *expected, char *id_out, int32_t *state_out)
+{
+    char *status = json ? json_get_string(json, "status") : NULL;
+    char *id = json ? json_get_string(json, "operationId") : NULL;
+    char *local_id = json ? json_get_string(json, "localId") : NULL;
+    int state = json ? json_get_int(json, "qsoState", 0) : 0;
+    int valid = status && strcmp(status, "saved") == 0 && id && IsOperationId(id) &&
+                (!expected || strcmp(id, expected) == 0) && local_id && IsOperationId(local_id) &&
+                state >= 1 && state <= 3;
+    if (valid) { safe_strcpy(id_out, 37, id); *state_out = state; }
+    free(status); free(id); free(local_id);
+    return valid;
+}
+
+static int CliNotSent(const char *status)
+{
+    return status && (!strcmp(status, "not_sent") || !strcmp(status, "unsupported") ||
+        !strcmp(status, "different_logbook") || !strcmp(status, "not_found") || !strcmp(status, "unavailable"));
+}
+
+static int CliRejectedOperation(const char *json, const char *expected, char *id_out)
+{
+    char *status = json ? json_get_string(json, "status") : NULL;
+    char *id = json ? json_get_string(json, "operationId") : NULL;
+    int valid = status && !strcmp(status, "rejected") && id && IsOperationId(id) &&
+                (!expected || !strcmp(id, expected));
+    if (valid) safe_strcpy(id_out, 37, id);
+    free(status); free(id);
+    return valid;
+}
+
+#ifdef QSORIPPER_WIN32_TESTING
+int qsr_test_cli_saved_operation(const char *json, const char *expected)
+{
+    char id[37] = {0};
+    int32_t state = 0;
+    return CliSavedOperation(json, expected, id, &state);
 }
 #endif
 
@@ -2019,27 +2648,533 @@ static unsigned __stdcall LogQsoThread(void *param)
 {
     LogQsoThreadArg *arg = (LogQsoThreadArg *)param;
     LogQsoResultMsg *res = (LogQsoResultMsg *)calloc(1, sizeof(LogQsoResultMsg));
-    if (!res) {
-        free(arg);
-        return 0;
+    if (res) {
+        res->is_update = arg->is_update;
+        res->is_recovery = arg->is_recovery;
+        safe_strcpy(res->replaced_rejected_id, sizeof(res->replaced_rejected_id), arg->replaced_rejected_id);
+        if (arg->is_recovery) safe_strcpy(res->pending_id, sizeof(res->pending_id), arg->pending_id);
+        res->band_idx = arg->band_idx;
+        res->mode_idx = arg->mode_idx;
+        safe_strcpy(res->callsign, sizeof(res->callsign), arg->callsign);
     }
-
-    res->is_update = arg->is_update;
-    res->band_idx = arg->band_idx;
-    res->mode_idx = arg->mode_idx;
-    safe_strcpy(res->callsign, sizeof(res->callsign), arg->callsign);
 
     struct QsrClient *ffi_client = NULL;
-    if (AcquireFfiClient(&ffi_client)) {
-        res->success = SaveQsoWithFfi(ffi_client, arg);
+    if (arg->is_recovery && g_backend.mode == BACKEND_CLI) {
+        char command[96];
+        DWORD exit_code = 1;
+        snprintf(command, sizeof(command), "pending-retry %s", arg->pending_id);
+        char *out = RunQrCommandWithInputExit(command, NULL, 0, &exit_code, NULL);
+        if (res) {
+            char *status = out ? json_get_string(out, "status") : NULL;
+            res->success = exit_code == 0 && CliSavedOperation(out, arg->pending_id, res->pending_id, &res->qso_state);
+            res->rejected = exit_code == 1 && CliRejectedOperation(out, arg->pending_id, res->pending_id);
+            res->unknown = !res->success && !res->rejected && !CliNotSent(status);
+            if (!res->success && !res->unknown)
+                safe_strcpy(res->error_text, sizeof(res->error_text),
+                            !strcmp(status, "different_logbook") ? "The pending QSO belongs to a different logbook" :
+                            "Could not retry the pending QSO");
+            free(status);
+        }
+        free(out);
+        if (!PostMessage(arg->hwnd, WM_APP_LOG_DONE, 0, (LPARAM)res)) free(res);
+    } else if (AcquireFfiClient(&ffi_client)) {
+        if (res) {
+            int result;
+            if (arg->is_recovery) {
+                QsrLogQsoResult out = {0};
+                int code = g_backend.pf_retry_pending_create(ffi_client, arg->pending_id, &out, &res->qso_state);
+                if (code == 0 && (!IsOperationId((const char *)out.local_id) ||
+                    res->qso_state < 1 || res->qso_state > 3)) code = -2;
+                result = code == 0 ? 1 : (code == -2 ? -2 : (code == -3 ? -3 : 0));
+            } else {
+                result = SaveQsoWithFfi(ffi_client, arg, &res->conflict_handle, &res->qso_state, res->pending_id);
+            }
+            res->success = result == 1;
+            res->conflict = result == -1;
+            res->unknown = result == -2;
+            res->rejected = result == -3;
+            if (!res->success && g_backend.pf_last_error)
+                safe_strcpy(res->error_text, sizeof(res->error_text), g_backend.pf_last_error());
+        }
+        if (arg->edit_session && g_backend.pf_edit_session_free) g_backend.pf_edit_session_free(arg->edit_session);
+        if (!PostMessage(arg->hwnd, WM_APP_LOG_DONE, 0, (LPARAM)res)) {
+            if (res && res->conflict_handle && g_backend.pf_merge_conflict_free) g_backend.pf_merge_conflict_free(res->conflict_handle);
+            free(res);
+        }
         ReleaseFfiClient();
+    } else {
+        /* The DLL can be unloading, so do not call its release functions here. */
+        if (!PostMessage(arg->hwnd, WM_APP_LOG_DONE, 0, (LPARAM)res)) free(res);
     }
 
-    if (!PostMessage(arg->hwnd, WM_APP_LOG_DONE, 0, (LPARAM)res))
-        free(res);
-
+    extra_map_free(&arg->extra_fields);
     free(arg);
     return 0;
+}
+
+static int PendingCreateList(char **cli_list)
+{
+    *cli_list = NULL;
+    if (g_backend.mode == BACKEND_FFI)
+        return g_backend.pf_pending_create_count ? g_backend.pf_pending_create_count() : -1;
+    DWORD exit_code = 1;
+    char *out = RunQrCommandWithInputExit("pending-list", NULL, 0, &exit_code, NULL);
+    if (!out || exit_code != 0 || out[0] != '[') { free(out); return -1; }
+    int count = 0;
+    while (count < 4096 && json_array_nth(out, count)) count++;
+    if (count == 4096) { free(out); return -1; }
+    if (!count) {
+        const char *p = out + 1;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p++ != ']') { free(out); return -1; }
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p) { free(out); return -1; }
+    }
+    *cli_list = out;
+    return count;
+}
+
+static int IsOperationId(const char *id)
+{
+    if (strlen(id) != 36) return 0;
+    for (int i = 0; i < 36; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (id[i] != '-') return 0;
+        } else if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+typedef struct { HWND hwnd; char id[37]; } PendingAckArg;
+
+static unsigned __stdcall PendingAckThread(void *param)
+{
+    PendingAckArg *arg = (PendingAckArg *)param;
+    int ok = 0;
+    if (g_backend.mode == BACKEND_CLI) {
+        char command[96]; DWORD exit_code = 1;
+        snprintf(command, sizeof(command), "pending-ack %s", arg->id);
+        char *output = RunQrCommandWithInputExit(command, NULL, 0, &exit_code, NULL);
+        char *status = output ? json_get_string(output, "status") : NULL;
+        char *id = output ? json_get_string(output, "operationId") : NULL;
+        ok = output && exit_code == 0 && status && !strcmp(status, "acknowledged") && id && !strcmp(id, arg->id);
+        free(status); free(id);
+        free(output);
+    } else {
+        struct QsrClient *client = NULL;
+        if (AcquireFfiClient(&client)) {
+            ok = g_backend.pf_ack_pending_create && g_backend.pf_ack_pending_create(arg->id) == 0;
+            ReleaseFfiClient();
+        }
+    }
+    if (!ok) PostMessage(arg->hwnd, WM_APP_PENDING_ACK_FAILED, 0, 0);
+    free(arg);
+    return 0;
+}
+
+static void StartPendingAck(HWND hwnd, const char *id)
+{
+    if (!IsOperationId(id)) return;
+    PendingAckArg *arg = (PendingAckArg *)calloc(1, sizeof(*arg));
+    if (!arg) { SetStatus("Saved, but the pending QSO needs review", 1); return; }
+    arg->hwnd = hwnd;
+    safe_strcpy(arg->id, sizeof(arg->id), id);
+    HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, PendingAckThread, arg, 0, NULL);
+    if (!thread) { free(arg); SetStatus("Saved, but the pending QSO needs review", 1); return; }
+    CloseHandle(thread);
+}
+
+static void AckReplacedRejected(HWND hwnd, const char *old_id, const char *new_id)
+{
+    if (!IsOperationId(old_id) || !IsOperationId(new_id) || !strcmp(old_id, new_id)) return;
+    StartPendingAck(hwnd, old_id);
+    if (!strcmp(g_restored_rejected_id, old_id)) g_restored_rejected_id[0] = 0;
+}
+
+static int PendingCreateDetails(char *cli_list, int index, char *id, size_t id_size, char *callsign, size_t callsign_size)
+{
+    if (g_backend.mode == BACKEND_FFI)
+        return g_backend.pf_pending_create_details &&
+            g_backend.pf_pending_create_details((size_t)index, (uint8_t *)id, id_size,
+                                                 (uint8_t *)callsign, callsign_size) == 0;
+    const char *element = json_array_nth(cli_list, index);
+    char *object = element ? json_extract_object(element) : NULL;
+    char *operation = object ? json_get_string(object, "operationId") : NULL;
+    char *call = object ? json_get_string(object, "callsign") : NULL;
+    int valid = operation && call && IsOperationId(operation);
+    if (valid) { safe_strcpy(id, id_size, operation); safe_strcpy(callsign, callsign_size, call); }
+    free(operation); free(call); free(object);
+    return valid;
+}
+
+static int OnlyRestoredRejectedPending(int count, char *cli_list)
+{
+    char id[37] = {0}, callsign[64] = {0};
+    return count == 1 && g_restored_rejected_id[0] &&
+        PendingCreateDetails(cli_list, 0, id, sizeof(id), callsign, sizeof(callsign)) &&
+        !strcmp(id, g_restored_rejected_id);
+}
+
+#ifdef QSORIPPER_WIN32_TESTING
+int qsr_test_restored_pending_allowed(const char *restored, const char *pending, int count)
+{
+    safe_strcpy(g_restored_rejected_id, sizeof(g_restored_rejected_id), restored);
+    safe_strcpy(qsr_test_pending_id, sizeof(qsr_test_pending_id), pending);
+    return OnlyRestoredRejectedPending(count, NULL);
+}
+#endif
+
+static int LoadPendingDraft(const char *id, QsrQsoDetail *detail, ExtraMap *extra)
+{
+    if (g_backend.mode == BACKEND_FFI) {
+        struct QsrExtraFields *fields = NULL;
+        if (!g_backend.pf_pending_create_open || !g_backend.pf_extra_fields_count ||
+            !g_backend.pf_extra_fields_get || !g_backend.pf_extra_fields_free ||
+            g_backend.pf_pending_create_open(id, detail, &fields) != 0 || !fields) return 0;
+        int ok = 1;
+        size_t count = g_backend.pf_extra_fields_count(fields);
+        for (size_t i = 0; i < count; ++i) {
+            QsrExtraField field = {0};
+            if (g_backend.pf_extra_fields_get(fields, i, &field) != 0 ||
+                !extra_map_append(extra, (const char *)field.key, field.key_len,
+                                  (const char *)field.value, field.value_len)) { ok = 0; break; }
+        }
+        g_backend.pf_extra_fields_free(fields);
+        if (!ok) extra_map_free(extra);
+        return ok;
+    }
+    char command[96]; DWORD exit_code = 1; size_t length = 0;
+    snprintf(command, sizeof(command), "pending-get %s", id);
+    char *output = RunQrCommandWithInputExit(command, NULL, 0, &exit_code, &length);
+    char *base = NULL; size_t base_len = 0; int replace = 0;
+    int ok = output && exit_code == 0 &&
+        extra_frame_decode((const unsigned char *)output, length, &base, &base_len, &replace, extra) &&
+        replace && base_len && !memchr(base, 0, base_len) && ParseCliQso(base, detail);
+    free(base); free(output);
+    if (!ok) extra_map_free(extra);
+    return ok;
+}
+
+static void ReviewRejectedCreate(HWND hwnd, const char *id)
+{
+    if (!IsOperationId(id)) return;
+    int choice = MessageBoxW(hwnd,
+        L"This QSO was rejected and was not logged.\r\n\r\n"
+        L"Choose Yes to restore the saved draft. Choose No to discard it. Choose Cancel to keep it for later.",
+        L"Rejected QSO", MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (choice == IDNO) {
+        if (MessageBoxW(hwnd, L"Discard this rejected draft?", L"Discard rejected QSO",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+            if (!strcmp(g_restored_rejected_id, id)) g_restored_rejected_id[0] = 0;
+            StartPendingAck(hwnd, id);
+            SetStatus("Removing rejected draft...", 0);
+        }
+        return;
+    }
+    if (choice != IDYES) return;
+    QsrQsoDetail detail = {0}; ExtraMap extra = {0};
+    if (!LoadPendingDraft(id, &detail, &extra)) { SetStatus("Could not restore rejected draft", 1); return; }
+    if (MessageBoxW(hwnd, L"Restore this draft and replace the current form?", L"Restore rejected QSO",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        extra_map_free(&extra); return;
+    }
+    ApplyLoadedQsoDetail("", &detail);
+    g_extra_map = extra;
+    g_extra_available = 1;
+    g_extra_modified = 1;
+    g_extra_revision++;
+    snprintf(g_state.extra_fields, sizeof(g_state.extra_fields), "%llu fields - Enter to edit", (unsigned long long)g_extra_map.count);
+    safe_strcpy(g_restored_rejected_id, sizeof(g_restored_rejected_id), id);
+    SetStatus("Rejected draft restored. Correct it and save", 1);
+}
+
+static unsigned __stdcall CheckPendingCreatesThread(void *param)
+{
+    HWND hwnd = (HWND)param;
+    char *cli_list = NULL;
+    int count = -1;
+    struct QsrClient *client = NULL;
+    if (g_backend.mode == BACKEND_CLI) {
+        count = PendingCreateList(&cli_list);
+    } else if (AcquireFfiClient(&client)) {
+        count = PendingCreateList(&cli_list);
+        ReleaseFfiClient();
+    }
+    free(cli_list);
+    PostMessage(hwnd, WM_APP_PENDING_DONE, (WPARAM)(count < 0 ? 1 : count > 0 ? 2 : 0), 0);
+    return 0;
+}
+
+static void ReviewPendingCreates(HWND hwnd)
+{
+    if (g_state.log_in_progress) { SetStatus("A save is already in progress", 1); return; }
+    if (g_backend.mode == BACKEND_FFI && (!g_backend.pf_pending_create_count ||
+        !g_backend.pf_pending_create_details || !g_backend.pf_pending_create_open ||
+        !g_backend.pf_retry_pending_create || !g_backend.pf_ack_pending_create)) {
+        SetStatus("Pending QSO recovery needs an updated backend", 1);
+        return;
+    }
+    char *cli_list = NULL;
+    int count = PendingCreateList(&cli_list);
+    if (count <= 0) {
+        free(cli_list);
+        SetStatus(count < 0 ? "Could not read pending QSOs" : "No pending QSOs", count < 0);
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        char id[37] = {0}, callsign[64] = {0}, message[256];
+        if (!PendingCreateDetails(cli_list, i, id, sizeof(id), callsign, sizeof(callsign))) {
+            free(cli_list);
+            SetStatus("Could not read pending QSO", 1);
+            return;
+        }
+        snprintf(message, sizeof(message),
+                 "The save result for %s is unknown.\r\n\r\nRetry this saved operation?\r\n\r\nChoose No to see the next operation.", callsign);
+        int choice = MessageBoxA(hwnd, message, "Pending QSO", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (choice == IDCANCEL) { free(cli_list); return; }
+        if (choice != IDYES) continue;
+        LogQsoThreadArg *arg = (LogQsoThreadArg *)calloc(1, sizeof(*arg));
+        if (!arg) { free(cli_list); SetStatus("Could not start recovery", 1); return; }
+        arg->hwnd = hwnd;
+        arg->is_recovery = 1;
+        safe_strcpy(arg->pending_id, sizeof(arg->pending_id), id);
+        free(cli_list);
+        g_state.log_in_progress = 1;
+        HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, LogQsoThread, arg, 0, NULL);
+        if (!thread) {
+            g_state.log_in_progress = 0;
+            free(arg);
+            SetStatus("Could not start recovery", 1);
+            return;
+        }
+        CloseHandle(thread);
+        SetStatus("Checking pending QSO...", 0);
+        return;
+    }
+    free(cli_list);
+}
+
+typedef struct {
+    char *logbook_id, *local_id, *revision;
+    wchar_t *label;
+    int provider, state;
+} UploadRow;
+
+typedef struct {
+    HWND hwnd;
+    int resolve, provider, action;
+    char *logbook_id, *local_id, *revision, *qrz_logid;
+} UploadReviewTask;
+
+typedef struct {
+    int resolve, success;
+    UploadRow *rows;
+    size_t count;
+} UploadReviewResult;
+
+static char *CopyUploadText(const char *value)
+{
+    if (!value) return NULL;
+    size_t length = strlen(value);
+    if (length > 16384) return NULL;
+    char *copy = (char *)malloc(length + 1);
+    if (copy) memcpy(copy, value, length + 1);
+    return copy;
+}
+
+static wchar_t *UploadLabelToWide(const char *value)
+{
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1, NULL, 0);
+    if (length <= 0 || length > 32768) return NULL;
+    wchar_t *copy = (wchar_t *)calloc((size_t)length, sizeof(wchar_t));
+    if (copy && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1, copy, length)) {
+        free(copy); return NULL;
+    }
+    return copy;
+}
+
+static void FreeUploadRows(UploadRow *rows, size_t count)
+{
+    if (!rows) return;
+    for (size_t i = 0; i < count; ++i) {
+        free(rows[i].logbook_id); free(rows[i].local_id); free(rows[i].revision); free(rows[i].label);
+    }
+    free(rows);
+}
+
+static int SetUploadRow(UploadRow *row, const char *book, const char *local, const char *revision,
+                        const char *label, int provider, int state)
+{
+    if (!book || !local || !revision || !label || !IsOperationId(book) || !*local || !*revision ||
+        strlen(local) > 4096 || strlen(revision) > 4096) return 0;
+    row->logbook_id = CopyUploadText(book); row->local_id = CopyUploadText(local);
+    row->revision = CopyUploadText(revision); row->label = UploadLabelToWide(label);
+    row->provider = provider; row->state = state;
+    return row->logbook_id && row->local_id && row->revision && row->label;
+}
+
+static int ReadUploadRowsFfi(struct QsrClient *client, UploadReviewResult *result)
+{
+    if (!g_backend.pf_list_unresolved_uploads || !g_backend.pf_unresolved_upload_count ||
+        !g_backend.pf_unresolved_upload_get || !g_backend.pf_unresolved_upload_free ||
+        !g_backend.pf_resolve_unresolved_upload) return 0;
+    struct QsrUnresolvedUploadList *list = NULL;
+    if (g_backend.pf_list_unresolved_uploads(client, &list) != 0 || !list) return 0;
+    size_t count = g_backend.pf_unresolved_upload_count(list);
+    int ok = count <= 4096;
+    if (ok && count) { result->rows = (UploadRow *)calloc(count, sizeof(UploadRow)); ok = result->rows != NULL; }
+    if (ok) {
+        result->count = count;
+        for (size_t i = 0; i < count; ++i) {
+            QsrUnresolvedUploadEntry entry = {0};
+            if (g_backend.pf_unresolved_upload_get(list, i, &entry) != 0 ||
+                !SetUploadRow(&result->rows[i], entry.logbook_id, entry.local_id, entry.revision,
+                              entry.context, entry.provider, entry.state)) { ok = 0; break; }
+        }
+    }
+    g_backend.pf_unresolved_upload_free(list);
+    return ok;
+}
+
+static int ReadUploadRowsCli(UploadReviewResult *result)
+{
+    DWORD code = 1;
+    char *output = RunQrCommandWithInputExit("upload-review-list", NULL, 0, &code, NULL);
+    if (!output || code != 0 || output[0] != '[') { free(output); return 0; }
+    size_t count = 0;
+    while (count < 4096 && json_array_nth(output, (int)count)) count++;
+    if (count == 4096) { free(output); return 0; }
+    if (!count) {
+        const char *p = output + 1;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p++ != ']') { free(output); return 0; }
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p) { free(output); return 0; }
+    }
+    if (count) result->rows = (UploadRow *)calloc(count, sizeof(UploadRow));
+    if (count && !result->rows) { free(output); return 0; }
+    result->count = count;
+    int ok = 1;
+    for (size_t i = 0; i < count; ++i) {
+        char *obj = json_extract_object(json_array_nth(output, (int)i));
+        char *book = obj ? json_get_string(obj, "logbookId") : NULL;
+        char *local = obj ? json_get_string(obj, "localId") : NULL;
+        char *revision = obj ? json_get_string(obj, "revision") : NULL;
+        char *call = obj ? json_get_string(obj, "workedCallsign") : NULL;
+        char *utc = obj ? json_get_string(obj, "utcTimestamp") : NULL;
+        char *provider_text = obj ? json_get_string(obj, "provider") : NULL;
+        char *state_text = obj ? json_get_string(obj, "state") : NULL;
+        char *band = obj ? json_get_string(obj, "band") : NULL;
+        char *mode = obj ? json_get_string(obj, "mode") : NULL;
+        char *frequency = obj ? json_get_string(obj, "frequencyHz") : NULL;
+        if (frequency && !strcmp(frequency, "null")) { free(frequency); frequency = CopyUploadText("not set"); }
+        int provider = provider_text && !strcmp(provider_text, "qrz") ? 1 :
+                       provider_text && !strcmp(provider_text, "lotw") ? 2 : 0;
+        int state = state_text && !strcmp(state_text, "in_flight") ? 1 :
+                    state_text && !strcmp(state_text, "unknown") ? 2 : 0;
+        size_t needed = call && utc && band && mode && frequency && local
+            ? strlen(call) + strlen(utc) + strlen(band) + strlen(mode) + strlen(frequency) + strlen(local) + 96 : 0;
+        char *label = needed && needed <= 16384 ? (char *)malloc(needed) : NULL;
+        if (label) snprintf(label, needed, "%s | %s | %s | %s %s %s%s | %s | QSO %s",
+                            provider == 1 ? "QRZ" : provider == 2 ? "LoTW" : "Unsupported provider",
+                            call, utc, band, mode, frequency, strcmp(frequency, "not set") ? " Hz" : "",
+                            state == 1 ? "in flight" : state == 2 ? "unknown" : "unsupported state", local);
+        if (!label || !*call || !*utc || !SetUploadRow(&result->rows[i], book, local, revision, label, provider, state)) ok = 0;
+        free(label); free(book); free(local); free(revision); free(call); free(utc); free(provider_text);
+        free(state_text); free(band); free(mode); free(frequency); free(obj);
+        if (!ok) break;
+    }
+    free(output);
+    return ok;
+}
+
+static int BuildUploadLogIdFrame(const char *logid, unsigned char **frame, size_t *frame_len)
+{
+    *frame = NULL; *frame_len = 0;
+    size_t length = logid ? strlen(logid) : 0;
+    if (!length || length > 4096) return 0;
+    char header[32]; int header_len = snprintf(header, sizeof(header), "QSU1\n%u\n", (unsigned)length);
+    if (header_len <= 0 || (size_t)header_len >= sizeof(header)) return 0;
+    *frame_len = (size_t)header_len + length;
+    *frame = (unsigned char *)malloc(*frame_len);
+    if (!*frame) return 0;
+    memcpy(*frame, header, (size_t)header_len);
+    memcpy(*frame + header_len, logid, length);
+    return 1;
+}
+
+#ifdef QSORIPPER_WIN32_TESTING
+int qsr_test_upload_logid_frame(const char *logid, unsigned char **frame, size_t *frame_len)
+{ return BuildUploadLogIdFrame(logid, frame, frame_len); }
+#endif
+
+static int ResolveUploadCli(const UploadReviewTask *task)
+{
+    char command[8192] = "upload-review-resolve";
+    const char *provider = task->provider == 1 ? "qrz" : "lotw";
+    const char *action = task->action == 1 ? "uploaded" : "not-uploaded";
+    size_t arg_lengths = strlen(task->logbook_id) + strlen(task->local_id) + strlen(provider) +
+                         strlen(task->revision) + strlen(action);
+    if (arg_lengths > (sizeof(command) - 256) / 2) return 0;
+    if (!AppendArg(command, sizeof(command), "", task->logbook_id) ||
+        !AppendArg(command, sizeof(command), "", task->local_id) ||
+        !AppendArg(command, sizeof(command), "", provider) ||
+        !AppendArg(command, sizeof(command), "", task->revision) ||
+        !AppendArg(command, sizeof(command), "", action)) return 0;
+    unsigned char *frame = NULL; size_t frame_len = 0;
+    if (task->provider == 1 && task->action == 1) {
+        if (!BuildUploadLogIdFrame(task->qrz_logid, &frame, &frame_len)) return 0;
+        safe_strcat(command, sizeof(command), " --logid-stdin");
+    }
+    DWORD code = 1;
+    char *output = RunQrCommandWithInputExit(command, frame, frame_len, &code, NULL);
+    char *status = output ? json_get_string(output, "status") : NULL;
+    int success = code == 0 && status && !strcmp(status, "resolved");
+    free(status); free(frame); free(output);
+    return success;
+}
+
+static unsigned __stdcall UploadReviewThread(void *param)
+{
+    UploadReviewTask *task = (UploadReviewTask *)param;
+    UploadReviewResult *result = (UploadReviewResult *)calloc(1, sizeof(*result));
+    if (result) {
+        result->resolve = task->resolve;
+        if (g_backend.mode == BACKEND_FFI) {
+            struct QsrClient *client = NULL;
+            if (AcquireFfiClient(&client)) {
+                if (task->resolve && g_backend.pf_resolve_unresolved_upload)
+                    result->success = g_backend.pf_resolve_unresolved_upload(client, task->logbook_id,
+                        task->local_id, task->provider, task->revision, task->action, task->qrz_logid) == 0;
+                else if (!task->resolve) result->success = ReadUploadRowsFfi(client, result);
+                ReleaseFfiClient();
+            }
+        } else if (task->resolve) result->success = ResolveUploadCli(task);
+        else result->success = ReadUploadRowsCli(result);
+    }
+    if (!PostMessage(task->hwnd, WM_APP_UPLOAD_REVIEW_DONE, 0, (LPARAM)result)) {
+        if (result) { FreeUploadRows(result->rows, result->count); free(result); }
+    }
+    free(task->logbook_id); free(task->local_id); free(task->revision); free(task->qrz_logid); free(task);
+    return 0;
+}
+
+static int StartUploadTask(UploadReviewTask *task)
+{
+    HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, UploadReviewThread, task, 0, NULL);
+    if (!thread) return 0;
+    CloseHandle(thread); g_upload_review_busy = 1;
+    return 1;
+}
+
+static void StartUploadReview(HWND hwnd)
+{
+    if (g_upload_review_busy) { SetStatus("Upload review is already in progress", 1); return; }
+    UploadReviewTask *task = (UploadReviewTask *)calloc(1, sizeof(*task));
+    if (!task) { SetStatus("Could not start upload review", 1); return; }
+    task->hwnd = hwnd;
+    if (!StartUploadTask(task)) { free(task); SetStatus("Could not start upload review", 1); return; }
+    SetStatus("Loading unresolved uploads...", 0);
 }
 
 static int FfiReportSupported(const char *report, const char *original, int dirty)
@@ -2145,8 +3280,12 @@ static void LogQso(void)
     }
 
     int is_update = g_state.editing_local_id[0] != 0;
-    int reports_available = is_update ? g_backend.pf_update_qso_hz_reports != NULL
-                                      : g_backend.pf_log_qso_hz_reports != NULL;
+    int reports_available = is_update ? (g_backend.pf_edit_save_structured != NULL || g_backend.pf_update_qso_hz_reports != NULL)
+                                      : (g_backend.pf_log_qso_structured != NULL || g_backend.pf_log_qso_hz_reports != NULL);
+    if (g_backend.mode == BACKEND_FFI && !is_update && g_extra_modified && !g_backend.pf_log_qso_structured) {
+        SetStatus("Extra fields need an updated backend; the draft is unchanged", 1);
+        return;
+    }
     if (g_backend.mode == BACKEND_FFI && !reports_available && !FfiReportsSupported()) {
         SetStatus("This backend cannot save that report", 1);
         return;
@@ -2182,6 +3321,30 @@ static void LogQso(void)
             SetStatus("Log/update already in progress", 1);
             return;
         }
+        if (!is_update && (!g_backend.pf_log_qso_once_structured || !g_backend.pf_pending_create_count ||
+                           !g_backend.pf_pending_create_details || !g_backend.pf_pending_create_open ||
+                           !g_backend.pf_retry_pending_create || !g_backend.pf_ack_pending_create)) {
+            SetStatus("Safe logging needs an updated backend; the draft is unchanged", 1);
+            return;
+        }
+        if (!is_update) {
+            char *pending = NULL;
+            int count = PendingCreateList(&pending);
+            int allowed = count == 0 || OnlyRestoredRejectedPending(count, pending);
+            free(pending);
+            if (!allowed) {
+                SetStatus(count < 0 ? "Could not read pending QSOs" : "Resolve pending QSOs from the File menu before logging", 1);
+                return;
+            }
+        }
+        if (is_update && (!g_edit_session || !g_backend.pf_edit_save_structured || !g_backend.pf_edit_session_clone)) {
+            SetStatus("Safe editing needs an updated backend; the draft is unchanged", 1);
+            return;
+        }
+        if (is_update && g_pending_conflict) {
+            ReviewPendingConflict(g_state.hwnd);
+            return;
+        }
         LogQsoThreadArg *arg = (LogQsoThreadArg *)calloc(1, sizeof(LogQsoThreadArg));
         if (!arg) {
             SetStatus("Failed to allocate logging task", 1);
@@ -2190,11 +3353,28 @@ static void LogQso(void)
 
         arg->hwnd = g_state.hwnd;
         arg->is_update = is_update;
+        if (!is_update) safe_strcpy(arg->replaced_rejected_id, sizeof(arg->replaced_rejected_id), g_restored_rejected_id);
         arg->frequency_hz = hz;
         safe_strcpy(arg->rst_sent, sizeof(arg->rst_sent), g_state.rst_sent);
         safe_strcpy(arg->rst_rcvd, sizeof(arg->rst_rcvd), g_state.rst_rcvd);
         arg->report_changes = ReportChanges();
         g_submitted_form = g_state;
+        g_submitted_extra_revision = g_extra_revision;
+        arg->replace_extra = g_extra_modified ? 1u : 0u;
+        if (!extra_map_clone(&arg->extra_fields, &g_extra_map)) {
+            free(arg);
+            SetStatus("Could not copy extra fields", 1);
+            return;
+        }
+        if (is_update) {
+            arg->edit_session = g_backend.pf_edit_session_clone(g_edit_session);
+            if (!arg->edit_session) {
+                extra_map_free(&arg->extra_fields);
+                free(arg);
+                SetStatus("Could not retain the edit session", 1);
+                return;
+            }
+        }
         arg->band_idx = g_state.band_idx;
         arg->mode_idx = g_state.mode_idx;
         safe_strcpy(arg->callsign, sizeof(arg->callsign), g_state.callsign);
@@ -2213,6 +3393,8 @@ static void LogQso(void)
             CloseHandle(h);
         } else {
             g_state.log_in_progress = 0;
+            extra_map_free(&arg->extra_fields);
+            if (arg->edit_session) g_backend.pf_edit_session_free(arg->edit_session);
             free(arg);
             SetStatus("Failed to start background logging", 1);
             return;
@@ -2221,12 +3403,56 @@ static void LogQso(void)
     } else {
         /* CLI path */
         char cmd[8192];
+        if (is_update && !g_cli_base_qso) {
+            SetStatus("Safe editing needs an updated CLI; the draft is unchanged", 1);
+            return;
+        }
         if (!BuildCliSaveCommand(cmd, sizeof(cmd), is_update)) return;
 
-        char *out = RunQrCommand(cmd);
-        if (out) {
+        DWORD exit_code = 1;
+        unsigned char *frame = NULL;
+        size_t frame_len = 0;
+        if (!is_update) {
+            char *pending = NULL;
+            int pending_count = PendingCreateList(&pending);
+            int allowed = pending_count == 0 || OnlyRestoredRejectedPending(pending_count, pending);
+            free(pending);
+            if (!allowed) {
+                SetStatus(pending_count < 0 ? "Could not read pending QSOs" :
+                          "Resolve pending QSOs from the File menu before logging", 1);
+                return;
+            }
+        }
+        int framed = 1;
+        if (framed && !extra_frame_encode(is_update ? g_cli_base_qso : "", is_update ? g_cli_base_qso_len : 0,
+                                          is_update ? g_extra_modified : 1, &g_extra_map, &frame, &frame_len)) {
+            SetStatus("Could not prepare extra fields", 1);
+            return;
+        }
+        char *out = RunQrCommandWithInputExit(cmd, frame, frame_len, &exit_code, NULL);
+        free(frame);
+        if (is_update && exit_code == 2 && out)
+            ReviewCliConflict(g_state.hwnd, cmd, &out, &exit_code);
+        char *status = !is_update && out ? json_get_string(out, "status") : NULL;
+        char saved_id[37] = {0};
+        char rejected_id[37] = {0};
+        char replaced_id[37] = {0};
+        safe_strcpy(replaced_id, sizeof(replaced_id), g_restored_rejected_id);
+        int32_t qso_state = 0;
+        int saved = !is_update && out && CliSavedOperation(out, NULL, saved_id, &qso_state);
+        int rejected = !is_update && out && exit_code == 1 && CliRejectedOperation(out, NULL, rejected_id);
+        char *unknown_id = !is_update && out && exit_code == 2 && status && !strcmp(status, "unknown")
+            ? json_get_string(out, "operationId") : NULL;
+        const char *new_id = saved ? saved_id : rejected ? rejected_id : unknown_id;
+        if (new_id) AckReplacedRejected(g_state.hwnd, replaced_id, new_id);
+        free(unknown_id);
+        if (out && exit_code == 0 && (is_update || saved)) {
             if (is_update)
                 SetStatus("QSO updated", 0);
+            else if (qso_state == 2)
+                SetStatus("The saved QSO was deleted", 1);
+            else if (qso_state == 3)
+                SetStatus("The saved QSO was purged", 1);
             else {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "Logged %s on %s %s",
@@ -2234,9 +3460,21 @@ static void LogQso(void)
                           MODES[g_state.mode_idx]);
                 SetStatus(msg, 0);
             }
+            free(status);
             free(out);
+            if (!is_update) StartPendingAck(g_state.hwnd, saved_id);
         } else {
-            SetStatus(is_update ? "Failed to update QSO" : "Failed to log QSO", 1);
+            int unknown = !is_update && !rejected && !CliNotSent(status);
+            free(status);
+            free(out);
+            if (rejected) {
+                SetStatus("QSO rejected. Review pending QSOs to restore or discard the draft", 1);
+                ReviewRejectedCreate(g_state.hwnd, rejected_id);
+                return;
+            }
+            SetStatus(unknown ? "Save result unknown. Use File > Pending QSOs to retry" :
+                      exit_code == 2 && is_update ? "QSO changed in another client; review the conflict" :
+                      (is_update ? "Failed to update QSO" : "Failed to log QSO"), 1);
             return;
         }
     }
@@ -2325,6 +3563,20 @@ static void CopyJsonBool(const char *json, const char *key, void *destination, s
     if (strcmp(value, "true") == 0) safe_strcpy((char *)destination, size, "Y");
     else if (strcmp(value, "false") == 0) safe_strcpy((char *)destination, size, "N");
     free(value);
+}
+
+static void ApplyCliGridProvenance(const char *json)
+{
+    char *unverified = json_get_string(json, "workedGridUnverified");
+    g_state.imported_grid_unverified = unverified && strcmp(unverified, "true") == 0;
+    free(unverified);
+    safe_strcpy(g_state.imported_grid, sizeof(g_state.imported_grid), g_state.worked_grid);
+}
+
+static int ImportedGridIsUnverified(void)
+{
+    return g_state.imported_grid_unverified
+        && _stricmp(g_state.imported_grid, g_state.worked_grid) == 0;
 }
 
 static int ParseCliQso(const char *json, QsrQsoDetail *detail)
@@ -2633,7 +3885,7 @@ static void PerformFfiLookup(const char *callsign, LookupResultMsg *res)
     } else if (lr.not_found) {
         res->not_found = 1;
     } else if (lr.error_msg[0]) {
-        safe_strcpy(res->error_msg, sizeof(res->error_msg), (const char *)lr.error_msg);
+        safe_strcpy(res->error_msg, sizeof(res->error_msg), "Callsign lookup failed");
     } else {
         safe_strcpy(res->error_msg, sizeof(res->error_msg), "Callsign lookup failed");
     }
@@ -2890,16 +4142,36 @@ static unsigned __stdcall QsoDetailLoadThread(void *param)
 
     safe_strcpy(res->local_id, sizeof(res->local_id), arg->local_id);
     struct QsrClient *ffi_client = NULL;
-    if (AcquireFfiClient(&ffi_client) &&
-        g_backend.pf_get_qso(ffi_client, arg->local_id, &res->detail) == 0) {
-        res->loaded = 1;
+    if (AcquireFfiClient(&ffi_client)) {
+        if (StructuredFfiAvailable()) {
+            if (g_backend.pf_edit_open(ffi_client, arg->local_id, &res->detail, &res->session) == 0 && res->session) {
+                struct QsrExtraFields *fields = g_backend.pf_edit_extra_fields(res->session);
+                if (fields) {
+                    size_t count = g_backend.pf_extra_fields_count(fields);
+                    res->loaded = 1;
+                    for (size_t i = 0; i < count; ++i) {
+                        QsrExtraField field = {0};
+                        if (g_backend.pf_extra_fields_get(fields, i, &field) != 0 ||
+                            !extra_map_append(&res->extra_fields, (const char *)field.key, field.key_len,
+                                              (const char *)field.value, field.value_len)) {
+                            res->loaded = 0;
+                            break;
+                        }
+                    }
+                    g_backend.pf_extra_fields_free(fields);
+                }
+            }
+        } else if (g_backend.pf_get_qso(ffi_client, arg->local_id, &res->detail) == 0) {
+            /* Older libraries may display a QSO, but cannot save a protected edit. */
+            res->loaded = 1;
+        }
     }
-    if (ffi_client) {
-        ReleaseFfiClient();
-    }
-
-    if (!PostMessage(arg->hwnd, WM_APP_QSO_DETAIL_DONE, 0, (LPARAM)res))
+    if (!PostMessage(arg->hwnd, WM_APP_QSO_DETAIL_DONE, 0, (LPARAM)res)) {
+        extra_map_free(&res->extra_fields);
+        if (ffi_client && res->session && g_backend.pf_edit_session_free) g_backend.pf_edit_session_free(res->session);
         free(res);
+    }
+    if (ffi_client) ReleaseFfiClient();
 
     free(arg);
     return 0;
@@ -3052,6 +4324,9 @@ static void LoadSelectedQso(void)
     QsrQsoDetail detail;
     memset(&detail, 0, sizeof(detail));
     int loaded = 0;
+    char *cli_base = NULL;
+    size_t cli_base_len = 0;
+    ExtraMap cli_extra = {0};
 
     if (g_backend.mode == BACKEND_FFI) {
         if (g_state.qso_detail_loading) {
@@ -3080,21 +4355,35 @@ static void LoadSelectedQso(void)
         char cmd[256];
         safe_strcpy(cmd, sizeof(cmd), "get");
         if (!AppendArg(cmd, sizeof(cmd), "", q->local_id)) return;
-        safe_strcat(cmd, sizeof(cmd), " --json");
-        char *out = RunQrCommand(cmd);
-        if (out) {
-            char *qso = json_get_object(out, "qso");
-            if (qso) { loaded = ParseCliQso(qso, &detail); free(qso); }
-            free(out);
+        safe_strcat(cmd, sizeof(cmd), " --edit-stdout-v1");
+        DWORD exit_code = 1;
+        size_t length = 0;
+        char *out = RunQrCommandWithInputExit(cmd, NULL, 0, &exit_code, &length);
+        if (out && exit_code == 0) {
+            int replace = 0;
+            if (extra_frame_decode((const unsigned char *)out, length, &cli_base, &cli_base_len,
+                                   &replace, &cli_extra) && replace && cli_base_len &&
+                !memchr(cli_base, 0, cli_base_len)) loaded = ParseCliQso(cli_base, &detail);
         }
+        free(out);
     }
 
     if (!loaded) {
+        free(cli_base);
+        extra_map_free(&cli_extra);
         SetStatus("Failed to load QSO data", 1);
         return;
     }
 
     ApplyLoadedQsoDetail(q->local_id, &detail);
+    if (cli_base) {
+        ApplyCliGridProvenance(cli_base);
+        g_cli_base_qso = cli_base;
+        g_cli_base_qso_len = cli_base_len;
+        g_extra_map = cli_extra;
+        g_extra_available = 1;
+        snprintf(g_state.extra_fields, sizeof(g_state.extra_fields), "%llu fields - Enter to edit", (unsigned long long)g_extra_map.count);
+    }
 }
 
 /* ── FFI integration: Delete selected QSO ──────────────────────────────── */
@@ -3818,7 +5107,8 @@ static int PaintAdvancedForm(HDC hdc, int y_start, int w)
             snprintf(line, sizeof(line), "%s", g_state.worked_country);
             DrawText_A(hdc, card_x + cw * 3, summary_y + ch * 2 + 8,
                        CLR_GRAY, line);
-            snprintf(line, sizeof(line), "%s", g_state.worked_grid);
+            snprintf(line, sizeof(line), "%s%s", g_state.worked_grid,
+                     ImportedGridIsUnverified() ? " (unverified)" : "");
             DrawText_A(hdc, card_x + cw * 3, summary_y + ch * 3 + 10,
                        CLR_GRAY, line);
         }
@@ -4393,6 +5683,11 @@ static void OnKeyDown(HWND hwnd, WPARAM vk, LPARAM lp)
         return;
     }
 
+    if (ctrl_down && vk == 'R' && g_pending_conflict) {
+        ReviewPendingConflict(hwnd);
+        return;
+    }
+
     /* F1: help */
     if (vk == VK_F1) {
         g_state.help_visible = !g_state.help_visible;
@@ -4641,6 +5936,17 @@ static void OnKeyDown(HWND hwnd, WPARAM vk, LPARAM lp)
 
     /* ── Form navigation ─────────────────────────────────────────── */
 
+    if (g_state.advanced_view && g_state.focused_field == FIELD_EXTRA_FIELDS &&
+        vk == VK_RETURN && !ctrl_down && !shift_down && !alt_down) {
+        OpenExtraEditor(hwnd);
+        return;
+    }
+    if (g_state.advanced_view && g_state.focused_field == FIELD_EXTRA_FIELDS &&
+        (vk == VK_BACK || vk == VK_DELETE)) {
+        SetStatus("Press Enter to edit extra fields", 0);
+        return;
+    }
+
     /* Escape: in advanced view return to basic, otherwise clear form */
     if (vk == VK_ESCAPE) {
         if (g_state.advanced_view) {
@@ -4791,6 +6097,7 @@ static void OnChar(HWND hwnd, WPARAM ch)
 
     /* QSO list: should not receive chars normally */
     if (g_state.qso_list_focused) return;
+    if (g_state.advanced_view && g_state.focused_field == FIELD_EXTRA_FIELDS) return;
 
     /* Band/Mode: type-select */
     if (g_state.focused_field == FIELD_BAND) {
@@ -4952,6 +6259,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HMENU hMenuBar = CreateMenu();
 
             HMENU hFile = CreatePopupMenu();
+            AppendMenuW(hFile, MF_STRING, IDM_FILE_PENDING, L"&Pending QSOs...");
+            AppendMenuW(hFile, MF_STRING, IDM_FILE_UPLOAD_REVIEW, L"Review &uploads...");
             AppendMenuW(hFile, MF_STRING, IDM_FILE_EXIT, L"E&xit\tAlt+F4");
 
             HMENU hHelp = CreatePopupMenu();
@@ -4972,11 +6281,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SetStatus("Connected via gRPC (FFI)", 0);
         else
             SetStatus("Using CLI proxy", 0);
+        HANDLE pending_thread = (HANDLE)_beginthreadex(NULL, 0, CheckPendingCreatesThread, hwnd, 0, NULL);
+        if (pending_thread) CloseHandle(pending_thread);
         break;
     }
 
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
+        case IDM_FILE_UPLOAD_REVIEW:
+            StartUploadReview(hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+            break;
+        case IDM_FILE_PENDING:
+            ReviewPendingCreates(hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+            break;
         case IDM_FILE_EXIT:
             DestroyWindow(hwnd);
             break;
@@ -5074,9 +6393,99 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     {
         LogQsoResultMsg *res = (LogQsoResultMsg *)lParam;
         g_state.log_in_progress = 0;
-        ApplyLogQsoResult(res);
+        if (res && res->conflict && res->conflict_handle) {
+            if (!res->is_resolution) {
+                g_conflict_form = g_submitted_form;
+                g_conflict_extra_revision = g_submitted_extra_revision;
+            }
+            g_pending_conflict = res->conflict_handle;
+            res->conflict_handle = NULL;
+            SetStatus(res->resolution_failed ? "Could not resolve changes. Press Ctrl+R to retry" :
+                      "QSO changed in another client. Press Ctrl+R to review", 1);
+            if (!res->resolution_failed && FormMatchesSnapshot(&g_conflict_form, g_conflict_extra_revision))
+                ReviewPendingConflict(hwnd);
+        } else if (res && res->is_resolution && res->success) {
+            SetStatus("QSO updated", 0);
+            if (FormMatchesSnapshot(&g_conflict_form, g_conflict_extra_revision))
+                ClearFormAfterSave();
+        } else {
+            ApplyLogQsoResult(res);
+        }
+        if (res && res->success && !res->is_update && res->pending_id[0])
+            StartPendingAck(hwnd, res->pending_id);
+        if (res && (res->success || res->unknown || res->rejected))
+            AckReplacedRejected(hwnd, res->replaced_rejected_id, res->pending_id);
+        if (res && res->rejected)
+            ReviewRejectedCreate(hwnd, res->pending_id);
         free(res);
         RefreshQsoList();
+        InvalidateRect(hwnd, NULL, FALSE);
+        break;
+    }
+
+    case WM_APP_PENDING_DONE:
+        if (wParam == 1) SetStatus("Could not read pending QSOs", 1);
+        else if (wParam == 2) SetStatus("Pending QSOs need review in the File menu", 1);
+        InvalidateRect(hwnd, NULL, FALSE);
+        break;
+
+    case WM_APP_PENDING_ACK_FAILED:
+        SetStatus("Could not remove pending QSO; review the File menu", 1);
+        InvalidateRect(hwnd, NULL, FALSE);
+        break;
+
+    case WM_APP_UPLOAD_REVIEW_DONE:
+    {
+        UploadReviewResult *result = (UploadReviewResult *)lParam;
+        g_upload_review_busy = 0;
+        if (!result || !result->success) {
+            SetStatus("Could not review uploads. Refresh and try again", 1);
+        } else if (result->resolve) {
+            SetStatus("Upload result recorded. No upload was sent", 0);
+        } else if (!result->count) {
+            SetStatus("No unresolved uploads", 0);
+        } else {
+            UploadReviewItem *items = (UploadReviewItem *)calloc(result->count, sizeof(*items));
+            if (!items) SetStatus("Could not display unresolved uploads", 1);
+            else {
+                for (size_t i = 0; i < result->count; ++i) {
+                    items[i].label = result->rows[i].label;
+                    items[i].provider = result->rows[i].provider;
+                    items[i].state = result->rows[i].state;
+                }
+                UploadReviewChoice choice = {0};
+                int selected = upload_review_show(hwnd, items, result->count, &choice);
+                free(items);
+                if (selected == 1 && choice.selected < result->count) {
+                    UploadRow *row = &result->rows[choice.selected];
+                    UploadReviewTask *task = (UploadReviewTask *)calloc(1, sizeof(*task));
+                    if (task) {
+                        task->hwnd = hwnd; task->resolve = 1; task->provider = row->provider; task->action = choice.action;
+                        task->logbook_id = CopyUploadText(row->logbook_id);
+                        task->local_id = CopyUploadText(row->local_id);
+                        task->revision = CopyUploadText(row->revision);
+                        if (row->provider == 1 && choice.action == 1) {
+                            int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, choice.qrz_logid, -1, NULL, 0, NULL, NULL);
+                            if (length > 1 && length <= 4097) {
+                                task->qrz_logid = (char *)malloc((size_t)length);
+                                if (task->qrz_logid && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                                    choice.qrz_logid, -1, task->qrz_logid, length, NULL, NULL)) {
+                                    free(task->qrz_logid); task->qrz_logid = NULL;
+                                }
+                            }
+                        }
+                        if (task->logbook_id && task->local_id && task->revision &&
+                            (row->provider != 1 || choice.action != 1 || task->qrz_logid) && StartUploadTask(task)) {
+                            SetStatus("Recording upload result...", 0);
+                        } else {
+                            free(task->logbook_id); free(task->local_id); free(task->revision); free(task->qrz_logid); free(task);
+                            SetStatus("Could not record upload result", 1);
+                        }
+                    } else SetStatus("Could not record upload result", 1);
+                }
+            }
+        }
+        if (result) { FreeUploadRows(result->rows, result->count); free(result); }
         InvalidateRect(hwnd, NULL, FALSE);
         break;
     }
@@ -5138,9 +6547,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (res) {
             if (res->loaded) {
                 ApplyLoadedQsoDetail(res->local_id, &res->detail);
+                if (res->session) {
+                    g_state.imported_grid_unverified = g_backend.pf_edit_grid_unverified
+                        && g_backend.pf_edit_grid_unverified(res->session);
+                    safe_strcpy(g_state.imported_grid, sizeof(g_state.imported_grid), g_state.worked_grid);
+                    g_edit_session = res->session;
+                    res->session = NULL;
+                    g_extra_map = res->extra_fields;
+                    memset(&res->extra_fields, 0, sizeof(res->extra_fields));
+                    g_extra_available = 1;
+                    snprintf(g_state.extra_fields, sizeof(g_state.extra_fields), "%llu fields - Enter to edit", (unsigned long long)g_extra_map.count);
+                }
             } else {
                 SetStatus("Failed to load QSO data", 1);
             }
+            extra_map_free(&res->extra_fields);
+            if (res->session && g_backend.pf_edit_session_free) g_backend.pf_edit_session_free(res->session);
             free(res);
         } else {
             SetStatus("Failed to load QSO data", 1);
@@ -5406,6 +6828,31 @@ static int InitFFIBackend(void)
     g_backend.pf_update_qso_hz = (fn_qsr_update_qso_hz)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_update_qso_hz");
     g_backend.pf_log_qso_hz_reports = (fn_qsr_log_qso_hz_reports)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_log_qso_hz_reports");
     g_backend.pf_update_qso_hz_reports = (fn_qsr_update_qso_hz_reports)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_update_qso_hz_reports");
+    g_backend.pf_edit_open = (fn_qsr_edit_open)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_edit_open");
+    g_backend.pf_edit_session_clone = (fn_qsr_edit_session_clone)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_edit_session_clone");
+    g_backend.pf_edit_session_free = (fn_qsr_edit_session_free)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_edit_session_free");
+    g_backend.pf_edit_extra_fields = (fn_qsr_edit_extra_fields)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_edit_extra_fields");
+    g_backend.pf_edit_grid_unverified = (fn_qsr_edit_grid_unverified)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_edit_grid_unverified");
+    g_backend.pf_extra_fields_count = (fn_qsr_extra_fields_count)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_extra_fields_count");
+    g_backend.pf_extra_fields_get = (fn_qsr_extra_fields_get)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_extra_fields_get");
+    g_backend.pf_extra_fields_free = (fn_qsr_extra_fields_free)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_extra_fields_free");
+    g_backend.pf_log_qso_structured = (fn_qsr_log_qso_structured)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_log_qso_structured");
+    g_backend.pf_log_qso_once_structured = (fn_qsr_log_qso_once_structured)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_log_qso_once_structured");
+    g_backend.pf_pending_create_count = (fn_qsr_pending_create_count)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_pending_create_count");
+    g_backend.pf_pending_create_details = (fn_qsr_pending_create_details)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_pending_create_details");
+    g_backend.pf_pending_create_open = (fn_qsr_pending_create_open)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_pending_create_open");
+    g_backend.pf_retry_pending_create = (fn_qsr_retry_pending_create)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_retry_pending_create");
+    g_backend.pf_ack_pending_create = (fn_qsr_ack_pending_create)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_ack_pending_create");
+    g_backend.pf_list_unresolved_uploads = (fn_qsr_list_unresolved_uploads)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_list_unresolved_uploads");
+    g_backend.pf_unresolved_upload_count = (fn_qsr_unresolved_upload_count)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_unresolved_upload_count");
+    g_backend.pf_unresolved_upload_get = (fn_qsr_unresolved_upload_get)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_unresolved_upload_get");
+    g_backend.pf_unresolved_upload_free = (fn_qsr_unresolved_upload_free)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_unresolved_upload_free");
+    g_backend.pf_resolve_unresolved_upload = (fn_qsr_resolve_unresolved_upload)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_resolve_unresolved_upload");
+    g_backend.pf_edit_save_structured = (fn_qsr_edit_save_structured)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_edit_save_structured");
+    g_backend.pf_merge_conflict_count = (fn_qsr_merge_conflict_count)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_merge_conflict_count");
+    g_backend.pf_merge_conflict_fields = (fn_qsr_merge_conflict_fields)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_merge_conflict_fields");
+    g_backend.pf_merge_conflict_resolve = (fn_qsr_merge_conflict_resolve)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_merge_conflict_resolve");
+    g_backend.pf_merge_conflict_free = (fn_qsr_merge_conflict_free)(void *)GetProcAddress(g_backend.ffi_dll, "qsr_merge_conflict_free");
 
     /* Try to connect */
     g_backend.ffi_client = g_backend.pf_connect("http://127.0.0.1:50051");
@@ -5454,6 +6901,14 @@ static void InitBackend(void)
 static void ShutdownBackend(void)
 {
     if (g_backend.mode == BACKEND_FFI) {
+        if (g_pending_conflict && g_backend.pf_merge_conflict_free) {
+            g_backend.pf_merge_conflict_free(g_pending_conflict);
+            g_pending_conflict = NULL;
+        }
+        if (g_edit_session && g_backend.pf_edit_session_free) {
+            g_backend.pf_edit_session_free(g_edit_session);
+            g_edit_session = NULL;
+        }
         struct QsrClient *client_to_disconnect = NULL;
         backend_ffi_gate_begin_shutdown(&g_backend.ffi_gate, (void **)&client_to_disconnect);
         g_backend.ffi_client = NULL;
@@ -5523,11 +6978,16 @@ int qsr_test_cli_load_qso_json(const char *json)
     QsrQsoDetail *detail = (QsrQsoDetail *)calloc(1, sizeof(*detail));
     if (!detail) { free(qso); return 0; }
     int ok = ParseCliQso(qso, detail);
-    if (ok) ApplyLoadedQsoDetail((const char *)detail->local_id, detail);
+    if (ok) {
+        ApplyLoadedQsoDetail((const char *)detail->local_id, detail);
+        ApplyCliGridProvenance(qso);
+    }
     free(detail);
     free(qso);
     return ok;
 }
+
+int qsr_test_grid_unverified(void) { return ImportedGridIsUnverified(); }
 
 int qsr_test_cli_parse_list(const char *json, const char *local_id)
 {

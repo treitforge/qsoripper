@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
 using Avalonia.Collections;
+using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Grpc.Core;
@@ -15,6 +16,7 @@ namespace QsoRipper.Gui.ViewModels;
 
 internal sealed partial class RecentQsoListViewModel : ObservableObject
 {
+    internal QsoConflictPresenter? ConflictPresenter { get; set; }
     private const double DefaultGridFontSize = 12;
     private const double MinGridFontSize = 10;
     private const double MaxGridFontSize = 18;
@@ -28,6 +30,8 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
     private readonly Dictionary<string, string> _firstListRefreshDiagnostics = new(StringComparer.Ordinal);
     private ParsedSearchQuery _parsedSearchQuery = ParsedSearchQuery.Empty;
     private bool _suppressSortStateSync;
+    private bool _refreshDeferred;
+    private long _refreshGeneration;
     private DataGridCollectionView _view;
 
     public RecentQsoListViewModel(IEngineClient engine, TimeProvider? timeProvider = null)
@@ -192,33 +196,67 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
     [RelayCommand(CanExecute = nameof(CanRefresh))]
     internal async Task RefreshAsync()
     {
+        // Replacing the collection view would discard a value still in the grid editor.
+        if (View.IsEditingItem)
+        {
+            _refreshDeferred = true;
+            return;
+        }
+
         GuiPerformanceTrace.Write(nameof(RefreshAsync) + ".start");
+        var generation = ++_refreshGeneration;
         IsLoading = true;
         ErrorMessage = null;
 
         try
         {
-            var selectedLocalId = SelectedQso?.LocalId;
             var qsos = await _engine.ListQsosAsync();
+            if (generation != _refreshGeneration)
+            {
+                return;
+            }
+            // Editing can begin while the list request is in flight.
+            if (View.IsEditingItem)
+            {
+                _refreshDeferred = true;
+                return;
+            }
+            _refreshDeferred = false;
+            var selectedLocalId = SelectedQso?.LocalId;
             GuiPerformanceTrace.Write(nameof(RefreshAsync) + ".afterListQsos", $"count={qsos.Count}");
-            var items = new RecentQsoItemViewModel[qsos.Count];
+            var dirtyItems = _allItems.Where(item => item.IsDirty).ToArray();
+            var dirtyById = dirtyItems
+                .Where(item => !string.IsNullOrEmpty(item.LocalId))
+                .GroupBy(item => item.LocalId, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+            var retainedDrafts = new HashSet<RecentQsoItemViewModel>();
+            var items = new List<RecentQsoItemViewModel>(qsos.Count + dirtyItems.Length);
             var format = TimestampFormat;
             var firstListRefreshAt = _timeProvider.GetUtcNow();
             for (var index = 0; index < qsos.Count; index++)
             {
                 var qso = qsos[index];
+                if (dirtyById.Remove(qso.LocalId, out var dirtyItem))
+                {
+                    items.Add(dirtyItem);
+                    retainedDrafts.Add(dirtyItem);
+                    continue;
+                }
                 var item = RecentQsoItemViewModel.FromQso(qso, format);
                 if (TryGetFirstListRefreshDiagnostic(qso, firstListRefreshAt, out var diagnostic))
                 {
                     item.SetUxRefreshDiagnostic(diagnostic);
                 }
 
-                items[index] = item;
+                items.Add(item);
             }
 
-            GuiPerformanceTrace.Write(nameof(RefreshAsync) + ".afterMaterializeItems", $"count={items.Length}");
+            // Keep local drafts even if the server no longer returns their records.
+            items.AddRange(dirtyItems.Where(item => !retainedDrafts.Contains(item)));
+
+            GuiPerformanceTrace.Write(nameof(RefreshAsync) + ".afterMaterializeItems", $"count={items.Count}");
             ReplaceItems(items);
-            GuiPerformanceTrace.Write(nameof(RefreshAsync) + ".afterReplaceItems", $"count={items.Length}");
+            GuiPerformanceTrace.Write(nameof(RefreshAsync) + ".afterReplaceItems", $"count={items.Count}");
 
             HasLoaded = true;
             LastLoadedAtUtc = DateTimeOffset.UtcNow;
@@ -227,6 +265,10 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
         }
         catch (RpcException ex)
         {
+            if (generation != _refreshGeneration)
+            {
+                return;
+            }
             HasLoaded = true;
             ErrorMessage = string.IsNullOrWhiteSpace(ex.Status.Detail)
                 ? $"QSOs could not be loaded ({ex.StatusCode})."
@@ -235,8 +277,11 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
         }
         finally
         {
-            IsLoading = false;
-            NotifyStatusPropertiesChanged();
+            if (generation == _refreshGeneration)
+            {
+                IsLoading = false;
+                NotifyStatusPropertiesChanged();
+            }
             GuiPerformanceTrace.Write(nameof(RefreshAsync) + ".complete");
         }
     }
@@ -327,12 +372,14 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
 
         IsSaving = true;
         ErrorMessage = null;
+        RecentQsoItemViewModel? savingItem = null;
 
         try
         {
             var dirtyItems = _allItems.Where(item => item.IsDirty).ToArray();
             foreach (var item in dirtyItems)
             {
+                savingItem = item;
                 if (!item.TryBuildUpdatedQso(out var qso, out var validationError))
                 {
                     SelectedQso = item;
@@ -340,26 +387,48 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
                     return;
                 }
 
-                var response = await _engine.UpdateQsoAsync(qso!);
-                if (!response.Success)
+                var response = await QsoProtectedUpdate.SaveAsync(_engine, item.ToSourceQso(), qso!, ConflictPresenter);
+                if (response.Conflict is not null)
                 {
                     SelectedQso = item;
-                    ErrorMessage = string.IsNullOrWhiteSpace(response.Error)
-                        ? $"Update failed for {item.WorkedCallsign}."
-                        : response.Error;
+                    ErrorMessage = response.Conflict.Groups.Count == 0
+                        ? "The QSO changed while resolving. Your edits are still here. Save again to review."
+                        : "Update conflict. Your edits are still here.";
+                    return;
+                }
+                if (response.Qso is null)
+                {
+                    SelectedQso = item;
+                    ErrorMessage = "The engine did not return the saved QSO. Check the record before retrying.";
                     return;
                 }
 
-                item.AcceptSavedChanges(qso!);
+                if (item.TryBuildUpdatedQso(out var currentDraft, out _) && qso!.Equals(currentDraft))
+                {
+                    item.AcceptSavedChanges(response.Qso);
+                }
             }
 
             await RefreshAsync();
         }
         catch (RpcException ex)
         {
-            ErrorMessage = string.IsNullOrWhiteSpace(ex.Status.Detail)
-                ? $"QSO edits could not be saved ({ex.StatusCode})."
-                : ex.Status.Detail;
+            if (savingItem is not null)
+            {
+                SelectedQso = savingItem;
+            }
+            ErrorMessage = ex.StatusCode switch
+            {
+                StatusCode.Aborted => "Update conflict. Your edits are still here. Review the latest QSO before retrying.",
+                StatusCode.Unimplemented => "This engine does not support protected QSO edits. No update was sent.",
+                _ => string.IsNullOrWhiteSpace(ex.Status.Detail)
+                    ? $"QSO edits could not be saved ({ex.StatusCode})."
+                    : ex.Status.Detail,
+            };
+        }
+        catch (InvalidOperationException)
+        {
+            ErrorMessage = "Unable to confirm the QSO update. Your edits are still here.";
         }
         finally
         {
@@ -634,7 +703,7 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
             && query.FieldTokens.All(token => item.MatchesFieldToken(token.Key, token.Value));
     }
 
-    private bool CanRefresh() => !IsLoading && !IsSaving && !HasPendingEdits;
+    private bool CanRefresh() => !IsLoading && !IsSaving;
 
     private bool CanSaveEdits() => !IsLoading && !IsSaving && HasPendingEdits;
 
@@ -810,12 +879,40 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
         var view = new DataGridCollectionView(items);
         view.Filter = FilterVisibleItem;
         view.SortDescriptions.CollectionChanged += OnSortDescriptionsChanged;
+        ((INotifyPropertyChanged)view).PropertyChanged += OnViewPropertyChanged;
         return view;
+    }
+
+    private void OnViewPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(DataGridCollectionView.IsEditingItem)
+            || View.IsEditingItem || !_refreshDeferred)
+        {
+            return;
+        }
+
+        _refreshDeferred = false;
+        Dispatcher.UIThread.Post(RefreshAfterGridEdit);
+    }
+
+    private async void RefreshAfterGridEdit()
+    {
+        try
+        {
+            await RefreshAsync();
+        }
+#pragma warning disable CA1031 // The posted refresh has no caller to receive errors.
+        catch (Exception)
+        {
+            ErrorMessage = "QSOs could not be loaded.";
+        }
+#pragma warning restore CA1031
     }
 
     private void ReplaceView()
     {
         View.SortDescriptions.CollectionChanged -= OnSortDescriptionsChanged;
+        ((INotifyPropertyChanged)View).PropertyChanged -= OnViewPropertyChanged;
 
         foreach (var item in _allItems)
         {

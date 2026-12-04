@@ -11,7 +11,7 @@ namespace QsoRipper.Engine.Storage.Sqlite;
 /// Thread-safe via <see cref="Lock"/> around the single connection (same pattern as the Rust Mutex&lt;Connection&gt;).
 /// QSO records and lookup results are stored as protobuf binary blobs with indexed columns for SQL filtering.
 /// </summary>
-public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapshotStore, IDisposable
+public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapshotStore, IDisposable
 {
     private const string MigrationSql =
         """
@@ -40,7 +40,41 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
         CREATE INDEX IF NOT EXISTS idx_qsos_mode ON qsos (mode);
         CREATE INDEX IF NOT EXISTS idx_qsos_contest_id ON qsos (contest_id);
         CREATE INDEX IF NOT EXISTS idx_qsos_sync_status ON qsos (sync_status);
+        CREATE INDEX IF NOT EXISTS idx_qsos_qrz_logid ON qsos (qrz_logid);
+        CREATE INDEX IF NOT EXISTS idx_qsos_qrz_logid_normalized ON qsos
+            (CASE WHEN qrz_logid <> '' AND qrz_logid NOT GLOB '*[^0-9]*' THEN COALESCE(NULLIF(ltrim(qrz_logid,'0'),''),'0') ELSE qrz_logid END);
+        CREATE INDEX IF NOT EXISTS idx_qsos_legacy_qrz_candidates ON qsos (local_id)
+            WHERE (instr(record,X'4150505F51525A4C4F475F4C4F474944')>0 OR instr(record,X'4150505F51525A5F4C4F474944')>0);
         CREATE INDEX IF NOT EXISTS idx_qsos_worked_callsign_upper ON qsos (UPPER(worked_callsign));
+
+        CREATE TABLE IF NOT EXISTS qso_logbook_identity (
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            logbook_id TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS qso_create_operations (
+            operation_id TEXT PRIMARY KEY,
+            request_digest BLOB NOT NULL,
+            local_id TEXT NOT NULL,
+            qrz_sync_state INTEGER NOT NULL,
+            lotw_sync_state INTEGER NOT NULL,
+            qrz_logid TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_qso_create_operations_local_id ON qso_create_operations (local_id);
+
+        CREATE TABLE IF NOT EXISTS qso_upload_claims (
+            local_id TEXT NOT NULL, provider INTEGER NOT NULL, revision TEXT NOT NULL,
+            attempted_qso BLOB NOT NULL, attempted_at_seconds INTEGER NOT NULL,
+            attempted_at_nanos INTEGER NOT NULL, create_operation_id TEXT,
+            PRIMARY KEY (local_id, provider)
+        );
+        CREATE TABLE IF NOT EXISTS qso_upload_reconciliations (
+            revision TEXT NOT NULL, local_id TEXT NOT NULL, provider INTEGER NOT NULL,
+            action INTEGER NOT NULL, qrz_logid TEXT, resolved_at_seconds INTEGER NOT NULL,
+            resolved_at_nanos INTEGER NOT NULL, PRIMARY KEY (revision, provider)
+        );
+        CREATE TABLE IF NOT EXISTS qso_qrz_delete_attempts (
+            local_id TEXT PRIMARY KEY NOT NULL, qrz_logid TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS sync_metadata (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -144,7 +178,48 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
         lock (_lock)
         {
             ThrowIfDisposed();
-            return new ValueTask<bool>(UpdateQsoCore(replacement, expected.ToByteArray()));
+            using var select = _connection.CreateCommand();
+            select.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
+            select.Parameters.AddWithValue("$local_id", expected.LocalId);
+            var payload = select.ExecuteScalar() as byte[];
+            if (payload is null || !QsoRecordEquality.AreEqual(QsoRecord.Parser.ParseFrom(payload), expected))
+            {
+                return new ValueTask<bool>(false);
+            }
+
+            // Compare the original bytes atomically so another connection cannot
+            // change the record between the semantic check and the update.
+            return new ValueTask<bool>(UpdateQsoCore(replacement, payload));
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<bool> UpdateQsoFromQrzIfUnchangedAsync(QsoRecord expected, QsoRecord replacement)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(replacement);
+        if (!string.Equals(expected.LocalId, replacement.LocalId, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Expected and replacement QSO IDs must match.", nameof(replacement));
+        }
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            using var transaction = _connection.BeginTransaction(deferred: false);
+            using var select = _connection.CreateCommand();
+            select.Transaction = transaction;
+            select.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
+            select.Parameters.AddWithValue("$local_id", expected.LocalId);
+            var payload = select.ExecuteScalar() as byte[];
+            if (payload is null || !QsoRecordEquality.AreEqual(QsoRecord.Parser.ParseFrom(payload), expected) ||
+                GetUploadClaimCore(expected.LocalId, CreateSyncProvider.Qrz, transaction) is not null)
+            {
+                return ValueTask.FromResult(false);
+            }
+            EnsureQrzLogidAvailableCore(expected.LocalId, CreateSyncProvider.Qrz, replacement.QrzLogid, transaction);
+            var updated = UpdateQsoCore(replacement, payload, transaction);
+            transaction.Commit();
+            return ValueTask.FromResult(updated);
         }
     }
 
@@ -153,6 +228,13 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
         string localId,
         Timestamp? expectedUpdatedAt,
         string qrzLogid)
+        => PatchQrzSyncMetadata(localId, expectedUpdatedAt, qrzLogid, null);
+
+    private ValueTask<QsoRecord?> PatchQrzSyncMetadata(
+        string localId,
+        Timestamp? expectedUpdatedAt,
+        string qrzLogid,
+        Action? afterRead)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(localId);
         ArgumentException.ThrowIfNullOrWhiteSpace(qrzLogid);
@@ -160,37 +242,45 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
         lock (_lock)
         {
             ThrowIfDisposed();
-            using var select = _connection.CreateCommand();
-            select.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
-            select.Parameters.AddWithValue("$local_id", localId.Trim());
-            var payload = select.ExecuteScalar() as byte[];
-            if (payload is null)
+            for (var attempt = 0; attempt < 16; attempt++)
             {
-                return new ValueTask<QsoRecord?>((QsoRecord?)null);
-            }
+                using var select = _connection.CreateCommand();
+                select.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
+                select.Parameters.AddWithValue("$local_id", localId.Trim());
+                var payload = select.ExecuteScalar() as byte[];
+                if (payload is null)
+                {
+                    return new ValueTask<QsoRecord?>((QsoRecord?)null);
+                }
 
-            var stored = QsoRecord.Parser.ParseFrom(payload);
-            var unchangedSinceUploadStarted = Equals(stored.UpdatedAt, expectedUpdatedAt);
-            stored.QrzLogid = qrzLogid;
-            if (stored.DeletedAt is not null)
-            {
-                stored.PendingRemoteDelete = true;
-                if (stored.SyncStatus != SyncStatus.Conflict)
+                var stored = QsoRecord.Parser.ParseFrom(payload);
+                afterRead?.Invoke();
+                afterRead = null;
+                var unchangedSinceUploadStarted = Equals(stored.UpdatedAt, expectedUpdatedAt);
+                stored.QrzLogid = qrzLogid;
+                if (stored.DeletedAt is not null)
+                {
+                    if (stored.SyncStatus != SyncStatus.Conflict)
+                    {
+                        stored.SyncStatus = SyncStatus.Modified;
+                    }
+                }
+                else if (unchangedSinceUploadStarted)
+                {
+                    stored.SyncStatus = SyncStatus.Synced;
+                }
+                else if (stored.SyncStatus != SyncStatus.Conflict)
                 {
                     stored.SyncStatus = SyncStatus.Modified;
                 }
-            }
-            else if (unchangedSinceUploadStarted)
-            {
-                stored.SyncStatus = SyncStatus.Synced;
-            }
-            else if (stored.SyncStatus != SyncStatus.Conflict)
-            {
-                stored.SyncStatus = SyncStatus.Modified;
+
+                if (UpdateQsoCore(stored, payload))
+                {
+                    return new ValueTask<QsoRecord?>(stored);
+                }
             }
 
-            UpdateQsoCore(stored);
-            return new ValueTask<QsoRecord?>(stored);
+            throw StorageException.Backend("QSO changed repeatedly while updating QRZ metadata");
         }
     }
 
@@ -202,10 +292,31 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
         lock (_lock)
         {
             ThrowIfDisposed();
+            using var transaction = _connection.BeginTransaction(deferred: false);
+            using (var check = _connection.CreateCommand())
+            {
+                check.Transaction = transaction;
+                check.CommandText = "SELECT EXISTS(SELECT 1 FROM qso_upload_claims WHERE local_id = $local_id UNION ALL SELECT 1 FROM qso_qrz_delete_attempts WHERE local_id = $local_id)";
+                check.Parameters.AddWithValue("$local_id", localId.Trim());
+                if (Convert.ToInt64(check.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
+                {
+                    throw new InvalidOperationException("Resolve the QSO's pending uploads before deleting it.");
+                }
+            }
             using var cmd = _connection.CreateCommand();
+            cmd.Transaction = transaction;
             cmd.CommandText = "DELETE FROM qsos WHERE local_id = $local_id";
             cmd.Parameters.AddWithValue("$local_id", localId.Trim());
             var rows = cmd.ExecuteNonQuery();
+            if (rows > 0)
+            {
+                using var scrub = _connection.CreateCommand();
+                scrub.Transaction = transaction;
+                scrub.CommandText = "UPDATE qso_upload_reconciliations SET qrz_logid = NULL WHERE local_id = $local_id";
+                scrub.Parameters.AddWithValue("$local_id", localId.Trim());
+                scrub.ExecuteNonQuery();
+            }
+            transaction.Commit();
             return new ValueTask<bool>(rows > 0);
         }
     }
@@ -218,36 +329,70 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
         lock (_lock)
         {
             ThrowIfDisposed();
-            var existing = GetQsoCore(localId.Trim());
-            if (existing is null)
-            {
-                return new ValueTask<bool>(false);
-            }
-
-            existing.DeletedAt = Timestamp.FromDateTimeOffset(deletedAt);
-            existing.PendingRemoteDelete = pendingRemoteDelete;
-            return new ValueTask<bool>(UpdateQsoCore(existing));
+            return new ValueTask<bool>(PatchDeletionCore(localId.Trim(), Timestamp.FromDateTimeOffset(deletedAt), pendingRemoteDelete));
         }
     }
 
     /// <inheritdoc />
-    public ValueTask<bool> RestoreQsoAsync(string localId)
+    public async ValueTask<bool> RestoreQsoAsync(string localId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(localId);
+
+        using var guard = await TryAcquireUploadGuardAsync(localId.Trim(), CreateSyncProvider.Qrz).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("QRZ sync is in progress. Wait before restoring this QSO.");
 
         lock (_lock)
         {
             ThrowIfDisposed();
-            var existing = GetQsoCore(localId.Trim());
-            if (existing is null)
+            if (GetQrzDeleteAttemptCore(localId.Trim(), null) is not null)
             {
-                return new ValueTask<bool>(false);
+                throw new InvalidOperationException("QRZ deletion status is unknown. Retry QRZ sync before restoring this QSO.");
             }
-
-            existing.DeletedAt = null;
-            existing.PendingRemoteDelete = false;
-            return new ValueTask<bool>(UpdateQsoCore(existing));
+            return PatchDeletionCore(localId.Trim(), null, false);
         }
+    }
+
+    private bool PatchDeletionCore(string localId, Timestamp? deletedAt, bool pendingRemoteDelete, Action? afterRead = null)
+    {
+        for (var attempt = 0; attempt < 16; attempt++)
+        {
+            using var select = _connection.CreateCommand();
+            select.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
+            select.Parameters.AddWithValue("$local_id", localId);
+            if (select.ExecuteScalar() is not byte[] payload)
+            {
+                return false;
+            }
+            var existing = QsoRecord.Parser.ParseFrom(payload);
+            afterRead?.Invoke();
+            afterRead = null;
+            if (GetQrzDeleteAttemptCore(localId, null) is not null)
+            {
+                throw new InvalidOperationException("QRZ deletion status is unknown. Retry QRZ sync before changing this QSO.");
+            }
+            if (deletedAt is null)
+            {
+                var demote = existing.DeletedAt is not null && string.IsNullOrWhiteSpace(existing.QrzLogid) &&
+                    existing.SyncStatus == SyncStatus.Synced;
+                existing.DeletedAt = null;
+                existing.PendingRemoteDelete = false;
+                if (demote)
+                {
+                    existing.SyncStatus = SyncStatus.LocalOnly;
+                    existing.UpdatedAt = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
+                }
+            }
+            else
+            {
+                existing.DeletedAt ??= deletedAt;
+                existing.PendingRemoteDelete |= pendingRemoteDelete;
+            }
+            if (UpdateQsoCore(existing, payload))
+            {
+                return true;
+            }
+        }
+        throw StorageException.Backend("QSO changed repeatedly while updating deletion state");
     }
 
     /// <inheritdoc />
@@ -436,6 +581,7 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
                 return new ValueTask<int>(0);
             }
 
+            using var transaction = _connection.BeginTransaction(deferred: false);
             var totalDeleted = 0;
 
             if (localIds is not null)
@@ -444,14 +590,15 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
                 for (var i = 0; i < localIds.Count; i += chunkSize)
                 {
                     var chunk = localIds.Skip(i).Take(chunkSize).ToList();
-                    totalDeleted += ExecutePurgeChunk(chunk, olderThan);
+                    totalDeleted += ExecutePurgeChunk(chunk, olderThan, transaction);
                 }
             }
             else
             {
-                totalDeleted = ExecutePurgeChunk(null, olderThan);
+                totalDeleted = ExecutePurgeChunk(null, olderThan, transaction);
             }
 
+            transaction.Commit();
             return new ValueTask<int>(totalDeleted);
         }
     }
@@ -540,6 +687,7 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
             cmd.Parameters.AddWithValue("$lotw_last_qsl",
                 metadata.LotwLastQsl is { } lotwLastQsl ? (object)lotwLastQsl : DBNull.Value);
             cmd.ExecuteNonQuery();
+
         }
 
         return default;
@@ -646,6 +794,15 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
             cmd.CommandText = MigrationSql;
             cmd.ExecuteNonQuery();
 
+            using var clearJournalIds = _connection.CreateCommand();
+            clearJournalIds.CommandText = "UPDATE qso_create_operations SET qrz_logid = NULL WHERE qrz_logid IS NOT NULL";
+            clearJournalIds.ExecuteNonQuery();
+
+            using var identity = _connection.CreateCommand();
+            identity.CommandText = "INSERT OR IGNORE INTO qso_logbook_identity (singleton, logbook_id) VALUES (1, $identity)";
+            identity.Parameters.AddWithValue("$identity", Guid.NewGuid().ToString());
+            identity.ExecuteNonQuery();
+
             ApplySoftDeleteMigration();
             ApplyLotwSyncMetadataMigration();
         }
@@ -747,9 +904,11 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
         cmd.Parameters.AddWithValue("$pending_remote_delete", qso.PendingRemoteDelete ? 1 : 0);
     }
 
-    private bool UpdateQsoCore(QsoRecord qso, byte[]? expectedRecord = null)
+    private bool UpdateQsoCore(QsoRecord qso, byte[]? expectedRecord = null, SqliteTransaction? transaction = null,
+        bool allowQrzDeleteAttempt = false)
     {
         using var cmd = _connection.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText =
             """
             UPDATE qsos SET
@@ -773,6 +932,10 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
         {
             cmd.CommandText += " AND record = $expected_record";
             cmd.Parameters.AddWithValue("$expected_record", expectedRecord);
+        }
+        if (!allowQrzDeleteAttempt)
+        {
+            cmd.CommandText += " AND NOT EXISTS (SELECT 1 FROM qso_qrz_delete_attempts WHERE local_id = $local_id)";
         }
 
         BindQsoParameters(cmd, qso);
@@ -815,9 +978,10 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
         cmd.ExecuteNonQuery();
     }
 
-    private int ExecutePurgeChunk(List<string>? localIds, DateTimeOffset? olderThan)
+    private int ExecutePurgeChunk(List<string>? localIds, DateTimeOffset? olderThan, SqliteTransaction transaction)
     {
         using var cmd = _connection.CreateCommand();
+        cmd.Transaction = transaction;
         var sql = "DELETE FROM qsos WHERE deleted_at_ms IS NOT NULL";
 
         if (localIds is not null)
@@ -840,13 +1004,257 @@ public sealed class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapsh
         }
 
 #pragma warning disable CA2100 // SQL is built from controlled parameter names, all user input is parameterized
-        cmd.CommandText = sql;
+        cmd.CommandText = sql.Replace("DELETE FROM qsos WHERE", "SELECT EXISTS(SELECT 1 FROM qsos WHERE", StringComparison.Ordinal)
+            + " AND (EXISTS (SELECT 1 FROM qso_upload_claims WHERE qso_upload_claims.local_id = qsos.local_id) OR EXISTS (SELECT 1 FROM qso_qrz_delete_attempts WHERE qso_qrz_delete_attempts.local_id = qsos.local_id)))";
+        if (Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
+        {
+            throw new InvalidOperationException("Resolve the QSO's pending uploads before purging it.");
+        }
+        cmd.CommandText = sql + " RETURNING local_id";
 #pragma warning restore CA2100
-        return cmd.ExecuteNonQuery();
+        var deleted = new List<string>();
+        using (var reader = cmd.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                deleted.Add(reader.GetString(0));
+            }
+        }
+        foreach (var localId in deleted)
+        {
+            using var scrub = _connection.CreateCommand();
+            scrub.Transaction = transaction;
+            scrub.CommandText = "UPDATE qso_upload_reconciliations SET qrz_logid = NULL WHERE local_id = $local_id";
+            scrub.Parameters.AddWithValue("$local_id", localId);
+            scrub.ExecuteNonQuery();
+        }
+        return deleted.Count;
     }
 
     private void ThrowIfDisposed()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+    }
+    /// <inheritdoc />
+    public ValueTask<string> GetLogbookIdentityAsync()
+    {
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            return ValueTask.FromResult(GetIdentityCore(null));
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<LogQsoOperation?> GetLogQsoOperationAsync(string operationId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            return ValueTask.FromResult(GetOperationCore(operationId, null));
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<bool> HasUnresolvedCreateSyncAsync(string localId, CreateSyncProvider provider)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(localId);
+        var column = provider switch
+        {
+            CreateSyncProvider.Qrz => "qrz_sync_state",
+            CreateSyncProvider.Lotw => "lotw_sync_state",
+            _ => throw new ArgumentOutOfRangeException(nameof(provider)),
+        };
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            using var command = _connection.CreateCommand();
+#pragma warning disable CA2100 // The column name comes from the enum switch above.
+            command.CommandText = $"SELECT EXISTS(SELECT 1 FROM qso_create_operations WHERE local_id = $id AND {column} IN (2, 5))";
+#pragma warning restore CA2100
+            command.Parameters.AddWithValue("$id", localId);
+            return ValueTask.FromResult(Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture) != 0);
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<LogQsoOnceInsertResult> InsertLogQsoOnceAsync(
+        string expectedIdentity, string operationId, byte[] requestDigest, QsoRecord proposed,
+        int initialQrzState, int initialLotwState)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedIdentity);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        ArgumentNullException.ThrowIfNull(requestDigest);
+        ArgumentNullException.ThrowIfNull(proposed);
+        ArgumentException.ThrowIfNullOrEmpty(proposed.LocalId);
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            using var transaction = _connection.BeginTransaction(deferred: false);
+            if (!string.Equals(GetIdentityCore(transaction), expectedIdentity, StringComparison.Ordinal))
+            {
+                throw new LogbookIdentityMismatchException();
+            }
+            var prior = GetOperationCore(operationId, transaction);
+            if (prior is not null)
+            {
+                if (!prior.RequestDigest.Span.SequenceEqual(requestDigest))
+                {
+                    throw new LogQsoOperationMismatchException();
+                }
+                transaction.Commit();
+                return ValueTask.FromResult(new LogQsoOnceInsertResult(prior, false));
+            }
+            using (var insert = _connection.CreateCommand())
+            {
+                insert.Transaction = transaction;
+                insert.CommandText = """
+                    INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign,
+                        utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record,
+                        deleted_at_ms, pending_remote_delete)
+                    VALUES ($local_id, $qrz_logid, $qrz_bookid, $station_callsign, $worked_callsign,
+                        $utc_timestamp_ms, $band, $mode, $contest_id, $created_at_ms, $updated_at_ms, $sync_status, $record,
+                        $deleted_at_ms, $pending_remote_delete)
+                    """;
+                BindQsoParameters(insert, proposed);
+                insert.ExecuteNonQuery();
+            }
+            using (var journal = _connection.CreateCommand())
+            {
+                journal.Transaction = transaction;
+                journal.CommandText = """
+                    INSERT INTO qso_create_operations (operation_id, request_digest, local_id, qrz_sync_state, lotw_sync_state)
+                    VALUES ($operation, $digest, $local, $qrz, $lotw)
+                    """;
+                journal.Parameters.AddWithValue("$operation", operationId);
+                journal.Parameters.AddWithValue("$digest", requestDigest);
+                journal.Parameters.AddWithValue("$local", proposed.LocalId);
+                journal.Parameters.AddWithValue("$qrz", initialQrzState);
+                journal.Parameters.AddWithValue("$lotw", initialLotwState);
+                journal.ExecuteNonQuery();
+            }
+            if (initialQrzState is 2 or 5)
+            {
+                InsertUploadClaimCore(proposed, CreateSyncProvider.Qrz, operationId, operationId, transaction);
+            }
+            if (initialLotwState is 2 or 5)
+            {
+                InsertUploadClaimCore(proposed, CreateSyncProvider.Lotw, operationId, operationId, transaction);
+            }
+            transaction.Commit();
+            return ValueTask.FromResult(new LogQsoOnceInsertResult(
+                new LogQsoOperation((byte[])requestDigest.Clone(), proposed.LocalId, initialQrzState,
+                    initialLotwState, null, proposed.Clone()), true));
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<LogQsoOperation> RejectLogQsoOnceAsync(
+        string expectedIdentity, string operationId, byte[] requestDigest)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedIdentity);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        ArgumentNullException.ThrowIfNull(requestDigest);
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            using var transaction = _connection.BeginTransaction(deferred: false);
+            if (!string.Equals(GetIdentityCore(transaction), expectedIdentity, StringComparison.Ordinal))
+            {
+                throw new LogbookIdentityMismatchException();
+            }
+            var operation = GetOperationCore(operationId, transaction);
+            if (operation is not null)
+            {
+                if (!operation.RequestDigest.Span.SequenceEqual(requestDigest))
+                {
+                    throw new LogQsoOperationMismatchException();
+                }
+            }
+            else
+            {
+                using var command = _connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = """
+                    INSERT INTO qso_create_operations (operation_id, request_digest, local_id, qrz_sync_state, lotw_sync_state)
+                    VALUES ($operation, $digest, '', 0, 0)
+                    """;
+                command.Parameters.AddWithValue("$operation", operationId);
+                command.Parameters.AddWithValue("$digest", requestDigest);
+                command.ExecuteNonQuery();
+                operation = new LogQsoOperation((byte[])requestDigest.Clone(), string.Empty, 0, 0, null, null);
+            }
+            transaction.Commit();
+            return ValueTask.FromResult(operation);
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask SetLogQsoOperationSyncAsync(string operationId, int qrzState, int lotwState, string? qrzLogid)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            using var transaction = _connection.BeginTransaction(deferred: false);
+            var prior = GetOperationCore(operationId, transaction);
+            using var command = _connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "UPDATE qso_create_operations SET qrz_sync_state = CASE WHEN qrz_sync_state = 2 THEN $qrz ELSE qrz_sync_state END, lotw_sync_state = CASE WHEN lotw_sync_state = 2 THEN $lotw ELSE lotw_sync_state END, qrz_logid = $logid WHERE operation_id = $operation";
+            command.Parameters.AddWithValue("$qrz", qrzState);
+            command.Parameters.AddWithValue("$lotw", lotwState);
+            command.Parameters.AddWithValue("$logid", DBNull.Value);
+            command.Parameters.AddWithValue("$operation", operationId);
+            if (command.ExecuteNonQuery() != 1)
+            {
+                throw new KeyNotFoundException("The create operation was not found.");
+            }
+            using var delete = _connection.CreateCommand();
+            delete.Transaction = transaction;
+            delete.CommandText = "DELETE FROM qso_upload_claims WHERE create_operation_id = $operation AND revision = $operation AND ((provider = 1 AND $qrz = 4) OR (provider = 2 AND $lotw = 4)) AND EXISTS (SELECT 1 FROM qso_create_operations op WHERE op.operation_id = $operation AND ((qso_upload_claims.provider = 1 AND op.qrz_sync_state = 4) OR (qso_upload_claims.provider = 2 AND op.lotw_sync_state = 4)))";
+            delete.Parameters.AddWithValue("$operation", operationId);
+            delete.Parameters.AddWithValue("$qrz", qrzState);
+            delete.Parameters.AddWithValue("$lotw", lotwState);
+            delete.ExecuteNonQuery();
+            if (qrzState == 4 && prior is { QrzSyncState: 2, Qso.DeletedAt: not null } &&
+                !UploadClaimMetadata.HasAnyQrzLogid(prior.Qso))
+            {
+                prior.Qso.PendingRemoteDelete = false;
+                if (!UpdateQsoCore(prior.Qso, null, transaction))
+                {
+                    throw new InvalidOperationException("The QSO changed while clearing its pending deletion.");
+                }
+            }
+            transaction.Commit();
+        }
+        return default;
+    }
+
+    private string GetIdentityCore(SqliteTransaction? transaction)
+    {
+        using var command = _connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT logbook_id FROM qso_logbook_identity WHERE singleton = 1";
+        return command.ExecuteScalar() as string ?? throw new InvalidOperationException("Logbook identity is missing.");
+    }
+
+    private LogQsoOperation? GetOperationCore(string operationId, SqliteTransaction? transaction)
+    {
+        using var command = _connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT op.request_digest, op.local_id, op.qrz_sync_state, op.lotw_sync_state, op.qrz_logid, q.record
+            FROM qso_create_operations op LEFT JOIN qsos q ON q.local_id = op.local_id
+            WHERE op.operation_id = $operation
+            """;
+        command.Parameters.AddWithValue("$operation", operationId);
+        using var reader = command.ExecuteReader();
+        if (!reader.Read())
+        {
+            return null;
+        }
+        return new LogQsoOperation((byte[])reader.GetValue(0), reader.GetString(1), reader.GetInt32(2), reader.GetInt32(3),
+            reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : QsoRecord.Parser.ParseFrom((byte[])reader.GetValue(5)));
     }
 }

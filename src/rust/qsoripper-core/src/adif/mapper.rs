@@ -442,6 +442,12 @@ impl AdifMapper {
 
         qso.lotw_sync_status = derive_lotw_sync_status(&qso).into();
 
+        qso.worked_grid_unverified = qso.worked_callsign.contains('/')
+            && qso
+                .worked_grid
+                .as_deref()
+                .is_some_and(|grid| !grid.trim().is_empty());
+
         qso
     }
 
@@ -1279,6 +1285,23 @@ mod tests {
         let qso = AdifMapper::record_to_qso(&make_test_record());
 
         assert!(Uuid::parse_str(&qso.local_id).is_ok());
+    }
+
+    #[test]
+    fn portable_import_grid_is_marked_unverified() {
+        let mut record = Record::new();
+        record.insert("CALL", "W1AW/8").unwrap();
+        record.insert("GRIDSQUARE", "FN31").unwrap();
+        let portable = AdifMapper::record_to_qso(&record);
+        assert!(portable.worked_grid_unverified);
+        assert_eq!(portable.worked_grid.as_deref(), Some("FN31"));
+        let mut home = Record::new();
+        home.insert("CALL", "W1AW").unwrap();
+        home.insert("GRIDSQUARE", "FN31").unwrap();
+        assert!(!AdifMapper::record_to_qso(&home).worked_grid_unverified);
+        let mut no_grid = Record::new();
+        no_grid.insert("CALL", "W1AW/8").unwrap();
+        assert!(!AdifMapper::record_to_qso(&no_grid).worked_grid_unverified);
     }
 
     #[test]

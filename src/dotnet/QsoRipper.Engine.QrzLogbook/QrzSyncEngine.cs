@@ -17,6 +17,9 @@ namespace QsoRipper.Engine.QrzLogbook;
 /// </summary>
 public sealed class QrzSyncEngine
 {
+    /// <summary>The safe error for an unlinked QRZ duplicate.</summary>
+    public const string DuplicateReviewMessage = "QRZ reports a possible duplicate. Check the remote log before retrying.";
+
     /// <summary>Extra-field key that QRZ ADIF uses for the logbook record ID.</summary>
     private const string QrzLogidExtraField = "APP_QRZ_LOGID";
 
@@ -27,24 +30,66 @@ public sealed class QrzSyncEngine
     private const long TimestampToleranceSeconds = 60;
 
     private readonly IQrzLogbookApi _client;
+    private readonly QsoUploadLocks _uploadLocks;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="QrzSyncEngine"/> class.
     /// </summary>
-    public QrzSyncEngine(IQrzLogbookApi client)
+    public QrzSyncEngine(IQrzLogbookApi client, QsoUploadLocks? uploadLocks = null)
     {
         ArgumentNullException.ThrowIfNull(client);
         _client = client;
+        _uploadLocks = uploadLocks ?? new();
     }
 
     /// <summary>
     /// Upload one QSO for the per-operation LogQso or UpdateQso path.
     /// The caller persists the returned QRZ logid with its local write.
     /// </summary>
-    public async Task<string> UploadSingleQsoAsync(ILogbookStore store, QsoRecord qso)
+    public async Task<string> UploadSingleQsoAsync(ILogbookStore store, QsoRecord qso, string? createOperationId = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(qso);
+
+        var uploadLock = _uploadLocks.Get(qso.LocalId);
+        await uploadLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            using var guard = await store.TryAcquireUploadGuardAsync(qso.LocalId, CreateSyncProvider.Qrz).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("A QRZ upload is already in progress.");
+            var current = await store.GetQsoAsync(qso.LocalId).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("The QSO no longer exists.");
+            if (current.DeletedAt is not null)
+            {
+                throw new InvalidOperationException("The QSO was deleted.");
+            }
+            if (createOperationId is null &&
+                await store.HasUnresolvedCreateSyncAsync(current.LocalId, CreateSyncProvider.Qrz).ConfigureAwait(false))
+            {
+                throw new InvalidOperationException("The previous QRZ upload has an unknown result. Resolve it before uploading again.");
+            }
+            if (current.SyncStatus == SyncStatus.Synced && !string.IsNullOrWhiteSpace(current.QrzLogid))
+            {
+                if (createOperationId is not null)
+                {
+                    throw new InvalidOperationException("The QRZ create upload needs review because the local QSO was already linked.");
+                }
+                return current.QrzLogid;
+            }
+            var claim = await store.BeginUploadClaimAsync(current, CreateSyncProvider.Qrz, createOperationId).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("The QRZ upload needs review or is no longer eligible.");
+            var logid = await UploadSingleCoreAsync(store, claim.AttemptedQso).ConfigureAwait(false);
+            await store.CompleteUploadClaimAsync(claim, logid).ConfigureAwait(false);
+            return logid;
+        }
+        finally
+        {
+            uploadLock.Release();
+        }
+    }
+
+    private async Task<string> UploadSingleCoreAsync(ILogbookStore store, QsoRecord qso)
+    {
 
         var metadata = await store.GetSyncMetadataAsync().ConfigureAwait(false);
         string? bookOwner = null;
@@ -61,6 +106,11 @@ public sealed class QrzSyncEngine
             bookOwner = metadata.QrzLogbookOwner;
         }
 
+        return await UploadWithOwnerAsync(qso, bookOwner).ConfigureAwait(false);
+    }
+
+    private async Task<string> UploadWithOwnerAsync(QsoRecord qso, string? bookOwner)
+    {
         var hasExistingLogid = !string.IsNullOrWhiteSpace(qso.QrzLogid);
         if (qso.SyncStatus == SyncStatus.Modified && hasExistingLogid)
         {
@@ -73,15 +123,25 @@ public sealed class QrzSyncEngine
         }
         catch (QrzLogbookException ex) when (!hasExistingLogid && IsDuplicateError(ex.Message))
         {
-            return await _client.UploadQsoWithReplaceAsync(qso, bookOwner).ConfigureAwait(false);
+            throw new InvalidOperationException(DuplicateReviewMessage);
         }
     }
 
-    /// <summary>Delete one QRZ row before a destructive local purge.</summary>
-    public Task DeleteRemoteQsoAsync(string logid)
+    /// <summary>Deletes one queued QRZ row while holding its cross-engine guard.</summary>
+    public async Task<QsoRecord?> DeleteRemoteQsoAsync(ILogbookStore store, string localId, string expectedLogid)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(logid);
-        return _client.DeleteQsoAsync(logid.Trim());
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentException.ThrowIfNullOrWhiteSpace(localId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedLogid);
+        using var guard = await store.TryAcquireUploadGuardAsync(localId, CreateSyncProvider.Qrz).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("QRZ sync is in progress. Retry the deletion later.");
+        var current = await store.BeginQrzRemoteDeleteAsync(localId, expectedLogid).ConfigureAwait(false);
+        if (current is null)
+        {
+            return null;
+        }
+        await _client.DeleteQsoAsync(expectedLogid).ConfigureAwait(false);
+        return await store.CompleteQrzRemoteDeleteAsync(localId, expectedLogid).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -315,14 +375,18 @@ public sealed class QrzSyncEngine
                         conflicts++;
                     }
 
-                    if (await store.UpdateQsoIfUnchangedAsync(localMatch, merged).ConfigureAwait(false))
+                    if (await store.UpdateQsoFromQrzIfUnchangedAsync(localMatch, merged).ConfigureAwait(false))
                     {
                         downloaded++;
                     }
+                    else
+                    {
+                        errors.Add($"QRZ download for {localMatch.WorkedCallsign} was skipped because the QSO changed or has an unresolved upload.");
+                    }
                 }
-                catch (Exception ex)
+                catch (Exception)
                 {
-                    errors.Add($"Merge failed for {remote.WorkedCallsign}: {ex.Message}");
+                    errors.Add($"QRZ download for {remote.WorkedCallsign} could not be applied.");
                 }
             }
         }
@@ -365,27 +429,19 @@ public sealed class QrzSyncEngine
         {
             try
             {
-                await _client.DeleteQsoAsync(qso.QrzLogid).ConfigureAwait(false);
-
-                try
+                var completed = await DeleteRemoteQsoAsync(store, qso.LocalId, qso.QrzLogid).ConfigureAwait(false);
+                if (completed is not null)
                 {
-                    if (await CompleteRemoteDeleteAsync(store, qso).ConfigureAwait(false))
-                    {
-                        remoteDeletesPushed++;
-                    }
-                    else
-                    {
-                        errors.Add($"Remote delete cleared for {qso.WorkedCallsign} could not be applied because the local QSO kept changing.");
-                    }
+                    remoteDeletesPushed++;
                 }
-                catch (Exception ex)
+                else
                 {
-                    errors.Add($"Remote delete cleared for {qso.WorkedCallsign} failed locally: {ex.Message}");
+                    errors.Add($"QRZ deletion for {qso.WorkedCallsign} was skipped because the QSO changed.");
                 }
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                errors.Add($"Remote delete failed for {qso.WorkedCallsign}: {ex.Message}");
+                errors.Add($"QRZ deletion for {qso.WorkedCallsign} failed or its status is unknown. Retry QRZ sync.");
             }
         }
 
@@ -484,56 +540,51 @@ public sealed class QrzSyncEngine
         }
 
         uint uploaded = 0;
-        uint duplicateReplaces = 0;
+        const uint duplicateReplaces = 0;
         var uploadedLogids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var qso in pendingQsos)
         {
+            var uploadLock = _uploadLocks.Get(qso.LocalId);
+            await uploadLock.WaitAsync().ConfigureAwait(false);
             try
             {
+                using var guard = await store.TryAcquireUploadGuardAsync(qso.LocalId, CreateSyncProvider.Qrz).ConfigureAwait(false);
+                if (guard is null)
+                {
+                    errors.Add("A QRZ upload is already in progress.");
+                    continue;
+                }
                 var current = await store.GetQsoAsync(qso.LocalId).ConfigureAwait(false);
                 if (current is null || current.DeletedAt is not null || !shouldUpload(current))
                 {
                     continue;
                 }
 
-                string logid;
-                var hasExistingLogid = !string.IsNullOrWhiteSpace(current.QrzLogid);
+                if (await store.HasUnresolvedCreateSyncAsync(current.LocalId, CreateSyncProvider.Qrz).ConfigureAwait(false))
+                {
+                    const string unresolved = "Some QRZ uploads have an unknown result and need review.";
+                    if (!errors.Contains(unresolved))
+                    {
+                        errors.Add(unresolved);
+                    }
+                    continue;
+                }
 
-                if (current.SyncStatus == SyncStatus.Modified && hasExistingLogid)
+                var claim = await store.BeginUploadClaimAsync(current, CreateSyncProvider.Qrz, null).ConfigureAwait(false);
+                if (claim is null)
                 {
-                    logid = await _client.UpdateQsoAsync(current, bookOwner).ConfigureAwait(false);
+                    errors.Add("A QRZ upload needs review or is no longer eligible.");
+                    continue;
                 }
-                else
-                {
-                    try
-                    {
-                        logid = await _client.UploadQsoAsync(current, bookOwner).ConfigureAwait(false);
-                    }
-                    catch (QrzLogbookException ex) when (!hasExistingLogid && IsDuplicateError(ex.Message))
-                    {
-                        // QSO already exists on QRZ (e.g. uploaded via web UI) but we
-                        // don't have the logid locally. Retry with OPTION=REPLACE to
-                        // auto-match and adopt the remote logid.
-                        logid = await _client.UploadQsoWithReplaceAsync(current, bookOwner).ConfigureAwait(false);
-                        duplicateReplaces++;
-                    }
-                }
+                current = claim.AttemptedQso;
+
+                var logid = await UploadWithOwnerAsync(current, bookOwner).ConfigureAwait(false);
 
                 try
                 {
-                    var patched = await store.UpdateQrzSyncMetadataAsync(
-                        current.LocalId,
-                        current.UpdatedAt,
-                        logid).ConfigureAwait(false);
-                    if (patched is null)
-                    {
-                        errors.Add($"Upload succeeded for {current.WorkedCallsign} but the local QSO no longer exists.");
-                    }
-                    else
-                    {
-                        uploadedLogids.Add(logid);
-                    }
+                    await store.CompleteUploadClaimAsync(claim, logid).ConfigureAwait(false);
+                    uploadedLogids.Add(logid);
                 }
                 catch (Exception ex)
                 {
@@ -546,41 +597,13 @@ public sealed class QrzSyncEngine
             {
                 errors.Add($"Upload failed for {qso.WorkedCallsign}: {ex.Message}");
             }
+            finally
+            {
+                uploadLock.Release();
+            }
         }
 
         return new UploadPassResult(uploaded, duplicateReplaces, uploadedLogids);
-    }
-
-    private static async Task<bool> CompleteRemoteDeleteAsync(ILogbookStore store, QsoRecord deletedSnapshot)
-    {
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            var current = await store.GetQsoAsync(deletedSnapshot.LocalId).ConfigureAwait(false);
-            if (current is null)
-            {
-                return false;
-            }
-
-            if (!string.Equals(current.QrzLogid, deletedSnapshot.QrzLogid, StringComparison.Ordinal))
-            {
-                return true;
-            }
-
-            var cleared = current.Clone();
-            cleared.QrzLogid = string.Empty;
-            cleared.PendingRemoteDelete = false;
-            if (cleared.DeletedAt is null)
-            {
-                cleared.SyncStatus = SyncStatus.LocalOnly;
-            }
-
-            if (await store.UpdateQsoIfUnchangedAsync(current, cleared).ConfigureAwait(false))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     // -- Matching helpers ---------------------------------------------------
@@ -722,6 +745,7 @@ public sealed class QrzSyncEngine
     {
         var merged = local.Clone();
         merged.MergeFrom(remote);
+        merged.WorkedGridUnverified = remote.HasWorkedGrid ? remote.WorkedGridUnverified : local.WorkedGridUnverified;
         merged.CreatedAt = local.CreatedAt?.Clone();
         merged.UpdatedAt = local.UpdatedAt?.Clone();
         merged.DeletedAt = local.DeletedAt?.Clone();
@@ -748,7 +772,11 @@ public sealed class QrzSyncEngine
             target.WorkedGrid,
             remote.HasWorkedGrid,
             remote.WorkedGrid,
-            value => target.WorkedGrid = value);
+            value =>
+            {
+                target.WorkedGrid = value;
+                target.WorkedGridUnverified = remote.WorkedGridUnverified;
+            });
         CopyStringIfMissing(
             target.HasWorkedCountry,
             target.WorkedCountry,

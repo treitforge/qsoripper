@@ -8,6 +8,21 @@ namespace QsoRipper.Gui.Tests;
 
 public sealed class CallsignCardViewModelTests
 {
+    [Theory]
+    [InlineData(LookupState.NotFound, false, "Callsign 'W1AW' not found.")]
+    [InlineData(LookupState.Error, false, "Lookup error")]
+    [InlineData(LookupState.Error, true, "Lookup error")]
+    public async Task LoadAsyncDistinguishesNotFoundAndHidesProviderDetails(LookupState state, bool rpcFailure, string expected)
+    {
+        var viewModel = new CallsignCardViewModel(new LookupEngineClient("W1AW", state, rpcFailure));
+
+        await viewModel.LoadAsync("W1AW");
+
+        Assert.True(viewModel.IsError);
+        Assert.Equal(expected, viewModel.ErrorMessage);
+        Assert.DoesNotContain("sensitive-marker", viewModel.ErrorMessage, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task LoadAsyncSetsQrzPageUrlFromCallsign()
     {
@@ -34,10 +49,14 @@ public sealed class CallsignCardViewModelTests
         Assert.Equal("https://www.qrz.com/db/N0CALL%2FP", openedUrl);
     }
 
-    private sealed class LookupEngineClient(string callsign) : IEngineClient
+    private sealed class LookupEngineClient(string callsign, LookupState state = LookupState.Found, bool rpcFailure = false) : IEngineClient
     {
         public Task<LookupResponse> LookupCallsignAsync(string inputCallsign, CancellationToken ct = default)
         {
+            if (rpcFailure)
+            {
+                throw new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "sensitive-marker"));
+            }
             var record = new CallsignRecord
             {
                 Callsign = callsign,
@@ -46,8 +65,9 @@ public sealed class CallsignCardViewModelTests
             {
                 Result = new LookupResult
                 {
-                    State = LookupState.Found,
+                    State = state,
                     Record = record,
+                    ErrorMessage = "sensitive-marker",
                 },
             });
         }

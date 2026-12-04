@@ -41,8 +41,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 use tonic::{Request, Response, Status};
 
-#[cfg(not(test))]
-use crate::qrz_secret_store::PlatformQrzSecretStore;
 use crate::qrz_secret_store::{QrzSecret, QrzSecretStore};
 use crate::runtime_config::{
     RuntimeConfigManager, DEFAULT_LOTW_REPORT_URL, DEFAULT_LOTW_TIMEOUT_SECONDS,
@@ -311,10 +309,13 @@ pub(crate) struct SetupState {
 impl SetupState {
     pub(crate) fn load(config_path: PathBuf) -> Result<Self, String> {
         #[cfg(not(test))]
-        let secret_store: Arc<dyn QrzSecretStore> = Arc::new(PlatformQrzSecretStore::new());
+        let secret_store = crate::qrz_secret_store::isolated_or_platform_store(
+            crate::qrz_secret_store::isolation_requested(
+                std::env::var_os("QSORIPPER_DISABLE_SYSTEM_SECRET_STORE").as_deref(),
+            ),
+        );
         #[cfg(test)]
-        let secret_store: Arc<dyn QrzSecretStore> =
-            Arc::new(crate::qrz_secret_store::MemoryQrzSecretStore::default());
+        let secret_store = crate::qrz_secret_store::isolated_or_platform_store(true);
 
         Self::load_with_secret_store(config_path, secret_store)
     }

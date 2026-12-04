@@ -23,6 +23,7 @@ tokio-stream = { version = "0.1", features = ["net"] }
 toml = "0.8"
 toml_edit = "0.22"
 tonic = { workspace = true }
+uuid = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = "1.1"

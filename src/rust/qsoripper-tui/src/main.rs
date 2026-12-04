@@ -1,11 +1,959 @@
 //! Binary entry point for the `QsoRipper` terminal UI.
 
 mod app;
+mod conflict;
 mod events;
+mod extra_fields;
 mod form;
 mod grpc;
+mod reconciliation;
+mod safe_create;
 mod ui;
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::default_trait_access)]
+mod safe_create_tests {
+    use super::*;
+
+    fn private_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn uncertain_create_retains_frozen_request_and_newer_draft() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (rig_tx, _rig_rx) = watch::channel(true);
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = App::new(String::new());
+        app.form.callsign = "K1FIRST".into();
+        spawn_log_qso(&mut app, &tx, &channel);
+        let frozen = app.pending_create.as_ref().unwrap().request.clone();
+        app.form.callsign = "K1LATER".into();
+        app.draft_generation += 1;
+        handle_event_with_channel(
+            &mut app,
+            AppEvent::QsoCreateUnknown,
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        assert_eq!(app.unresolved_creates, vec![frozen.clone()]);
+        assert!(app.pending_create.is_none());
+        assert_eq!(app.form.callsign, "K1LATER");
+        spawn_log_qso(&mut app, &tx, &channel);
+        assert_eq!(app.unresolved_creates, vec![frozen]);
+    }
+
+    #[tokio::test]
+    async fn normal_save_cannot_repeat_an_unknown_draft_even_after_restart() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (rig_tx, _rig_rx) = watch::channel(true);
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let mut app = App::new(String::new());
+        app.form.callsign = "K1FIRST".into();
+        spawn_log_qso(&mut app, &tx, &channel);
+        let original_form = app.form.clone();
+        let mut frozen = app.pending_create.as_ref().unwrap().request.clone();
+        frozen.expected_logbook_id = uuid::Uuid::new_v4().to_string();
+        app.pending_create.as_mut().unwrap().request = frozen.clone();
+        safe_create::persist(temp.path(), &frozen).unwrap();
+        handle_event_with_channel(
+            &mut app,
+            AppEvent::QsoCreateUnknown,
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        app.form.comment = "modified after timeout".into();
+        app.draft_generation += 1;
+        spawn_log_qso(&mut app, &tx, &channel);
+        assert!(app.pending_create.is_none());
+        assert_eq!(app.unresolved_creates, vec![frozen.clone()]);
+        assert!(app
+            .status_message
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("UNKNOWN"));
+
+        let mut restarted = App::new(String::new());
+        restarted.form = original_form;
+        restarted.unresolved_creates = safe_create::load(temp.path()).unwrap();
+        spawn_log_qso(&mut restarted, &tx, &channel);
+        assert!(restarted.pending_create.is_none());
+        assert!(restarted.pending_save.is_none());
+        assert_eq!(restarted.unresolved_creates, vec![frozen]);
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_a_different_logbook_and_keeps_the_frozen_request() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = App::new(String::new());
+        let request = qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(Default::default()),
+            ..Default::default()
+        };
+        app.unresolved_creates.push(request.clone());
+        app.pending_create = Some(safe_create::PendingCreate {
+            request: request.clone(),
+            retry: true,
+            draft_session: None,
+        });
+        handle_create_identity(
+            &mut app,
+            Ok(uuid::Uuid::new_v4().to_string()),
+            &tx,
+            &channel,
+        );
+        assert!(app.pending_create.is_none());
+        assert_eq!(app.unresolved_creates, vec![request]);
+        assert!(app.status_message.unwrap().text.contains("Wrong logbook"));
+    }
+
+    #[tokio::test]
+    async fn wrong_logbook_does_not_hide_other_pending_operations() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = App::new(String::new());
+        let request = || qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(Default::default()),
+            ..Default::default()
+        };
+        let first = request();
+        let second = request();
+        app.unresolved_creates = vec![first.clone(), second.clone()];
+        app.pending_create = Some(safe_create::PendingCreate {
+            request: first.clone(),
+            retry: true,
+            draft_session: None,
+        });
+        handle_create_identity(
+            &mut app,
+            Ok(second.expected_logbook_id.clone()),
+            &tx,
+            &channel,
+        );
+        assert_eq!(app.unresolved_creates, vec![second, first]);
+    }
+
+    #[tokio::test]
+    async fn replayed_purged_qso_does_not_reset_a_new_draft() {
+        use qsoripper_core::proto::qsoripper::services::{
+            LogQsoOnceDisposition, LogQsoOnceQsoState, LogQsoOnceResponse, LogQsoOnceSyncState,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let request = qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(Default::default()),
+            sync_to_qrz: true,
+            ..Default::default()
+        };
+        safe_create::persist(temp.path(), &request).unwrap();
+        let mut app = App::new(String::new());
+        app.operation_dir = Some(temp.path().into());
+        app.form.callsign = "K1LATER".into();
+        app.unresolved_creates.push(request.clone());
+        app.pending_create = Some(safe_create::PendingCreate {
+            request,
+            retry: true,
+            draft_session: None,
+        });
+        handle_create_completed(
+            &mut app,
+            &LogQsoOnceResponse {
+                local_id: uuid::Uuid::new_v4().to_string(),
+                disposition: i32::from(LogQsoOnceDisposition::Replayed),
+                qso_state: i32::from(LogQsoOnceQsoState::Purged),
+                qrz_sync_state: i32::from(LogQsoOnceSyncState::Unknown),
+                lotw_sync_state: i32::from(LogQsoOnceSyncState::NotRequested),
+                ..Default::default()
+            },
+            &tx,
+            &channel,
+        );
+        assert_eq!(app.form.callsign, "K1LATER");
+        assert!(app.unresolved_creates.is_empty());
+        assert!(safe_create::load(temp.path()).unwrap().is_empty());
+        let status = &app.status_message.unwrap().text;
+        assert!(status.contains("purged"));
+        assert!(status.contains("remote sync needs review"));
+    }
+
+    #[tokio::test]
+    async fn definite_remote_failure_accepts_local_save_and_reports_failure() {
+        use qsoripper_core::proto::qsoripper::services::{
+            LogQsoOnceDisposition, LogQsoOnceQsoState, LogQsoOnceRequest, LogQsoOnceResponse,
+            LogQsoOnceSyncState,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let request = LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(Default::default()),
+            sync_to_qrz: true,
+            ..Default::default()
+        };
+        safe_create::persist(temp.path(), &request).unwrap();
+        let mut app = App::new(String::new());
+        app.operation_dir = Some(temp.path().into());
+        app.unresolved_creates.push(request.clone());
+        app.pending_create = Some(safe_create::PendingCreate {
+            request,
+            retry: true,
+            draft_session: None,
+        });
+        handle_create_completed(
+            &mut app,
+            &LogQsoOnceResponse {
+                local_id: uuid::Uuid::new_v4().to_string(),
+                disposition: i32::from(LogQsoOnceDisposition::Inserted),
+                qso_state: i32::from(LogQsoOnceQsoState::Active),
+                qrz_sync_state: i32::from(LogQsoOnceSyncState::Failed),
+                lotw_sync_state: i32::from(LogQsoOnceSyncState::NotRequested),
+                qrz_sync_error: Some("failed safely".into()),
+                ..Default::default()
+            },
+            &tx,
+            &channel,
+        );
+        assert!(app.unresolved_creates.is_empty());
+        assert!(safe_create::load(temp.path()).unwrap().is_empty());
+        let message = &app.status_message.as_ref().unwrap().text;
+        assert!(message.contains("QRZ upload not sent"));
+        assert!(!message.contains("UNKNOWN"));
+    }
+
+    #[tokio::test]
+    async fn invalid_success_id_keeps_the_recovery_journal() {
+        use qsoripper_core::proto::qsoripper::services::{
+            LogQsoOnceDisposition, LogQsoOnceQsoState, LogQsoOnceResponse, LogQsoOnceSyncState,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let request = qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(Default::default()),
+            ..Default::default()
+        };
+        safe_create::persist(temp.path(), &request).unwrap();
+        let mut app = App::new(String::new());
+        app.operation_dir = Some(temp.path().into());
+        app.unresolved_creates.push(request.clone());
+        app.pending_create = Some(safe_create::PendingCreate {
+            request: request.clone(),
+            retry: true,
+            draft_session: None,
+        });
+        handle_create_completed(
+            &mut app,
+            &LogQsoOnceResponse {
+                local_id: "x".into(),
+                disposition: i32::from(LogQsoOnceDisposition::Inserted),
+                qso_state: i32::from(LogQsoOnceQsoState::Active),
+                qrz_sync_state: i32::from(LogQsoOnceSyncState::NotRequested),
+                lotw_sync_state: i32::from(LogQsoOnceSyncState::NotRequested),
+                ..Default::default()
+            },
+            &tx,
+            &channel,
+        );
+        assert_eq!(
+            safe_create::load(temp.path()).unwrap(),
+            vec![request.clone()]
+        );
+        assert_eq!(app.unresolved_creates, vec![request]);
+        assert!(app.status_message.unwrap().text.contains("UNKNOWN"));
+    }
+
+    #[tokio::test]
+    async fn manual_end_time_wins_over_the_running_timer() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = App::new(String::new());
+        app.form.callsign = "K1TEST".into();
+        app.form.date = "2026-12-03".into();
+        app.form.time = "00:00".into();
+        app.form.time_off = "00:01".into();
+        app.qso_timer_active = true;
+        spawn_log_qso(&mut app, &tx, &channel);
+        let end = app
+            .pending_create
+            .unwrap()
+            .request
+            .qso
+            .unwrap()
+            .utc_end_timestamp
+            .unwrap();
+        assert_eq!(
+            qsoripper_core::utc::format_minutes(qsoripper_core::utc::from_timestamp(&end).unwrap()),
+            "00:01"
+        );
+    }
+
+    #[test]
+    fn timer_end_keeps_the_actual_next_day_and_rejects_future_start() {
+        let mut form = LogForm::new();
+        form.date = "2026-12-03".into();
+        form.time = "23:59".into();
+        let mut qso = grpc::build_new_qso(&form, None).unwrap();
+        let stop = qsoripper_core::utc::parse_date("2026-12-04")
+            .unwrap()
+            .with_time(qsoripper_core::utc::parse_minutes("00:01").unwrap())
+            .assume_utc();
+        apply_timer_end(&mut qso, stop).unwrap();
+        assert_eq!(
+            qsoripper_core::utc::format_datetime(
+                qsoripper_core::utc::from_timestamp(qso.utc_end_timestamp.as_ref().unwrap())
+                    .unwrap()
+            ),
+            "2026-12-04 00:01:00"
+        );
+        assert!(apply_timer_end(&mut qso, stop - time::Duration::days(2)).is_err());
+    }
+
+    #[tokio::test]
+    async fn unknown_update_keeps_draft_and_persistent_notice() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (rig_tx, _rig_rx) = watch::channel(true);
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = App::new(String::new());
+        app.form.callsign = "K1TEST".into();
+        app.form.comment = "draft".into();
+        app.editing_local_id = Some("q1".into());
+        app.pending_save = Some((
+            app.form.clone(),
+            app.editing_local_id.clone(),
+            app.draft_generation,
+        ));
+        handle_event_with_channel(
+            &mut app,
+            AppEvent::QsoUpdateUnknown,
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        assert_eq!(app.form.comment, "draft");
+        assert_eq!(app.editing_local_id.as_deref(), Some("q1"));
+        assert_eq!(app.update_unknown.as_deref(), Some("q1"));
+        assert!(app.pending_save.is_none());
+    }
+
+    #[tokio::test]
+    async fn reconciliation_preserves_draft_and_ignores_results_from_an_older_session() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (rig_tx, _rig_rx) = watch::channel(true);
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = App::new(String::new());
+        app.form.callsign = "K1DRAFT".into();
+        app.form.notes = "unsaved".into();
+        handle_key_with_channel(
+            &mut app,
+            KeyEvent::new(KeyCode::F(11), KeyModifiers::NONE),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        let first = app.reconciliation.as_ref().unwrap().session;
+        handle_key_with_channel(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        handle_key_with_channel(
+            &mut app,
+            KeyEvent::new(KeyCode::F(11), KeyModifiers::NONE),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        handle_event_with_channel(
+            &mut app,
+            AppEvent::UploadsListed {
+                session: first,
+                result: Ok(("old-book".into(), Vec::new())),
+            },
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        assert!(app.reconciliation.as_ref().unwrap().logbook_id.is_none());
+        assert_eq!(app.form.callsign, "K1DRAFT");
+        assert_eq!(app.form.notes, "unsaved");
+    }
+
+    #[tokio::test]
+    async fn rejected_recovered_drafts_survive_restart_and_preserve_visible_draft() {
+        use qsoripper_core::proto::qsoripper::services::{
+            LogQsoOnceDisposition, LogQsoOnceRequest, LogQsoOnceResponse,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let pending_dir = temp.path().join("pending");
+        let rejected_dir = temp.path().join("rejected");
+        let mut app = App::new(String::new());
+        app.operation_dir = Some(pending_dir.clone());
+        app.rejected_dir = Some(rejected_dir.clone());
+        app.form.callsign = "K1LATER".into();
+        for callsign in ["K1FIRST", "K1SECOND"] {
+            let mut form = LogForm::new();
+            form.callsign = callsign.into();
+            let request = LogQsoOnceRequest {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+                qso: Some(grpc::build_new_qso(&form, None).unwrap()),
+                ..Default::default()
+            };
+            safe_create::persist(&pending_dir, &request).unwrap();
+            app.unresolved_creates.push(request.clone());
+            app.pending_create = Some(safe_create::PendingCreate {
+                request,
+                retry: true,
+                draft_session: None,
+            });
+            handle_create_completed(
+                &mut app,
+                &LogQsoOnceResponse {
+                    disposition: i32::from(LogQsoOnceDisposition::Rejected),
+                    ..Default::default()
+                },
+                &tx,
+                &channel,
+            );
+        }
+        assert_eq!(app.form.callsign, "K1LATER");
+        assert!(safe_create::load(&pending_dir).unwrap().is_empty());
+        let recovered = safe_create::load(&rejected_dir).unwrap();
+        assert_eq!(recovered.len(), 2);
+        let mut restarted = App::new(String::new());
+        restarted.rejected_dir = Some(rejected_dir.clone());
+        restarted.rejected_creates = recovered;
+        let expected = restarted
+            .rejected_creates
+            .first()
+            .unwrap()
+            .qso
+            .as_ref()
+            .unwrap()
+            .worked_callsign
+            .clone();
+        restore_rejected_create(&mut restarted, &lookup_tx);
+        assert_eq!(restarted.form.callsign, expected);
+        assert!(restarted.editing_local_id.is_none());
+        assert_eq!(safe_create::load(&rejected_dir).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn malformed_rejection_keeps_pending_operation() {
+        use qsoripper_core::proto::qsoripper::services::{
+            LogQsoOnceDisposition, LogQsoOnceRequest, LogQsoOnceResponse,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let request = LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(Default::default()),
+            ..Default::default()
+        };
+        safe_create::persist(temp.path(), &request).unwrap();
+        let mut app = App::new(String::new());
+        app.operation_dir = Some(temp.path().into());
+        app.unresolved_creates.push(request.clone());
+        app.pending_create = Some(safe_create::PendingCreate {
+            request: request.clone(),
+            retry: true,
+            draft_session: None,
+        });
+        handle_create_completed(
+            &mut app,
+            &LogQsoOnceResponse {
+                disposition: i32::from(LogQsoOnceDisposition::Rejected),
+                qrz_sync_error: Some("unexpected".into()),
+                ..Default::default()
+            },
+            &tx,
+            &channel,
+        );
+        assert_eq!(safe_create::load(temp.path()).unwrap(), vec![request]);
+        assert_eq!(app.unresolved_creates.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_visible_draft_remains_editable_and_durable() {
+        use qsoripper_core::proto::qsoripper::services::{
+            LogQsoOnceDisposition, LogQsoOnceRequest, LogQsoOnceResponse,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let mut form = LogForm::new();
+        form.callsign = "K1TEST".into();
+        let request = LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(grpc::build_new_qso(&form, None).unwrap()),
+            ..Default::default()
+        };
+        safe_create::persist(temp.path(), &request).unwrap();
+        let mut app = App::new(String::new());
+        app.operation_dir = Some(temp.path().into());
+        app.rejected_dir = Some(temp.path().join("rejected"));
+        app.form = form;
+        app.pending_save = Some((app.form.clone(), None, app.draft_generation));
+        app.unresolved_creates.push(request.clone());
+        app.pending_create = Some(safe_create::PendingCreate {
+            request,
+            retry: false,
+            draft_session: Some(app.draft_session),
+        });
+        handle_create_completed(
+            &mut app,
+            &LogQsoOnceResponse {
+                disposition: i32::from(LogQsoOnceDisposition::Rejected),
+                ..Default::default()
+            },
+            &tx,
+            &channel,
+        );
+        assert_eq!(app.form.callsign, "K1TEST");
+        assert!(app.pending_save.is_none());
+        assert!(app.unresolved_creates.is_empty());
+        assert!(safe_create::load(temp.path()).unwrap().is_empty());
+        assert_eq!(
+            safe_create::load(&temp.path().join("rejected"))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn restoring_rejected_draft_requires_confirmation_before_replacing_another() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (rig_tx, _rig_rx) = watch::channel(true);
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let mut form = LogForm::new();
+        form.callsign = "K1SAVED".into();
+        let request = qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(grpc::build_new_qso(&form, None).unwrap()),
+            ..Default::default()
+        };
+        safe_create::persist(temp.path(), &request).unwrap();
+        let mut app = App::new(String::new());
+        app.rejected_dir = Some(temp.path().into());
+        app.rejected_creates.push(request);
+        app.form.callsign = "K1LATER".into();
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        handle_key_with_channel(
+            &mut app,
+            press(KeyCode::F(9)),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        assert!(app.pending_rejected_load);
+        handle_key_with_channel(
+            &mut app,
+            press(KeyCode::Char('n')),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        assert_eq!(app.form.callsign, "K1LATER");
+        assert_eq!(safe_create::load(temp.path()).unwrap().len(), 1);
+        handle_key_with_channel(
+            &mut app,
+            press(KeyCode::F(9)),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        handle_key_with_channel(
+            &mut app,
+            press(KeyCode::Char('y')),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        assert_eq!(app.form.callsign, "K1SAVED");
+        assert_eq!(safe_create::load(temp.path()).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn restored_rejection_is_retained_across_restart_and_replacement() {
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let temp = private_tempdir();
+        let mut form = LogForm::new();
+        form.callsign = "K1SAVED".into();
+        let request = qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(grpc::build_new_qso(&form, None).unwrap()),
+            ..Default::default()
+        };
+        safe_create::persist(temp.path(), &request).unwrap();
+        let mut app = App::new(String::new());
+        app.rejected_dir = Some(temp.path().into());
+        app.rejected_creates = safe_create::load(temp.path()).unwrap();
+        restore_rejected_create(&mut app, &lookup_tx);
+        assert_eq!(app.form.callsign, "K1SAVED");
+        assert_eq!(
+            safe_create::load(temp.path()).unwrap(),
+            vec![request.clone()]
+        );
+        reset_saved_form(&mut app);
+        app.form.callsign = "K1LATER".into();
+        assert_eq!(safe_create::load(temp.path()).unwrap(), vec![request]);
+    }
+
+    #[tokio::test]
+    async fn recovered_ft4_and_precise_end_time_survive_unchanged_create() {
+        use qsoripper_core::proto::qsoripper::domain::Mode;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let rejected_dir = temp.path().join("rejected");
+        let mut form = LogForm::new();
+        form.callsign = "K1FT4".into();
+        form.mode_idx = MODES.iter().position(|mode| *mode == "FT4").unwrap();
+        let mut qso = grpc::build_new_qso(&form, None).unwrap();
+        qso.utc_end_timestamp = Some(prost_types::Timestamp {
+            seconds: 1_800_000_123,
+            nanos: 123_000_000,
+        });
+        let request = qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(qso.clone()),
+            ..Default::default()
+        };
+        let identity = request.expected_logbook_id.clone();
+        safe_create::persist(&rejected_dir, &request).unwrap();
+        let mut app = App::new(String::new());
+        app.rejected_dir = Some(rejected_dir.clone());
+        app.operation_dir = Some(temp.path().join("pending"));
+        app.rejected_creates.push(request);
+        restore_rejected_create(&mut app, &lookup_tx);
+        assert_eq!(app.form.mode_str(), "FT4");
+        spawn_log_qso(&mut app, &tx, &channel);
+        let frozen = app
+            .pending_create
+            .as_ref()
+            .unwrap()
+            .request
+            .qso
+            .as_ref()
+            .unwrap();
+        assert_eq!(frozen.mode, i32::from(Mode::Mfsk));
+        assert_eq!(frozen.submode.as_deref(), Some("FT4"));
+        assert_eq!(frozen.utc_end_timestamp, qso.utc_end_timestamp);
+        assert_eq!(safe_create::load(&rejected_dir).unwrap().len(), 1);
+        handle_create_identity(&mut app, Ok(identity), &tx, &channel);
+        let pending = safe_create::load(&temp.path().join("pending")).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending
+                .first()
+                .unwrap()
+                .qso
+                .as_ref()
+                .unwrap()
+                .utc_end_timestamp,
+            qso.utc_end_timestamp
+        );
+        assert!(safe_create::load(&rejected_dir).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn visible_rejected_draft_keeps_original_values_when_another_field_changes() {
+        use qsoripper_core::proto::qsoripper::services::{
+            LogQsoOnceDisposition, LogQsoOnceRequest, LogQsoOnceResponse,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let mut form = LogForm::new();
+        form.callsign = "K1TEST".into();
+        form.mode_idx = MODES.iter().position(|mode| *mode == "PSK31").unwrap();
+        let mut qso = grpc::build_new_qso(&form, None).unwrap();
+        qso.utc_end_timestamp = Some(prost_types::Timestamp {
+            seconds: 1_800_000_123,
+            nanos: 123_000_000,
+        });
+        let request = LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(qso.clone()),
+            ..Default::default()
+        };
+        safe_create::persist(temp.path(), &request).unwrap();
+        let mut app = App::new(String::new());
+        app.operation_dir = Some(temp.path().into());
+        app.rejected_dir = Some(temp.path().join("rejected"));
+        app.form = form;
+        app.pending_save = Some((app.form.clone(), None, app.draft_generation));
+        app.unresolved_creates.push(request.clone());
+        app.pending_create = Some(safe_create::PendingCreate {
+            request,
+            retry: false,
+            draft_session: Some(app.draft_session),
+        });
+        handle_create_completed(
+            &mut app,
+            &LogQsoOnceResponse {
+                disposition: i32::from(LogQsoOnceDisposition::Rejected),
+                ..Default::default()
+            },
+            &tx,
+            &channel,
+        );
+        app.form.comment = "corrected".into();
+        spawn_log_qso(&mut app, &tx, &channel);
+        let frozen = app
+            .pending_create
+            .as_ref()
+            .unwrap()
+            .request
+            .qso
+            .as_ref()
+            .unwrap();
+        assert_eq!(frozen.submode.as_deref(), Some("PSK31"));
+        assert_eq!(frozen.utc_end_timestamp, qso.utc_end_timestamp);
+        assert_eq!(frozen.comment.as_deref(), Some("corrected"));
+    }
+
+    #[tokio::test]
+    async fn recovered_draft_is_not_staged_in_a_different_logbook() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let rejected_dir = temp.path().join("rejected");
+        let mut form = LogForm::new();
+        form.callsign = "K1TEST".into();
+        let request = qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(grpc::build_new_qso(&form, None).unwrap()),
+            ..Default::default()
+        };
+        safe_create::persist(&rejected_dir, &request).unwrap();
+        let mut app = App::new(String::new());
+        app.operation_dir = Some(temp.path().join("pending"));
+        app.rejected_dir = Some(rejected_dir.clone());
+        app.rejected_creates.push(request.clone());
+        restore_rejected_create(&mut app, &lookup_tx);
+        spawn_log_qso(&mut app, &tx, &channel);
+        handle_create_identity(
+            &mut app,
+            Ok(uuid::Uuid::new_v4().to_string()),
+            &tx,
+            &channel,
+        );
+        assert!(!temp.path().join("pending").exists());
+        assert_eq!(safe_create::load(&rejected_dir).unwrap(), vec![request]);
+        assert!(app.pending_create.is_none());
+    }
+
+    #[tokio::test]
+    async fn discarding_rejected_draft_requires_confirmation() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (rig_tx, _rig_rx) = watch::channel(true);
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let request = qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(Default::default()),
+            ..Default::default()
+        };
+        safe_create::persist(temp.path(), &request).unwrap();
+        let mut app = App::new(String::new());
+        app.rejected_dir = Some(temp.path().into());
+        app.rejected_creates.push(request.clone());
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        handle_key_with_channel(
+            &mut app,
+            press(KeyCode::F(12)),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        assert!(app.pending_rejected_discard);
+        handle_key_with_channel(
+            &mut app,
+            press(KeyCode::Char('n')),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        assert_eq!(safe_create::load(temp.path()).unwrap(), vec![request]);
+        handle_key_with_channel(
+            &mut app,
+            press(KeyCode::F(12)),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        handle_key_with_channel(
+            &mut app,
+            press(KeyCode::Char('y')),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        assert!(safe_create::load(temp.path()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_request_is_not_sent() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let mut app = App::new(String::new());
+        app.operation_dir = Some(temp.path().join("pending"));
+        app.form.callsign = "K1TEST".into();
+        app.form.notes = "x".repeat(4 * 1024 * 1024);
+        let qso = grpc::build_new_qso(&app.form, None).unwrap();
+        app.pending_save = Some((app.form.clone(), None, app.draft_generation));
+        app.pending_create = Some(safe_create::PendingCreate {
+            request: qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                expected_logbook_id: String::new(),
+                qso: Some(qso),
+                ..Default::default()
+            },
+            retry: false,
+            draft_session: Some(app.draft_session),
+        });
+        handle_create_identity(
+            &mut app,
+            Ok(uuid::Uuid::new_v4().to_string()),
+            &tx,
+            &channel,
+        );
+        assert!(app.pending_create.is_none());
+        assert!(app.unresolved_creates.is_empty());
+        assert!(!app.operation_dir.as_ref().unwrap().exists());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn retry_completion_preserves_changes_in_the_extra_field_editor() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use qsoripper_core::proto::qsoripper::services::{
+            LogQsoOnceDisposition, LogQsoOnceQsoState, LogQsoOnceRequest, LogQsoOnceResponse,
+            LogQsoOnceSyncState,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (rig_tx, _rig_rx) = watch::channel(true);
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let temp = private_tempdir();
+        let request = LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: uuid::Uuid::new_v4().to_string(),
+            qso: Some(Default::default()),
+            ..Default::default()
+        };
+        safe_create::persist(temp.path(), &request).unwrap();
+        let mut app = App::new(String::new());
+        app.operation_dir = Some(temp.path().into());
+        app.form.callsign = "K1TEST".into();
+        app.unresolved_draft_generations.push((
+            request.operation_id.clone(),
+            app.draft_generation,
+            app.draft_session,
+        ));
+        app.unresolved_creates.push(request.clone());
+        app.pending_create = Some(safe_create::PendingCreate {
+            request,
+            retry: true,
+            draft_session: None,
+        });
+        app.extra_fields_editor = Some(extra_fields::ExtraFieldsEditor::new(
+            &std::collections::HashMap::new(),
+        ));
+        handle_key_with_channel(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            &channel,
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+        );
+        assert!(app.draft_generation > 0);
+        handle_create_completed(
+            &mut app,
+            &LogQsoOnceResponse {
+                local_id: uuid::Uuid::new_v4().to_string(),
+                disposition: i32::from(LogQsoOnceDisposition::Replayed),
+                qso_state: i32::from(LogQsoOnceQsoState::Active),
+                qrz_sync_state: i32::from(LogQsoOnceSyncState::NotRequested),
+                lotw_sync_state: i32::from(LogQsoOnceSyncState::NotRequested),
+                ..Default::default()
+            },
+            &tx,
+            &channel,
+        );
+        assert_eq!(app.form.callsign, "K1TEST");
+        assert!(app.extra_fields_editor.is_some());
+    }
+}
+
+use anyhow::Context;
 use std::io;
 
 use crossterm::{
@@ -89,7 +1037,7 @@ async fn main() -> anyhow::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run(&mut terminal, endpoint).await;
+    let result = Box::pin(run(&mut terminal, endpoint)).await;
 
     panic_cleanup.disarm();
     disable_raw_mode()?;
@@ -199,6 +1147,20 @@ async fn run<B: ratatui::backend::Backend>(
     let (rig_enabled_tx, rig_enabled_rx) = watch::channel(true);
 
     let mut app = App::new(endpoint);
+    match safe_create::operation_directory().and_then(|dir| {
+        let operations = safe_create::load(&dir)?;
+        let rejected_dir = safe_create::rejected_directory(&dir)?;
+        let rejected = safe_create::load(&rejected_dir)?;
+        Ok((dir, operations, rejected_dir, rejected))
+    }) {
+        Ok((dir, operations, rejected_dir, rejected)) => {
+            app.operation_dir = Some(dir);
+            app.unresolved_creates = operations;
+            app.rejected_dir = Some(rejected_dir);
+            app.rejected_creates = rejected;
+        }
+        Err(error) => app.operation_storage_error = Some(error.to_string()),
+    }
     let channel = grpc::create_channel(&app.endpoint)?;
 
     // One-shot startup probe so the header reflects engine reachability before
@@ -213,12 +1175,18 @@ async fn run<B: ratatui::backend::Backend>(
     spawn_engine_health_task(channel.clone(), event_tx.clone());
 
     // Prefetch recent QSOs on startup.
-    refresh_recent_qsos(&event_tx, &channel);
+    refresh_recent_qsos(&mut app, &event_tx, &channel);
 
     terminal.draw(|f| ui::render_ui(&app, f))?;
 
     while app.running {
         if let Some(event) = event_rx.recv().await {
+            if let AppEvent::RecentQsos(qsos) = &event {
+                if same_qso_records(&app.recent_qsos, qsos) && selection_valid(&app) {
+                    complete_refresh(&mut app, &event_tx, &channel);
+                    continue;
+                }
+            }
             let size = terminal.size()?;
             app.terminal_too_small = size.width < 80 || size.height < 24;
             app.terminal_height = size.height;
@@ -254,6 +1222,9 @@ fn handle_event_with_channel(
         }
         AppEvent::Tick => {
             app.utc_now = qsoripper_core::utc::format_datetime(time::OffsetDateTime::now_utc());
+            if app.last_refresh.elapsed() >= std::time::Duration::from_secs(30) {
+                refresh_recent_qsos(app, event_tx, channel);
+            }
         }
         AppEvent::LookupResult { callsign, result } => {
             if app
@@ -263,7 +1234,21 @@ fn handle_event_with_channel(
                 .eq_ignore_ascii_case(callsign.trim())
             {
                 match result {
-                    Ok(Some(info)) => apply_lookup_result(app, Some(info)),
+                    Ok(Some(info)) => {
+                        if let (Some(id), Some(name)) =
+                            (app.editing_local_id.as_deref(), info.name.as_ref())
+                        {
+                            if let Some(qso) = app.recent_qsos.iter_mut().find(|qso| {
+                                qso.local_id == id
+                                    && qso.callsign.eq_ignore_ascii_case(&callsign)
+                                    && qso.name.is_none()
+                            }) {
+                                qso.name = Some(name.clone());
+                                app.invalidate_qso_filter();
+                            }
+                        }
+                        apply_lookup_result(app, Some(info));
+                    }
                     Ok(None) => {
                         clear_lookup_owned_fields(app);
                         if callsign.trim().len() >= 3 {
@@ -277,7 +1262,10 @@ fn handle_event_with_channel(
                 }
             }
         }
-        AppEvent::RecentQsosFailed(error) => app.set_error(format!("Unable to load QSOs: {error}")),
+        AppEvent::RecentQsosFailed(error) => {
+            complete_refresh(app, event_tx, channel);
+            app.set_error(format!("Unable to load QSOs: {error}"));
+        }
         AppEvent::SpaceWeather(sw) => {
             if sw.is_some() {
                 app.space_weather = sw;
@@ -286,27 +1274,106 @@ fn handle_event_with_channel(
         AppEvent::RigSnapshot(rig) => {
             apply_rig_snapshot(app, rig);
         }
+        #[cfg(test)]
         AppEvent::QsoLogged(local_id) => {
             app.set_status(format!("QSO logged: {local_id}"));
             if pending_save_matches_form(app) {
                 reset_saved_form(app);
             }
-            refresh_recent_qsos(event_tx, channel);
+            refresh_recent_qsos(app, event_tx, channel);
         }
+        #[cfg(test)]
         AppEvent::QsoLogFailed(err) => {
             app.pending_save = None;
+            app.pending_create = None;
             app.set_error(format!("Log failed: {err}"));
         }
-        AppEvent::QsoUpdated(callsign) => {
-            app.set_status(format!("QSO updated: {callsign}"));
-            if pending_save_matches_form(app) {
-                reset_saved_form(app);
+        AppEvent::QsoCreateIdentity(result) => {
+            handle_create_identity(app, result, event_tx, channel);
+        }
+        AppEvent::QsoCreateUnknown => {
+            if let Some(pending) = app.pending_create.take() {
+                retain_unknown_create(app, pending);
             }
-            refresh_recent_qsos(event_tx, channel);
+        }
+        AppEvent::QsoCreateCompleted(response) => {
+            handle_create_completed(app, &response, event_tx, channel);
+        }
+        AppEvent::QsoUpdateCommitted { submitted, stored } => {
+            if app.update_unknown.as_deref() == Some(stored.local_id.as_str()) {
+                app.update_unknown = None;
+            }
+            app.set_status(format!("QSO updated: {}", stored.worked_callsign));
+            app.conflict_review = None;
+            if let Some((submitted_form, id, generation)) = app.pending_save.take() {
+                if app.draft_generation == generation && app.editing_local_id == id {
+                    reset_saved_form(app);
+                } else if id.as_ref() == app.editing_local_id.as_ref() && id.is_some() {
+                    // Later edits were made against the submitted version, not the merged response.
+                    app.editing_initial_form = Some(submitted_form);
+                    app.editing_source_record = Some(*submitted);
+                }
+            }
+            refresh_recent_qsos(app, event_tx, channel);
+        }
+        AppEvent::QsoUpdateConflict {
+            base,
+            desired,
+            conflict,
+        } => {
+            if app.update_unknown.as_deref() == Some(desired.local_id.as_str()) {
+                app.update_unknown = None;
+            }
+            if let Some((form, id, generation)) = app.pending_save.take() {
+                match conflict::ConflictReview::new(
+                    *base, *desired, *conflict, form, id, generation,
+                ) {
+                    Ok(review) => {
+                        app.status_message = None;
+                        app.conflict_review = Some(review);
+                    }
+                    Err(error) => app.set_error(format!("Cannot review conflict: {error}")),
+                }
+            }
         }
         AppEvent::QsoUpdateFailed(err) => {
             app.pending_save = None;
             app.set_error(format!("Update failed: {err}"));
+        }
+        AppEvent::QsoUpdateUnknown => {
+            app.update_unknown = app
+                .pending_save
+                .take()
+                .and_then(|(_, id, _)| id)
+                .or_else(|| app.update_unknown.clone());
+            app.set_error("QSO update UNKNOWN. Draft retained; save again to check");
+        }
+        AppEvent::UploadsListed { session, result } => {
+            if let Some(state) = app
+                .reconciliation
+                .as_mut()
+                .filter(|state| state.session == session)
+            {
+                match result {
+                    Ok((id, uploads)) => state.listed(id, uploads),
+                    Err(error) => state.failed(error),
+                }
+            }
+        }
+        AppEvent::UploadResolved { session, result } => {
+            if let Some(state) = app
+                .reconciliation
+                .as_mut()
+                .filter(|state| state.session == session)
+            {
+                match result {
+                    Ok(()) => {
+                        state.message = "Decision recorded. Refreshing...".into();
+                        spawn_upload_list(session, state.logbook_id.clone(), event_tx, channel);
+                    }
+                    Err(error) => state.failed(error),
+                }
+            }
         }
         AppEvent::QsoDeleted(local_id) => {
             app.set_status(format!("QSO {local_id} deleted"));
@@ -314,7 +1381,7 @@ fn handle_event_with_channel(
             app.view = app::View::LogEntry;
             app.qso_list_focused = false;
             app.qso_selected = None;
-            refresh_recent_qsos(event_tx, channel);
+            refresh_recent_qsos(app, event_tx, channel);
         }
         AppEvent::QsoDeleteFailed(err) => {
             app.set_error(format!("Delete failed: {err}"));
@@ -326,15 +1393,33 @@ fn handle_event_with_channel(
             app.view = app::View::LogEntry;
             app.qso_list_focused = false;
             app.qso_selected = None;
-            refresh_recent_qsos(event_tx, channel);
+            refresh_recent_qsos(app, event_tx, channel);
         }
         AppEvent::PurgeFailed(err) => {
             app.set_error(format!("Purge failed: {err}"));
             app.view = app::View::LogEntry;
         }
         AppEvent::RecentQsos(qsos) => {
+            complete_refresh(app, event_tx, channel);
+            if same_qso_records(&app.recent_qsos, &qsos) && selection_valid(app) {
+                return;
+            }
+            let selected_id = app.qso_selected.and_then(|index| {
+                app.filtered_qsos()
+                    .get(index)
+                    .map(|qso| qso.local_id.clone())
+            });
             app.recent_qsos = qsos;
             app.invalidate_qso_filter();
+            if let Some(id) = selected_id {
+                if let Some(index) = app
+                    .filtered_qsos()
+                    .iter()
+                    .position(|qso| qso.local_id == id)
+                {
+                    app.qso_selected = Some(index);
+                }
+            }
             // Clamp selection to the new filtered length.
             let max = app.filtered_qsos().len().saturating_sub(1);
             if let Some(sel) = app.qso_selected {
@@ -345,24 +1430,6 @@ fn handle_event_with_channel(
                         Some(max)
                     };
                 }
-            }
-            // Enrich QSOs that have no operator name from the lookup cache.
-            // Cap to the first 50 to avoid flooding the engine with lookups.
-            let unnamed: Vec<(String, String)> = app
-                .recent_qsos
-                .iter()
-                .filter(|q| q.name.is_none())
-                .take(50)
-                .map(|q| (q.local_id.clone(), q.callsign.clone()))
-                .collect();
-            if !unnamed.is_empty() {
-                enrich_names(unnamed, event_tx, channel);
-            }
-        }
-        AppEvent::QsoNameEnriched { local_id, name } => {
-            if let Some(q) = app.recent_qsos.iter_mut().find(|q| q.local_id == local_id) {
-                q.name = Some(name);
-                app.invalidate_qso_filter();
             }
         }
         AppEvent::EngineHealth(status) => {
@@ -381,6 +1448,105 @@ fn pending_save_matches_form(app: &mut App) -> bool {
         })
 }
 
+fn handle_conflict_key(
+    app: &mut App,
+    key: crossterm::event::KeyEvent,
+    channel: &tonic::transport::Channel,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+) {
+    use crossterm::event::KeyCode;
+    use qsoripper_core::proto::qsoripper::services::QsoMergeChoice;
+
+    if app.pending_save.is_some() {
+        return;
+    }
+    if matches!(key.code, KeyCode::Esc) {
+        app.conflict_review = None;
+        app.set_status("Conflict canceled; draft retained");
+        return;
+    }
+    let Some(review) = &mut app.conflict_review else {
+        return;
+    };
+    match key.code {
+        KeyCode::Up | KeyCode::BackTab => {
+            review.selected = review.selected.saturating_sub(1);
+            review.scroll = 0;
+        }
+        KeyCode::Down | KeyCode::Tab => {
+            review.selected = review
+                .selected
+                .saturating_add(1)
+                .min(review.groups.len().saturating_sub(1));
+            review.scroll = 0;
+        }
+        KeyCode::PageUp => review.scroll = review.scroll.saturating_sub(5),
+        KeyCode::PageDown => review.scroll = review.scroll.saturating_add(5),
+        KeyCode::Char('1' | '2') => {
+            if let Some(choice) = review.choices.get_mut(review.selected) {
+                *choice = Some(if key.code == KeyCode::Char('1') {
+                    QsoMergeChoice::Current
+                } else {
+                    QsoMergeChoice::Draft
+                });
+                app.status_message = None;
+            }
+        }
+        KeyCode::Enter if !review.groups.is_empty() => {
+            let Some(choices) = review.resolutions() else {
+                app.set_error("Choose current or yours for each conflict");
+                return;
+            };
+            let base = review.base.clone();
+            let desired = review.desired.clone();
+            let current = review.current.clone();
+            app.pending_save = Some((
+                review.saved_form.clone(),
+                review.editing_id.clone(),
+                review.generation,
+            ));
+            app.status_message = None;
+            let channel = channel.clone();
+            let tx = event_tx.clone();
+            tokio::spawn(async move {
+                match Box::pin(grpc::submit_merge(
+                    channel,
+                    base,
+                    desired,
+                    Some(current),
+                    choices,
+                ))
+                .await
+                {
+                    Ok(grpc::MergeOutcome::Updated { submitted, stored }) => {
+                        let _ = tx.send(AppEvent::QsoUpdateCommitted { submitted, stored });
+                    }
+                    Ok(grpc::MergeOutcome::Conflict {
+                        base,
+                        desired,
+                        conflict,
+                    }) => {
+                        let _ = tx.send(AppEvent::QsoUpdateConflict {
+                            base,
+                            desired,
+                            conflict,
+                        });
+                    }
+                    Err(error) => {
+                        let event = if error.is::<grpc::UpdateOutcomeUnknown>() {
+                            AppEvent::QsoUpdateUnknown
+                        } else {
+                            AppEvent::QsoUpdateFailed(error.to_string())
+                        };
+                        let _ = tx.send(event);
+                    }
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
 fn reset_saved_form(app: &mut App) {
     let band_idx = app.form.band_idx;
     let mode_idx = app.form.mode_idx;
@@ -389,6 +1555,7 @@ fn reset_saved_form(app: &mut App) {
         .then(|| app.last_rig_split.clone())
         .flatten();
     app.draft_generation = app.draft_generation.wrapping_add(1);
+    app.draft_session = app.draft_session.wrapping_add(1);
     app.form = LogForm::new();
     app.last_auto_rig_tx_power = None;
     app.form.band_idx = band_idx;
@@ -534,14 +1701,15 @@ fn handle_key_with_channel(
         && !key
             .modifiers
             .contains(crossterm::event::KeyModifiers::CONTROL);
-    let before = app.pending_save.as_ref().map(|_| {
-        (
-            app.form.clone(),
-            app.editing_local_id.clone(),
-            app.qso_timer_active,
-            app.qso_started_at,
-        )
-    });
+    let before =
+        (app.pending_save.is_some() || !app.unresolved_draft_generations.is_empty()).then(|| {
+            (
+                app.form.clone(),
+                app.editing_local_id.clone(),
+                app.qso_timer_active,
+                app.qso_started_at,
+            )
+        });
     handle_key_inner(app, key, channel, event_tx, lookup_tx, rig_enabled_tx);
     if let Some(old_report) = old_report {
         match field {
@@ -609,6 +1777,134 @@ fn handle_key_inner(
     }
 
     if app.terminal_too_small {
+        return;
+    }
+
+    if let Some(state) = &mut app.reconciliation {
+        let session = state.session;
+        let identity = state.logbook_id.clone();
+        match state.key(key) {
+            reconciliation::Action::None => {}
+            reconciliation::Action::Close => app.reconciliation = None,
+            reconciliation::Action::Refresh => {
+                spawn_upload_list(session, identity, event_tx, channel);
+            }
+            reconciliation::Action::Resolve(request) => {
+                let tx = event_tx.clone();
+                let channel = channel.clone();
+                tokio::spawn(async move {
+                    let result = grpc::resolve_unresolved_upload(channel, request).await;
+                    let _ = tx.send(AppEvent::UploadResolved { session, result });
+                });
+            }
+        }
+        return;
+    }
+
+    if app.conflict_review.is_some() {
+        handle_conflict_key(app, key, channel, event_tx);
+        return;
+    }
+    if app.pending_load.is_some() {
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                if let Some((id, advanced)) = app.pending_load.take() {
+                    load_qso_into_form(app, &id, lookup_tx);
+                    if advanced {
+                        switch_to_tab(app, AdvancedTab::Core);
+                    }
+                }
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                app.pending_load = None;
+                app.set_status("Draft retained");
+            }
+            _ => {}
+        }
+        return;
+    }
+    if app.pending_rejected_load {
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                app.pending_rejected_load = false;
+                restore_rejected_create(app, lookup_tx);
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                app.pending_rejected_load = false;
+                app.set_status("Draft retained");
+            }
+            _ => {}
+        }
+        return;
+    }
+    if app.pending_rejected_discard {
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                app.pending_rejected_discard = false;
+                discard_rejected_create(app);
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                app.pending_rejected_discard = false;
+                app.set_status("Rejected draft retained");
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Some(editor) = &mut app.extra_fields_editor {
+        let rows_before = editor.rows.clone();
+        let action = editor.handle_key(key);
+        if (app.pending_save.is_some()
+            || app.pending_create.is_some()
+            || !app.unresolved_draft_generations.is_empty())
+            && editor.rows != rows_before
+        {
+            app.draft_generation = app.draft_generation.wrapping_add(1);
+        }
+        match action {
+            extra_fields::EditorAction::Continue => {}
+            extra_fields::EditorAction::Cancel => app.extra_fields_editor = None,
+            extra_fields::EditorAction::Save(rows) => {
+                app.form.extra_fields = format!("{} field(s) - Enter to edit", rows.len());
+                app.form.extra_field_rows = Some(rows);
+                app.extra_fields_editor = None;
+            }
+        }
+        return;
+    }
+
+    if matches!(key.code, KeyCode::F(11)) {
+        app.reconciliation_session = app.reconciliation_session.wrapping_add(1);
+        let session = app.reconciliation_session;
+        app.reconciliation = Some(reconciliation::Reconciliation::new(session));
+        spawn_upload_list(session, None, event_tx, channel);
+        return;
+    }
+
+    if matches!(key.code, KeyCode::F(12)) {
+        if app.pending_create.is_some() || app.pending_save.is_some() {
+            app.set_error("A QSO save is already in progress");
+        } else if app.rejected_creates.is_empty() {
+            app.set_status("No rejected draft to discard");
+        } else {
+            app.pending_rejected_discard = true;
+        }
+        return;
+    }
+
+    if matches!(key.code, KeyCode::F(9)) {
+        if app.pending_create.is_some() || app.pending_save.is_some() {
+            app.set_error("A QSO save is already in progress");
+        } else if app.unresolved_creates.is_empty() && !app.rejected_creates.is_empty() {
+            if has_unsaved_draft(app) {
+                app.pending_rejected_load = true;
+            } else {
+                restore_rejected_create(app, lookup_tx);
+            }
+        } else {
+            retry_create(app, event_tx, channel);
+        }
         return;
     }
 
@@ -729,7 +2025,7 @@ fn handle_key_inner(
         KeyCode::F(3) if matches!(app.view, app::View::LogEntry) => {
             if app.filtered_qsos().is_empty() {
                 app.set_status("Refreshing QSOs");
-                refresh_recent_qsos(event_tx, channel);
+                refresh_recent_qsos(app, event_tx, channel);
             } else {
                 app.qso_list_focused = true;
                 app.qso_selected = Some(0);
@@ -737,6 +2033,7 @@ fn handle_key_inner(
         }
         KeyCode::F(4) if matches!(app.view, app::View::LogEntry) => {
             app.search_focused = true;
+            app.search_cursor = app.search_text.chars().count();
             app.qso_list_focused = false;
         }
         KeyCode::F(5) if matches!(app.view, app::View::Advanced) => {
@@ -757,8 +2054,21 @@ fn handle_key_inner(
             if matches!(app.view, app::View::Advanced)
                 && app.form.focused == Field::ExtraFields =>
         {
-            app.form.insert_char_at_cursor('\n');
+            let original = app
+                .editing_source_record
+                .as_ref()
+                .map(|qso| &qso.extra_fields);
+            match grpc::extra_fields_from_form(&app.form, original) {
+                Ok(fields) => {
+                    app.extra_fields_editor = Some(extra_fields::ExtraFieldsEditor::new(&fields));
+                }
+                Err(error) => app.set_error(error.to_string()),
+            }
         }
+        KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+            if matches!(app.view, app::View::Advanced)
+                && app.form.focused == Field::ExtraFields
+                && !key.modifiers.contains(KeyModifiers::ALT) => {}
         KeyCode::Home => app.form.move_cursor_home(),
         KeyCode::End => app.form.move_cursor_end(),
         KeyCode::Esc => match app.view {
@@ -769,6 +2079,7 @@ fn handle_key_inner(
             }
             app::View::LogEntry => {
                 app.draft_generation = app.draft_generation.wrapping_add(1);
+                app.draft_session = app.draft_session.wrapping_add(1);
                 app.form = LogForm::new();
                 app.last_rig_split = None;
                 app.last_auto_rig_tx_power = None;
@@ -875,13 +2186,34 @@ fn handle_search_key(app: &mut App, key: crossterm::event::KeyEvent) {
     match key.code {
         KeyCode::Esc => {
             app.search_text.clear();
+            app.search_cursor = 0;
             app.search_focused = false;
             app.qso_selected = None;
         }
         KeyCode::Backspace => {
-            app.search_text.pop();
+            if app.search_cursor > 0 {
+                let end = search_byte_index(&app.search_text, app.search_cursor);
+                let start = search_byte_index(&app.search_text, app.search_cursor - 1);
+                app.search_text.replace_range(start..end, "");
+                app.search_cursor -= 1;
+            }
             app.qso_selected = None;
         }
+        KeyCode::Delete => {
+            let start = search_byte_index(&app.search_text, app.search_cursor);
+            let end = search_byte_index(&app.search_text, app.search_cursor.saturating_add(1));
+            app.search_text.replace_range(start..end, "");
+            app.qso_selected = None;
+        }
+        KeyCode::Left => app.search_cursor = app.search_cursor.saturating_sub(1),
+        KeyCode::Right => {
+            app.search_cursor = app
+                .search_cursor
+                .saturating_add(1)
+                .min(app.search_text.chars().count());
+        }
+        KeyCode::Home => app.search_cursor = 0,
+        KeyCode::End => app.search_cursor = app.search_text.chars().count(),
         KeyCode::Down | KeyCode::Enter | KeyCode::F(3) => {
             app.search_focused = false;
             let has_results = !app.filtered_qsos().is_empty();
@@ -897,11 +2229,19 @@ fn handle_search_key(app: &mut App, key: crossterm::event::KeyEvent) {
             if !key.modifiers.contains(KeyModifiers::CONTROL)
                 && !key.modifiers.contains(KeyModifiers::ALT) =>
         {
-            app.search_text.push(c);
+            let byte = search_byte_index(&app.search_text, app.search_cursor);
+            app.search_text.insert(byte, c);
+            app.search_cursor += 1;
             app.qso_selected = None;
         }
         _ => {}
     }
+}
+
+fn search_byte_index(text: &str, cursor: usize) -> usize {
+    text.char_indices()
+        .nth(cursor)
+        .map_or(text.len(), |(offset, _)| offset)
 }
 
 /// Navigate the QSO list with keyboard (active when `app.qso_list_focused` is true).
@@ -951,15 +2291,14 @@ fn handle_qso_list_key(
         }
         KeyCode::Enter => {
             if let Some(id) = selected_id {
-                load_qso_into_form(app, &id, lookup_tx);
+                request_qso_load(app, id, false, lookup_tx);
             } else {
                 app.qso_list_focused = false;
             }
         }
         KeyCode::F(2) => {
             if let Some(id) = selected_id {
-                load_qso_into_form(app, &id, lookup_tx);
-                switch_to_tab(app, AdvancedTab::Core);
+                request_qso_load(app, id, true, lookup_tx);
             } else {
                 app.qso_list_focused = false;
             }
@@ -1125,6 +2464,15 @@ fn jump_to_field(app: &mut App, ch: char) {
         switch_to_tab(app, tab);
         return;
     }
+    if matches!(app.view, app::View::Advanced)
+        && app.form.advanced_tab == AdvancedTab::Metadata
+        && ch.eq_ignore_ascii_case(&'e')
+    {
+        app.form.focused = Field::ExtraFields;
+        app.form.field_selected = false;
+        app.qso_list_focused = false;
+        return;
+    }
     if matches!(app.view, app::View::Advanced) && app.form.advanced_tab == AdvancedTab::Contest {
         match ch.to_ascii_lowercase() {
             'o' => {
@@ -1267,28 +2615,79 @@ fn sync_status_label(status: i32) -> &'static str {
     }
 }
 
-/// Load the QSO identified by `local_id` into the form for editing.
-///
-/// Sets `editing_local_id` so that saving the form calls `UpdateQso` instead of `LogQso`.
-/// All form-visible fields are populated from the stored `source_record` so that
-/// the operator sees the full QSO data, not just the columns displayed in the list.
-#[expect(
-    clippy::too_many_lines,
-    reason = "loading an editable QSO card intentionally maps each visible field explicitly"
-)]
+fn request_qso_load(app: &mut App, id: String, advanced: bool, lookup_tx: &watch::Sender<String>) {
+    if has_unsaved_draft(app) {
+        app.pending_load = Some((id, advanced));
+    } else {
+        load_qso_into_form(app, &id, lookup_tx);
+        if advanced {
+            switch_to_tab(app, AdvancedTab::Core);
+        }
+    }
+}
+
+fn has_unsaved_draft(app: &App) -> bool {
+    if app.qso_timer_active || app.pending_save.is_some() {
+        return true;
+    }
+    if let Some(initial) = &app.editing_initial_form {
+        return !app.form.has_same_values(initial);
+    }
+    let mut blank = LogForm::new();
+    blank.band_idx = app.form.band_idx;
+    blank.mode_idx = app.form.mode_idx;
+    blank.frequency_mhz.clone_from(&app.form.frequency_mhz);
+    blank.rig_frequency_rx_hz = app.form.rig_frequency_rx_hz;
+    blank.rig_band_rx.clone_from(&app.form.rig_band_rx);
+    if app.form.timestamp_automatic {
+        blank.date.clone_from(&app.form.date);
+        blank.time.clone_from(&app.form.time);
+    }
+    if !app.form.report_ownership.sent {
+        blank.rst_sent.clone_from(&app.form.rst_sent);
+    }
+    if !app.form.report_ownership.received {
+        blank.rst_rcvd.clone_from(&app.form.rst_rcvd);
+    }
+    if app.last_auto_rig_tx_power.as_ref() == Some(&app.form.tx_power) {
+        blank.tx_power.clone_from(&app.form.tx_power);
+    }
+    !app.form.has_same_values(&blank)
+}
+
+/// Load the complete QSO into the edit form.
 fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<String>) {
-    let Some(qso) = app.recent_qsos.iter().find(|q| q.local_id == local_id) else {
+    let Some(qso) = app
+        .recent_qsos
+        .iter()
+        .find(|q| q.local_id == local_id)
+        .cloned()
+    else {
         return;
     };
 
+    load_record_into_form(app, &qso, local_id, lookup_tx);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "loading a QSO maps its visible fields"
+)]
+fn load_record_into_form(
+    app: &mut App,
+    qso: &app::RecentQso,
+    local_id: &str,
+    lookup_tx: &watch::Sender<String>,
+) {
     let advanced_tab = app.form.advanced_tab;
     app.draft_generation = app.draft_generation.wrapping_add(1);
+    app.draft_session = app.draft_session.wrapping_add(1);
     app.form = LogForm::new();
     app.last_rig_split = None;
     app.last_auto_rig_tx_power = None;
     app.form.advanced_tab = advanced_tab;
 
-    app.form.callsign = qso.callsign.clone();
+    app.form.callsign.clone_from(&qso.callsign);
     if let Some(bi) = BANDS.iter().position(|&b| b == qso.band.as_str()) {
         app.form.band_idx = bi;
     }
@@ -1297,9 +2696,9 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
     }
     app.form.on_band_change();
     app.form.frequency_mhz.clear();
-    app.form.rst_sent = qso.rst_sent.clone();
-    app.form.rst_rcvd = qso.rst_rcvd.clone();
-    app.form.time = qso.utc.clone();
+    app.form.rst_sent.clone_from(&qso.rst_sent);
+    app.form.rst_rcvd.clone_from(&qso.rst_rcvd);
+    app.form.time.clone_from(&qso.utc);
     app.form.worked_name = qso
         .source_record
         .worked_operator_name
@@ -1307,8 +2706,8 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
         .unwrap_or_default();
 
     let src = &qso.source_record;
-    app.form.local_id = src.local_id.clone();
-    app.form.station_callsign = src.station_callsign.clone();
+    app.form.local_id.clone_from(&src.local_id);
+    app.form.station_callsign.clone_from(&src.station_callsign);
     app.form.qsl_sent_status = grpc::format_qsl_status(src.qsl_sent_status);
     app.form.qsl_received_status = grpc::format_qsl_status(src.qsl_received_status);
     app.form.lotw_sent = grpc::format_optional_bool(src.lotw_sent);
@@ -1322,7 +2721,9 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
     app.form.sync_status = sync_status_label(src.sync_status).to_string();
     app.form.created_at = grpc::format_optional_timestamp(src.created_at.as_ref());
     app.form.updated_at = grpc::format_optional_timestamp(src.updated_at.as_ref());
-    app.form.extra_fields = grpc::format_extra_fields(&src.extra_fields);
+    let editor = extra_fields::ExtraFieldsEditor::new(&src.extra_fields);
+    app.form.extra_fields = format!("{} field(s) - Enter to edit", editor.rows.len());
+    app.form.extra_field_rows = Some(editor.rows);
     app.form.comment = src.comment.clone().unwrap_or_default();
     app.form.notes = src.notes.clone().unwrap_or_default();
     if let Some(hz) = src.frequency_hz {
@@ -1401,7 +2802,9 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
     app.form.snapshot_longitude.clear();
     if let Some(snapshot) = src.station_snapshot.as_ref() {
         app.form.snapshot_profile_name = snapshot.profile_name.clone().unwrap_or_default();
-        app.form.snapshot_station_callsign = snapshot.station_callsign.clone();
+        app.form
+            .snapshot_station_callsign
+            .clone_from(&snapshot.station_callsign);
         app.form.snapshot_operator_callsign =
             snapshot.operator_callsign.clone().unwrap_or_default();
         app.form.snapshot_operator_name = snapshot.operator_name.clone().unwrap_or_default();
@@ -1453,6 +2856,10 @@ fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<S
 /// If `editing_local_id` is set, calls `UpdateQso`; otherwise calls `LogQso`.
 /// When editing, the original `source_record` is passed along so that `update_qso`
 /// can preserve non-form fields (QSL status, metadata, extra ADIF overflow, etc.).
+#[expect(
+    clippy::too_many_lines,
+    reason = "save routing keeps both update and create checks together"
+)]
 fn spawn_log_qso(
     app: &mut App,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
@@ -1462,20 +2869,38 @@ fn spawn_log_qso(
         app.set_error("A QSO save is already in progress");
         return;
     }
+    if app.pending_create.is_some() {
+        app.set_error("A QSO save is already in progress");
+        return;
+    }
+    if app.editing_local_id.is_none() && app.resolved_draft_session == Some(app.draft_session) {
+        app.set_error("QSO saved. Esc starts a new draft; load the saved QSO to edit");
+        return;
+    }
+    if app.editing_local_id.is_none()
+        && app
+            .unresolved_draft_generations
+            .iter()
+            .any(|(_, _, session)| *session == app.draft_session)
+    {
+        app.set_error("QSO save UNKNOWN. F9 retries it; Esc starts a new draft");
+        return;
+    }
     app.pending_save = Some((
         app.form.clone(),
         app.editing_local_id.clone(),
         app.draft_generation,
     ));
+    app.create_notice = None;
     app.status_message = None;
     let tx = event_tx.clone();
     let channel = channel.clone();
-    let mut form_snap = app.form.clone();
+    let form_snap = app.form.clone();
     let editing_id = app.editing_local_id.clone();
     let initial_form = app.editing_initial_form.clone();
-    if editing_id.is_none() && app.qso_timer_active {
-        form_snap.time_off = qsoripper_core::utc::format_minutes(time::OffsetDateTime::now_utc());
-    }
+    let timer_end =
+        (editing_id.is_none() && app.qso_timer_active && form_snap.time_off.trim().is_empty())
+            .then(time::OffsetDateTime::now_utc);
     let lookup_snap = None;
 
     // Capture the original QsoRecord for lossless round-trip during edits.
@@ -1486,37 +2911,508 @@ fn spawn_log_qso(
         return;
     }
 
-    tokio::spawn(async move {
-        if let Some(local_id) = editing_id {
-            match grpc::update_qso(
+    if let Some(local_id) = editing_id {
+        tokio::spawn(async move {
+            match Box::pin(grpc::update_qso(
                 channel,
                 &local_id,
                 &form_snap,
                 lookup_snap,
                 base_record,
                 initial_form.as_ref(),
-            )
+            ))
             .await
             {
-                Ok(()) => {
-                    let callsign = form_snap.callsign.to_uppercase();
-                    let _ = tx.send(AppEvent::QsoUpdated(callsign));
+                Ok(grpc::MergeOutcome::Updated { submitted, stored }) => {
+                    let _ = tx.send(AppEvent::QsoUpdateCommitted { submitted, stored });
+                }
+                Ok(grpc::MergeOutcome::Conflict {
+                    base,
+                    desired,
+                    conflict,
+                }) => {
+                    let _ = tx.send(AppEvent::QsoUpdateConflict {
+                        base,
+                        desired,
+                        conflict,
+                    });
                 }
                 Err(e) => {
-                    let _ = tx.send(AppEvent::QsoUpdateFailed(e.to_string()));
+                    let event = if e.is::<grpc::UpdateOutcomeUnknown>() {
+                        AppEvent::QsoUpdateUnknown
+                    } else {
+                        AppEvent::QsoUpdateFailed(e.to_string())
+                    };
+                    let _ = tx.send(event);
                 }
             }
-        } else {
-            match grpc::log_qso(channel, &form_snap, lookup_snap).await {
-                Ok(id) => {
-                    let _ = tx.send(AppEvent::QsoLogged(id));
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::QsoLogFailed(e.to_string()));
-                }
+        });
+        return;
+    }
+    if let Some(error) = &app.operation_storage_error {
+        app.pending_save = None;
+        app.set_error(format!("Cannot store pending QSO: {error}"));
+        return;
+    }
+    let recovered = app
+        .recovered_draft
+        .as_ref()
+        .filter(|(_, _, session)| *session == app.draft_session);
+    let sync_to_qrz = recovered.is_some_and(|(request, _, _)| request.sync_to_qrz);
+    let sync_to_lotw = recovered.is_some_and(|(request, _, _)| request.sync_to_lotw);
+    let qso_result = if let Some((request, initial, _)) = recovered {
+        request
+            .qso
+            .as_ref()
+            .context("The recovered draft has no QSO")
+            .and_then(|original| grpc::build_recovered_qso(&form_snap, original, initial))
+    } else {
+        grpc::build_new_qso(&form_snap, lookup_snap)
+    };
+    let mut qso = match qso_result {
+        Ok(qso) => qso,
+        Err(error) => {
+            app.pending_save = None;
+            app.set_error(format!("Log failed: {error}"));
+            return;
+        }
+    };
+    if let Some(end) = timer_end {
+        if let Err(error) = apply_timer_end(&mut qso, end) {
+            app.pending_save = None;
+            app.set_error(error.to_string());
+            return;
+        }
+    }
+    if app.unresolved_creates.iter().any(|pending| {
+        pending.qso.as_ref().is_some_and(|saved| {
+            !saved.worked_callsign.is_empty()
+                && saved
+                    .worked_callsign
+                    .eq_ignore_ascii_case(&qso.worked_callsign)
+        })
+    }) {
+        app.pending_save = None;
+        app.set_error("This QSO save is UNKNOWN. Press F9 to retry it");
+        return;
+    }
+    app.pending_create = Some(safe_create::PendingCreate {
+        request: qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_logbook_id: String::new(),
+            qso: Some(qso),
+            sync_to_qrz,
+            sync_to_lotw,
+        },
+        retry: false,
+        draft_session: Some(app.draft_session),
+    });
+    spawn_create_identity(tx, channel);
+}
+
+fn apply_timer_end(
+    qso: &mut qsoripper_core::proto::qsoripper::domain::QsoRecord,
+    end: time::OffsetDateTime,
+) -> anyhow::Result<()> {
+    let timestamp = qsoripper_core::utc::to_timestamp(end);
+    anyhow::ensure!(
+        qso.utc_timestamp
+            .as_ref()
+            .is_some_and(|start| start.seconds <= timestamp.seconds),
+        "QSO start time is after the current time"
+    );
+    qso.utc_end_timestamp = Some(timestamp);
+    Ok(())
+}
+
+fn spawn_create_identity(tx: mpsc::UnboundedSender<AppEvent>, channel: tonic::transport::Channel) {
+    tokio::spawn(async move {
+        let result = grpc::logbook_identity(channel).await.map_err(|error| {
+            if error.code() == tonic::Code::Unimplemented {
+                "Engine does not support safe QSO saves".to_string()
+            } else {
+                "Cannot identify the logbook".to_string()
+            }
+        });
+        let _ = tx.send(AppEvent::QsoCreateIdentity(result));
+    });
+}
+
+fn retry_create(
+    app: &mut App,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    channel: &tonic::transport::Channel,
+) {
+    if app.pending_create.is_some() || app.pending_save.is_some() {
+        app.set_error("A QSO save is already in progress");
+        return;
+    }
+    let Some(request) = app.unresolved_creates.first().cloned() else {
+        app.set_status("No unknown QSO save to retry");
+        return;
+    };
+    app.pending_create = Some(safe_create::PendingCreate {
+        request,
+        retry: true,
+        draft_session: None,
+    });
+    app.status_message = None;
+    spawn_create_identity(event_tx.clone(), channel.clone());
+}
+
+fn retain_unknown_create(app: &mut App, pending: safe_create::PendingCreate) {
+    let operation_id = pending.request.operation_id.clone();
+    if !app
+        .unresolved_creates
+        .iter()
+        .any(|item| item.operation_id == operation_id)
+    {
+        app.unresolved_creates.push(pending.request);
+    }
+    if let Some((form, None, generation)) = app.pending_save.take() {
+        if let Some(session) = pending.draft_session {
+            app.unresolved_draft_generations
+                .push((operation_id.clone(), generation, session));
+            app.unresolved_draft_forms.push((operation_id, form));
+        }
+    }
+    app.set_error("QSO save UNKNOWN. F9 retries the saved request");
+}
+
+fn handle_create_identity(
+    app: &mut App,
+    result: Result<String, String>,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    channel: &tonic::transport::Channel,
+) {
+    let Some(mut pending) = app.pending_create.take() else {
+        return;
+    };
+    let identity = match result {
+        Ok(id) if uuid::Uuid::parse_str(&id).is_ok() => id,
+        _ => {
+            app.pending_save = None;
+            app.set_error("Cannot identify logbook or engine lacks safe saves");
+            return;
+        }
+    };
+    if pending.retry && pending.request.expected_logbook_id != identity {
+        if app.unresolved_creates.len() > 1 {
+            app.unresolved_creates.rotate_left(1);
+        }
+        app.set_error("Wrong logbook for saved QSO. Connect to its original logbook");
+        return;
+    }
+    if !pending.retry {
+        let recovered = app
+            .recovered_draft
+            .as_ref()
+            .filter(|(_, _, session)| Some(*session) == pending.draft_session)
+            .map(|(request, _, _)| request.clone());
+        if recovered
+            .as_ref()
+            .is_some_and(|request| request.expected_logbook_id != identity)
+        {
+            app.pending_save = None;
+            app.set_error("Connect to the original logbook before saving this draft");
+            return;
+        }
+        pending.request.expected_logbook_id = identity;
+        if safe_create::is_oversized(&pending.request) {
+            app.pending_save = None;
+            app.set_error("QSO too large. Shorten notes or extra fields");
+            return;
+        }
+        let result = app
+            .operation_dir
+            .as_ref()
+            .context("pending QSO directory unavailable")
+            .and_then(|dir| safe_create::persist(dir, &pending.request));
+        if result.is_err() {
+            app.pending_save = None;
+            app.operation_storage_error =
+                Some("Cannot store pending QSO. Restart after checking storage".into());
+            app.set_error("Cannot store pending QSO; save was not sent");
+            return;
+        }
+        app.unresolved_creates.push(pending.request.clone());
+        if let Some(original) = recovered {
+            if app
+                .rejected_dir
+                .as_ref()
+                .is_some_and(|dir| safe_create::remove(dir, &original).is_ok())
+            {
+                app.rejected_creates
+                    .retain(|request| request.operation_id != original.operation_id);
+                app.recovered_draft = None;
+            }
+        }
+    }
+    let request = pending.request.clone();
+    app.pending_create = Some(pending);
+    let tx = event_tx.clone();
+    let channel = channel.clone();
+    tokio::spawn(async move {
+        match grpc::log_qso_once(channel, request).await {
+            Ok(response) => {
+                let _ = tx.send(AppEvent::QsoCreateCompleted(response));
+            }
+            Err(_) => {
+                let _ = tx.send(AppEvent::QsoCreateUnknown);
             }
         }
     });
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "create response routing keeps recovery decisions together"
+)]
+fn handle_create_completed(
+    app: &mut App,
+    response: &qsoripper_core::proto::qsoripper::services::LogQsoOnceResponse,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    channel: &tonic::transport::Channel,
+) {
+    use qsoripper_core::proto::qsoripper::services::{
+        LogQsoOnceDisposition, LogQsoOnceQsoState, LogQsoOnceSyncState,
+    };
+    let Some(pending) = app.pending_create.take() else {
+        return;
+    };
+    if response.disposition == i32::from(LogQsoOnceDisposition::Rejected) {
+        if response.local_id.is_empty()
+            && response.qso_state == 0
+            && response.qrz_sync_state == 0
+            && response.lotw_sync_state == 0
+            && response.qrz_logid.is_none()
+            && response.qrz_sync_error.is_none()
+            && response.lotw_sync_error.is_none()
+        {
+            handle_rejected_create(app, pending);
+        } else {
+            retain_unknown_create(app, pending);
+        }
+        return;
+    }
+    let state = LogQsoOnceQsoState::try_from(response.qso_state).ok();
+    if !matches!(
+        LogQsoOnceDisposition::try_from(response.disposition),
+        Ok(LogQsoOnceDisposition::Inserted | LogQsoOnceDisposition::Replayed)
+    ) || !matches!(
+        state,
+        Some(LogQsoOnceQsoState::Active | LogQsoOnceQsoState::Deleted | LogQsoOnceQsoState::Purged)
+    ) || !is_canonical_uuid(&response.local_id)
+        || !valid_sync_state(response.qrz_sync_state, pending.request.sync_to_qrz)
+        || !valid_sync_state(response.lotw_sync_state, pending.request.sync_to_lotw)
+    {
+        retain_unknown_create(app, pending);
+        return;
+    }
+    let removed = app
+        .operation_dir
+        .as_ref()
+        .is_some_and(|dir| safe_create::remove(dir, &pending.request).is_ok());
+    if !removed {
+        retain_unknown_create(app, pending);
+        app.set_error("QSO saved, but recovery file remains. F9 checks it again");
+        return;
+    }
+    let original_draft = app
+        .unresolved_draft_generations
+        .iter()
+        .find(|(id, _, _)| id == &pending.request.operation_id)
+        .map(|(_, generation, session)| (*generation, *session))
+        .or_else(|| {
+            app.pending_save.as_ref().and_then(|(_, id, generation)| {
+                id.is_none()
+                    .then_some((*generation, pending.draft_session?))
+            })
+        });
+    let matches_unknown_draft = original_draft.is_some_and(|(generation, session)| {
+        app.editing_local_id.is_none()
+            && generation == app.draft_generation
+            && session == app.draft_session
+    });
+    let modified_saved_draft = original_draft.is_some_and(|(generation, session)| {
+        app.editing_local_id.is_none()
+            && generation != app.draft_generation
+            && session == app.draft_session
+    });
+    app.unresolved_creates
+        .retain(|request| request.operation_id != pending.request.operation_id);
+    app.unresolved_draft_generations
+        .retain(|(id, _, _)| id != &pending.request.operation_id);
+    app.unresolved_draft_forms
+        .retain(|(id, _)| id != &pending.request.operation_id);
+    let sync_unknown = [response.qrz_sync_state, response.lotw_sync_state]
+        .iter()
+        .any(|value| {
+            matches!(
+                LogQsoOnceSyncState::try_from(*value),
+                Ok(LogQsoOnceSyncState::Pending | LogQsoOnceSyncState::Unknown)
+            )
+        });
+    let qrz_failed =
+        LogQsoOnceSyncState::try_from(response.qrz_sync_state) == Ok(LogQsoOnceSyncState::Failed);
+    let lotw_failed =
+        LogQsoOnceSyncState::try_from(response.lotw_sync_state) == Ok(LogQsoOnceSyncState::Failed);
+    let sync_failed = qrz_failed || lotw_failed;
+    let label = match state {
+        Some(LogQsoOnceQsoState::Active) => "logged",
+        Some(LogQsoOnceQsoState::Deleted) => "logged, now deleted",
+        Some(LogQsoOnceQsoState::Purged) => "logged, now purged",
+        _ => unreachable!(),
+    };
+    let suffix = match (qrz_failed, lotw_failed, sync_unknown) {
+        (true, true, true) => "; QRZ/LoTW not sent; other sync needs review (F11)",
+        (true, false, true) => "; QRZ not sent; LoTW needs review (F11)",
+        (false, true, true) => "; LoTW not sent; QRZ needs review (F11)",
+        (true, true, false) => "; QRZ/LoTW uploads not sent",
+        (true, false, false) => "; QRZ upload not sent",
+        (false, true, false) => "; LoTW upload not sent",
+        (false, false, true) => "; remote sync needs review (F11)",
+        (false, false, false) => "",
+    };
+    let notice = format!("QSO {label}: {}{suffix}", response.local_id);
+    if sync_unknown || sync_failed || state != Some(LogQsoOnceQsoState::Active) {
+        app.create_notice = Some(notice.clone());
+    }
+    app.set_status(notice);
+    if (!pending.retry && pending_save_matches_form(app)) || matches_unknown_draft {
+        reset_saved_form(app);
+    }
+    if modified_saved_draft {
+        app.resolved_draft_session = Some(app.draft_session);
+        app.set_error(
+            "QSO saved. Draft changed; Esc starts a new QSO or load the saved QSO to edit",
+        );
+    }
+    refresh_recent_qsos(app, event_tx, channel);
+}
+
+fn handle_rejected_create(app: &mut App, pending: safe_create::PendingCreate) {
+    let initial_form = app
+        .unresolved_draft_forms
+        .iter()
+        .find(|(id, _)| id == &pending.request.operation_id)
+        .map(|(_, form)| form.clone())
+        .or_else(|| {
+            app.pending_save
+                .as_ref()
+                .and_then(|(form, id, _)| id.is_none().then_some(form.clone()))
+        });
+    let original_draft = app
+        .unresolved_draft_generations
+        .iter()
+        .find(|(id, _, _)| id == &pending.request.operation_id)
+        .map(|(_, generation, session)| (*generation, *session))
+        .or_else(|| {
+            app.pending_save.as_ref().and_then(|(_, id, generation)| {
+                id.is_none()
+                    .then_some((*generation, pending.draft_session?))
+            })
+        });
+    let visible = app.editing_local_id.is_none()
+        && original_draft.is_some_and(|(generation, session)| {
+            generation == app.draft_generation && session == app.draft_session
+        });
+    let stored = app
+        .rejected_dir
+        .as_ref()
+        .is_some_and(|dir| safe_create::persist_or_confirm(dir, &pending.request).is_ok());
+    if !stored {
+        retain_unknown_create(app, pending);
+        app.set_error("QSO rejected. Cannot store its draft; F9 checks again");
+        return;
+    }
+    let removed = app
+        .operation_dir
+        .as_ref()
+        .is_some_and(|dir| safe_create::remove(dir, &pending.request).is_ok());
+    if !removed {
+        retain_unknown_create(app, pending);
+        app.set_error("QSO rejected. Cannot remove recovery file; F9 checks again");
+        return;
+    }
+    app.unresolved_creates
+        .retain(|request| request.operation_id != pending.request.operation_id);
+    app.unresolved_draft_generations
+        .retain(|(id, _, _)| id != &pending.request.operation_id);
+    app.unresolved_draft_forms
+        .retain(|(id, _)| id != &pending.request.operation_id);
+    app.pending_save = None;
+    if let (Some((_, session)), Some(form)) = (original_draft, initial_form) {
+        if app.editing_local_id.is_none() && session == app.draft_session {
+            app.recovered_draft = Some((pending.request.clone(), form, session));
+        }
+    }
+    if !app
+        .rejected_creates
+        .iter()
+        .any(|request| request.operation_id == pending.request.operation_id)
+    {
+        app.rejected_creates.push(pending.request);
+    }
+    if visible {
+        app.set_error("QSO rejected. Check the fields and save again");
+    } else {
+        app.set_error("QSO rejected. Draft saved for review");
+    }
+}
+
+fn restore_rejected_create(app: &mut App, lookup_tx: &watch::Sender<String>) {
+    let Some(request) = app.rejected_creates.first().cloned() else {
+        return;
+    };
+    let Some(qso) = request.qso.clone() else {
+        app.set_error("Rejected draft has no QSO");
+        return;
+    };
+    let row = grpc::recent_qso_from_record(qso);
+    load_record_into_form(app, &row, "", lookup_tx);
+    app.editing_local_id = None;
+    app.editing_initial_form = None;
+    app.editing_source_record = None;
+    app.form.local_id.clear();
+    app.qso_timer_active = false;
+    app.recovered_draft = Some((request, app.form.clone(), app.draft_session));
+    app.set_status("Rejected draft restored. Check fields before saving");
+}
+
+fn discard_rejected_create(app: &mut App) {
+    let Some(request) = app.rejected_creates.first().cloned() else {
+        return;
+    };
+    if app
+        .rejected_dir
+        .as_ref()
+        .is_none_or(|dir| safe_create::remove(dir, &request).is_err())
+    {
+        app.set_error("Cannot discard rejected draft");
+        return;
+    }
+    app.rejected_creates
+        .retain(|item| item.operation_id != request.operation_id);
+    app.set_status("Rejected draft discarded");
+}
+
+fn is_canonical_uuid(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
+}
+
+fn valid_sync_state(value: i32, requested: bool) -> bool {
+    use qsoripper_core::proto::qsoripper::services::LogQsoOnceSyncState;
+    match LogQsoOnceSyncState::try_from(value) {
+        Ok(LogQsoOnceSyncState::NotRequested) => !requested,
+        Ok(
+            LogQsoOnceSyncState::Pending
+            | LogQsoOnceSyncState::Succeeded
+            | LogQsoOnceSyncState::Failed
+            | LogQsoOnceSyncState::Unknown,
+        ) => requested,
+        _ => false,
+    }
 }
 
 /// Cycle the focused selector one step to the left (decreasing index).
@@ -1557,42 +3453,71 @@ fn cycle_right(app: &mut App) {
     }
 }
 
-/// Spawn background tasks to enrich QSOs with operator names from the lookup cache.
-///
-/// For each `(local_id, callsign)` pair, performs a cache-first lookup and sends
-/// [`AppEvent::QsoNameEnriched`] if a name is resolved.
-fn enrich_names(
-    qsos: Vec<(String, String)>,
-    event_tx: &mpsc::UnboundedSender<AppEvent>,
-    channel: &tonic::transport::Channel,
-) {
-    let tx = event_tx.clone();
-    let channel = channel.clone();
-    tokio::spawn(async move {
-        for (local_id, callsign) in qsos {
-            if let Ok(Some(info)) = grpc::lookup_callsign(channel.clone(), &callsign).await {
-                if let Some(name) = info.name {
-                    let _ = tx.send(AppEvent::QsoNameEnriched { local_id, name });
-                }
-            }
-        }
-    });
-}
-
 /// Spawn a task to refresh the recent QSOs list and forward the result to the event channel.
 fn refresh_recent_qsos(
+    app: &mut App,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     channel: &tonic::transport::Channel,
 ) {
+    if app.refresh_inflight {
+        app.refresh_again = true;
+        return;
+    }
+    app.refresh_inflight = true;
+    app.last_refresh = std::time::Instant::now();
     let tx = event_tx.clone();
     let channel = channel.clone();
     tokio::spawn(async move {
-        let event = match grpc::list_recent_qsos(channel, 0).await {
-            Ok(qsos) => AppEvent::RecentQsos(qsos),
-            Err(error) => AppEvent::RecentQsosFailed(error.to_string()),
+        let event = match tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            grpc::list_recent_qsos(channel, 0),
+        )
+        .await
+        {
+            Ok(Ok(qsos)) => AppEvent::RecentQsos(qsos),
+            Ok(Err(error)) => AppEvent::RecentQsosFailed(error.to_string()),
+            Err(_) => AppEvent::RecentQsosFailed("request timed out".into()),
         };
         let _ = tx.send(event);
     });
+}
+
+fn spawn_upload_list(
+    session: u64,
+    identity: Option<String>,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    channel: &tonic::transport::Channel,
+) {
+    let tx = event_tx.clone();
+    let channel = channel.clone();
+    tokio::spawn(async move {
+        let result = grpc::list_unresolved_uploads(channel, identity).await;
+        let _ = tx.send(AppEvent::UploadsListed { session, result });
+    });
+}
+
+fn same_qso_records(left: &[app::RecentQso], right: &[app::RecentQso]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| a.source_record == b.source_record)
+}
+
+fn selection_valid(app: &App) -> bool {
+    app.qso_selected
+        .is_none_or(|index| index < app.filtered_qsos().len())
+}
+
+fn complete_refresh(
+    app: &mut App,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    channel: &tonic::transport::Channel,
+) {
+    app.refresh_inflight = false;
+    if std::mem::take(&mut app.refresh_again) {
+        refresh_recent_qsos(app, event_tx, channel);
+    }
 }
 
 /// Apply a complete rig operating tuple to a new QSO draft.
@@ -1991,15 +3916,13 @@ mod tests {
         assert_eq!(app.form.rst_rcvd, "599");
     }
     #[tokio::test]
-    async fn extra_fields_accept_newline_and_help_returns_to_advanced() {
+    async fn extra_fields_editor_applies_multiline_value() {
         let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
         let (lookup_tx, _lookup_rx) = make_watch();
         let (rig_tx, _rig_rx) = make_rig_watch();
         let mut app = make_app();
         app.view = View::Advanced;
         app.form.focused = Field::ExtraFields;
-        app.form.extra_fields = "A=1".into();
-        app.form.field_cursor = 3;
         handle_key(
             &mut app,
             make_key(KeyCode::Enter),
@@ -2008,10 +3931,137 @@ mod tests {
             &rig_tx,
             "",
         );
-        assert_eq!(app.form.extra_fields, "A=1\n");
+        assert!(app.extra_fields_editor.is_some());
         handle_key(
             &mut app,
-            make_key(KeyCode::F(1)),
+            make_key_with_mod(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('A')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Tab),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('x')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('y')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.extra_fields_editor.is_none());
+        assert_eq!(
+            app.form
+                .extra_field_rows
+                .as_ref()
+                .unwrap()
+                .first()
+                .unwrap()
+                .value,
+            "x\ny"
+        );
+        assert!(matches!(app.view, View::Advanced));
+        assert_eq!(app.form.focused, Field::ExtraFields);
+    }
+
+    #[tokio::test]
+    async fn metadata_extra_fields_shortcut_selects_editor() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.view = View::Advanced;
+        app.form.advanced_tab = AdvancedTab::Metadata;
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Char('e'), KeyModifiers::ALT),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.form.focused, Field::ExtraFields);
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.extra_fields_editor.is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelling_extra_fields_editor_preserves_original_form() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.view = View::Advanced;
+        app.form.focused = Field::ExtraFields;
+        app.form.extra_field_rows = Some(vec![extra_fields::ExtraFieldRow {
+            key: "APP".into(),
+            value: "before\nOTHER=value".into(),
+        }]);
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Tab),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('x')),
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2025,8 +4075,72 @@ mod tests {
             &rig_tx,
             "",
         );
-        assert!(matches!(app.view, View::Advanced));
-        assert_eq!(app.form.focused, Field::ExtraFields);
+        assert!(app.extra_fields_editor.is_none());
+        assert_eq!(
+            app.form
+                .extra_field_rows
+                .as_ref()
+                .unwrap()
+                .first()
+                .unwrap()
+                .value,
+            "before\nOTHER=value"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_save_does_not_discard_extra_field_editor_changes() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.view = View::Advanced;
+        app.form.focused = Field::ExtraFields;
+        app.form.callsign = "K1TEST".into();
+        app.pending_save = Some((app.form.clone(), None, app.draft_generation));
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('A')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_event(
+            &mut app,
+            AppEvent::QsoLogged("id".into()),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.form.callsign, "K1TEST");
+        assert_eq!(
+            app.extra_fields_editor
+                .as_ref()
+                .unwrap()
+                .rows
+                .first()
+                .unwrap()
+                .key,
+            "A"
+        );
     }
 
     #[tokio::test]
@@ -2286,6 +4400,270 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn conflicting_save_keeps_a_newer_draft_on_cancel() {
+        use qsoripper_core::proto::qsoripper::{
+            domain::QsoRecord,
+            services::{QsoMergeConflict, QsoMergeConflictGroup},
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        let mut saved = LogForm::new();
+        saved.callsign = "K1OLD".into();
+        app.pending_save = Some((saved, Some("q1".into()), 3));
+        app.form.callsign = "K1NEXT".into();
+        app.draft_generation = 4;
+        let base = QsoRecord {
+            local_id: "q1".into(),
+            comment: Some("original".into()),
+            ..Default::default()
+        };
+        let mut desired = base.clone();
+        desired.comment = Some("mine".into());
+        let mut current = base.clone();
+        current.comment = Some("theirs".into());
+        handle_event(
+            &mut app,
+            AppEvent::QsoUpdateConflict {
+                base: Box::new(base),
+                desired: Box::new(desired),
+                conflict: Box::new(QsoMergeConflict {
+                    current_qso: Some(current),
+                    groups: vec![QsoMergeConflictGroup {
+                        field_paths: vec!["comment".into()],
+                        extra_field_keys: Vec::new(),
+                    }],
+                }),
+            },
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.conflict_review.is_some());
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.pending_save.is_none());
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Esc),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.conflict_review.is_none());
+        assert_eq!(app.form.callsign, "K1NEXT");
+    }
+
+    #[tokio::test]
+    async fn committed_edit_rebases_later_input_on_submitted_values() {
+        use qsoripper_core::proto::qsoripper::domain::QsoRecord;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.editing_local_id = Some("q1".into());
+        app.form.comment = "submitted".into();
+        let submitted_form = app.form.clone();
+        app.pending_save = Some((submitted_form, Some("q1".into()), 3));
+        app.draft_generation = 4;
+        app.form.comment = "later edit".into();
+        let submitted = QsoRecord {
+            local_id: "q1".into(),
+            comment: Some("submitted".into()),
+            ..Default::default()
+        };
+        let mut stored = submitted.clone();
+        stored.worked_grid = Some("JO31".into());
+        handle_event(
+            &mut app,
+            AppEvent::QsoUpdateCommitted {
+                submitted: Box::new(submitted),
+                stored: Box::new(stored),
+            },
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.form.comment, "later edit");
+        assert_eq!(
+            app.editing_initial_form.as_ref().unwrap().comment,
+            "submitted"
+        );
+        assert_eq!(
+            app.editing_source_record
+                .as_ref()
+                .unwrap()
+                .comment
+                .as_deref(),
+            Some("submitted")
+        );
+        assert_eq!(
+            app.editing_source_record.as_ref().unwrap().worked_grid,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn conflict_requires_each_choice_and_keeps_review_while_saving() {
+        use qsoripper_core::proto::qsoripper::{
+            domain::QsoRecord,
+            services::{QsoMergeConflict, QsoMergeConflictGroup},
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        let qso = QsoRecord {
+            local_id: "q1".into(),
+            worked_callsign: "K1OLD".into(),
+            ..Default::default()
+        };
+        let conflict = QsoMergeConflict {
+            current_qso: Some(qso.clone()),
+            groups: vec![
+                QsoMergeConflictGroup {
+                    field_paths: vec!["comment".into()],
+                    extra_field_keys: Vec::new(),
+                },
+                QsoMergeConflictGroup {
+                    field_paths: vec!["notes".into()],
+                    extra_field_keys: Vec::new(),
+                },
+            ],
+        };
+        app.conflict_review = Some(
+            conflict::ConflictReview::new(
+                qso.clone(),
+                qso,
+                conflict,
+                app.form.clone(),
+                Some("q1".into()),
+                2,
+            )
+            .unwrap(),
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('1')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.pending_save.is_none());
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Down),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('2')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.pending_save.is_some());
+        assert!(app.conflict_review.is_some());
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Esc),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.conflict_review.is_some());
+    }
+
+    #[tokio::test]
+    async fn loading_a_qso_requires_confirmation_for_an_unsaved_draft() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.recent_qsos.push(make_qso("q1", "K1SAVED"));
+        app.form.callsign = "K1DRAFT".into();
+        app.form.notes = "keep this".into();
+        app.qso_list_focused = true;
+        app.qso_selected = Some(0);
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.pending_load.is_some());
+        assert_eq!(app.form.callsign, "K1DRAFT");
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Esc),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.pending_load.is_none());
+        assert_eq!(app.form.notes, "keep this");
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Enter),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('y')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.pending_load.is_none());
+        assert_eq!(app.form.callsign, "K1SAVED");
+    }
+
+    #[test]
+    fn unchanged_logger_defaults_do_not_trigger_draft_warning() {
+        let app = make_app();
+        assert!(!has_unsaved_draft(&app));
+    }
+
     #[test]
     fn portable_call_lookup_does_not_fill_grid() {
         for callsign in ["W1AW/8", "W1AW/P", "W1AW/M", "DX/W1AW"] {
@@ -2312,15 +4690,14 @@ mod tests {
         let (rig_tx, _rig_rx) = make_rig_watch();
         let mut app = make_app();
         app.search_text = "alice".into();
+        app.form.callsign = "K7ABC".into();
+        app.editing_local_id = Some("1".into());
         app.recent_qsos.push(make_qso("1", "K7ABC"));
         assert!(app.filtered_qso_indices().is_empty());
 
         handle_event(
             &mut app,
-            AppEvent::QsoNameEnriched {
-                local_id: "1".into(),
-                name: "Alice".into(),
-            },
+            name_lookup("K7ABC", "Alice"),
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -2343,6 +4720,21 @@ mod tests {
     use crate::app::{App, RecentQso, View};
     use crate::events::AppEvent;
     use crate::form::Field;
+
+    fn name_lookup(callsign: &str, name: &str) -> AppEvent {
+        AppEvent::LookupResult {
+            callsign: callsign.into(),
+            result: Ok(Some(app::CallsignInfo {
+                callsign: callsign.into(),
+                name: Some(name.into()),
+                qth: None,
+                grid: None,
+                country: None,
+                cq_zone: None,
+                dxcc: None,
+            })),
+        }
+    }
 
     fn make_key(code: KeyCode) -> KeyEvent {
         KeyEvent {
@@ -2796,6 +5188,7 @@ mod tests {
         let mut app = make_app();
         app.search_focused = true;
         app.search_text = "K7A".to_string();
+        app.search_cursor = 3;
         handle_search_key(&mut app, make_key(KeyCode::Backspace));
         assert_eq!(app.search_text, "K7");
         assert!(app.qso_selected.is_none());
@@ -3574,7 +5967,13 @@ mod tests {
         ));
         handle_event(
             &mut app,
-            AppEvent::QsoUpdated("K7ABC".to_string()),
+            AppEvent::QsoUpdateCommitted {
+                submitted: Box::new(qsoripper_core::proto::qsoripper::domain::QsoRecord::default()),
+                stored: Box::new(qsoripper_core::proto::qsoripper::domain::QsoRecord {
+                    worked_callsign: "K7ABC".into(),
+                    ..Default::default()
+                }),
+            },
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -3643,24 +6042,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_refresh_preserves_selection_and_edit_draft() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.recent_qsos = vec![make_qso("1", "K1FIRST"), make_qso("2", "K1SECOND")];
+        app.qso_selected = Some(1);
+        app.form.callsign = "K1DRAFT".into();
+        app.form.comment = "unsaved edit".into();
+        app.editing_local_id = Some("2".into());
+        app.editing_source_record = Some(app.recent_qsos[1].source_record.clone());
+        let original = app.editing_source_record.clone();
+        let mut remote = make_qso("2", "K1SECOND");
+        remote.source_record.comment = Some("external edit".into());
+        handle_event(
+            &mut app,
+            AppEvent::RecentQsos(vec![
+                make_qso("3", "K1NEW"),
+                make_qso("1", "K1FIRST"),
+                remote,
+            ]),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(app.qso_selected, Some(2));
+        assert_eq!(app.form.callsign, "K1DRAFT");
+        assert_eq!(app.form.comment, "unsaved edit");
+        assert_eq!(app.editing_source_record, original);
+    }
+
+    #[tokio::test]
+    async fn refresh_requests_do_not_overlap_and_later_request_is_not_lost() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+        let mut app = make_app();
+        refresh_recent_qsos(&mut app, &tx, &channel);
+        assert!(app.refresh_inflight);
+        refresh_recent_qsos(&mut app, &tx, &channel);
+        assert!(app.refresh_again);
+        complete_refresh(&mut app, &tx, &channel);
+        assert!(app.refresh_inflight);
+        assert!(!app.refresh_again);
+    }
+
+    #[tokio::test]
     async fn handle_event_qso_name_enriched_updates_name() {
         let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
         let (lookup_tx, _lookup_rx) = make_watch();
         let (rig_tx, _rig_rx) = make_rig_watch();
         let mut app = make_app();
+        app.form.callsign = "K7ABC".into();
+        app.editing_local_id = Some("q1".into());
         app.recent_qsos.push(make_qso("q1", "K7ABC"));
         handle_event(
             &mut app,
-            AppEvent::QsoNameEnriched {
-                local_id: "q1".to_string(),
-                name: "John Smith".to_string(),
-            },
+            name_lookup("K7ABC", "John Smith"),
             &tx,
             &lookup_tx,
             &rig_tx,
             "",
         );
         assert_eq!(app.recent_qsos[0].name, Some("John Smith".to_string()));
+    }
+
+    #[tokio::test]
+    async fn old_callsign_lookup_does_not_enrich_a_refreshed_qso() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, _lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.callsign = "K1OLD".into();
+        app.editing_local_id = Some("q1".into());
+        app.recent_qsos.push(make_qso("q1", "K1OLD"));
+        handle_event(
+            &mut app,
+            AppEvent::RecentQsos(vec![make_qso("q1", "K1NEW")]),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_event(
+            &mut app,
+            name_lookup("K1OLD", "Wrong name"),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.recent_qsos.first().unwrap().name.is_none());
+    }
+
+    #[tokio::test]
+    async fn historical_lookup_starts_when_opened_not_when_list_refreshes() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, mut lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        handle_event(
+            &mut app,
+            AppEvent::RecentQsos(vec![make_qso("q1", "K1TEST")]),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+        assert!(!lookup_rx.has_changed().unwrap());
+        load_qso_into_form(&mut app, "q1", &lookup_tx);
+        assert!(lookup_rx.has_changed().unwrap());
+        assert_eq!(&*lookup_rx.borrow_and_update(), "K1TEST");
+    }
+
+    #[test]
+    fn search_cursor_edits_at_unicode_boundaries() {
+        let mut app = make_app();
+        app.search_text = "A雪B".into();
+        app.search_cursor = 3;
+        handle_search_key(&mut app, make_key(KeyCode::Left));
+        handle_search_key(&mut app, make_key(KeyCode::Backspace));
+        assert_eq!(app.search_text, "AB");
+        handle_search_key(&mut app, make_key(KeyCode::Char('7')));
+        assert_eq!(app.search_text, "A7B");
+        handle_search_key(&mut app, make_key(KeyCode::Home));
+        handle_search_key(&mut app, make_key(KeyCode::Delete));
+        assert_eq!(app.search_text, "7B");
     }
 
     #[tokio::test]

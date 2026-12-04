@@ -791,7 +791,7 @@ $filePath = Resolve-TemplateValue -Template $profile.LaunchFilePath -Tokens $tok
 $argumentList = Resolve-TemplateList -Templates $profile.LaunchArguments -Tokens $tokens
 $environmentOverrides = @{}
 if ($Isolated) {
-    foreach ($variable in Get-ChildItem Env:QSORIPPER_*) {
+    foreach ($variable in @(Get-ChildItem Env: | Where-Object { $_.Name -match '^(QSORIPPER_|QRZ_|LOTW_|TQSL_)' })) {
         $environmentOverrides[$variable.Name] = $null
     }
 }
@@ -800,6 +800,10 @@ foreach ($entry in $profile.EnvironmentTemplates.GetEnumerator()) {
     if (-not [string]::IsNullOrWhiteSpace($resolvedValue)) {
         $environmentOverrides[$entry.Key] = $resolvedValue
     }
+}
+if ($Isolated) {
+    # Keep isolated engines separate from the user's platform credential store.
+    $environmentOverrides['QSORIPPER_DISABLE_SYSTEM_SECRET_STORE'] = '1'
 }
 
 if (-not (Test-Path -LiteralPath $filePath) -and $filePath -notin @('cargo', 'dotnet')) {

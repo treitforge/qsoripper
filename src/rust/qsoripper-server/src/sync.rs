@@ -13,7 +13,9 @@ use qsoripper_core::proto::qsoripper::services::SyncWithQrzResponse;
 use qsoripper_core::qrz_logbook::{
     QrzLogbookClient, QrzLogbookError, QrzLogbookStatus, QrzUploadResult,
 };
-use qsoripper_core::storage::{DeletedRecordsFilter, LogbookStore, QsoListQuery, SyncMetadata};
+use qsoripper_core::storage::{
+    CreateSyncProvider, DeletedRecordsFilter, LogbookStore, QsoListQuery, SyncMetadata,
+};
 use tokio::sync::mpsc;
 use tonic::Status;
 
@@ -41,6 +43,9 @@ type FuzzyIndex = HashMap<(String, i32, i32), Vec<QsoRecord>>;
 /// and have not yet been backfilled by [`crate::repair::backfill_qrz_logids`]).
 const QRZ_LOGID_EXTRA_FIELDS: &[&str] = &["APP_QRZLOG_LOGID", "APP_QRZ_LOGID"];
 
+pub(crate) const DUPLICATE_REVIEW_MESSAGE: &str =
+    "QRZ reports a possible duplicate. Check the remote log before retrying.";
+
 /// Maximum time difference (seconds) for fuzzy timestamp matching.
 const TIMESTAMP_TOLERANCE_SECONDS: i64 = 60;
 
@@ -66,14 +71,6 @@ pub(crate) trait QrzLogbookApi: Send + Sync {
     /// QRZ accepts the record. See
     /// [`crate::qrz_logbook::rewrite_station_callsign_for_book`].
     async fn upload_qso(
-        &self,
-        qso: &QsoRecord,
-        book_owner: Option<&str>,
-    ) -> Result<QrzUploadResult, QrzLogbookError>;
-
-    /// Upload a single QSO with `OPTION=REPLACE`, auto-matching any existing
-    /// duplicate on QRZ without requiring a known logid.
-    async fn upload_qso_with_replace(
         &self,
         qso: &QsoRecord,
         book_owner: Option<&str>,
@@ -109,14 +106,6 @@ impl QrzLogbookApi for QrzLogbookClient {
         book_owner: Option<&str>,
     ) -> Result<QrzUploadResult, QrzLogbookError> {
         QrzLogbookClient::upload_qso(self, qso, book_owner).await
-    }
-
-    async fn upload_qso_with_replace(
-        &self,
-        qso: &QsoRecord,
-        book_owner: Option<&str>,
-    ) -> Result<QrzUploadResult, QrzLogbookError> {
-        QrzLogbookClient::upload_qso_with_replace(self, qso, book_owner).await
     }
 
     async fn replace_qso(
@@ -172,66 +161,146 @@ pub(crate) async fn purge_deleted_qsos(
             ..QsoListQuery::default()
         })
         .await?;
-    let candidates = candidates.into_iter().filter(|qso| {
-        let id_matches = requested_ids
-            .as_ref()
-            .is_none_or(|ids| ids.contains(qso.local_id.as_str()));
-        let time_matches = older_than_ms.is_none_or(|cutoff| {
-            qso.deleted_at
+    let candidates = candidates
+        .into_iter()
+        .filter(|qso| {
+            let id_matches = requested_ids
                 .as_ref()
-                .is_some_and(|timestamp| timestamp_to_millis(timestamp) <= cutoff)
-        });
-        id_matches && time_matches
-    });
+                .is_none_or(|ids| ids.contains(qso.local_id.as_str()));
+            let time_matches = older_than_ms.is_none_or(|cutoff| {
+                qso.deleted_at
+                    .as_ref()
+                    .is_some_and(|timestamp| timestamp_to_millis(timestamp) <= cutoff)
+            });
+            id_matches && time_matches
+        })
+        .collect::<Vec<_>>();
 
-    let mut purge_ids = Vec::new();
-    let mut remote_deletes_pushed = 0;
-    let mut remote_deletes_failed = 0;
-    let mut errors = Vec::new();
-
-    for qso in candidates {
-        let logid = qso.qrz_logid.as_deref().unwrap_or("").trim();
-        if !qso.pending_remote_delete || logid.is_empty() {
-            purge_ids.push(qso.local_id);
-            continue;
-        }
-
-        let Some(client) = client else {
-            remote_deletes_failed += 1;
-            errors.push(format!(
-                "QRZ delete was not attempted for QSO '{}' because QRZ Logbook is not configured.",
-                qso.local_id
-            ));
-            continue;
-        };
-
-        match client.delete_qso(logid).await {
-            Ok(()) => {
-                remote_deletes_pushed += 1;
-                purge_ids.push(qso.local_id);
-            }
-            Err(error) => {
-                remote_deletes_failed += 1;
-                errors.push(format!(
-                    "QRZ delete failed for QSO '{}': {error}",
-                    qso.local_id
-                ));
-            }
-        }
+    let claims = store.list_upload_claims().await?;
+    if candidates.iter().any(|qso| {
+        claims
+            .iter()
+            .any(|claim| claim.attempted_qso.local_id == qso.local_id)
+    }) {
+        return Err(qsoripper_core::storage::StorageError::backend(
+            "Resolve the QSO upload before removing it",
+        ));
     }
 
-    let purged_count = if purge_ids.is_empty() {
-        0
-    } else {
-        store.purge_deleted_qsos(&purge_ids, older_than_ms).await?
+    let mut outcome = PurgeDeletedOutcome {
+        purged_count: 0,
+        remote_deletes_pushed: 0,
+        remote_deletes_failed: 0,
+        errors: Vec::new(),
     };
+    for qso in candidates {
+        purge_candidate(client, store, qso, &mut outcome).await?;
+    }
+    Ok(outcome)
+}
 
-    Ok(PurgeDeletedOutcome {
-        purged_count,
-        remote_deletes_pushed,
-        remote_deletes_failed,
-        errors,
-    })
+async fn purge_candidate(
+    client: Option<&dyn QrzLogbookApi>,
+    store: &dyn LogbookStore,
+    qso: QsoRecord,
+    outcome: &mut PurgeDeletedOutcome,
+) -> Result<(), qsoripper_core::storage::StorageError> {
+    let Some(_lease) = store
+        .try_upload_lease(&qso.local_id, CreateSyncProvider::Qrz)
+        .await?
+    else {
+        outcome.remote_deletes_failed += 1;
+        outcome.errors.push(format!(
+            "QRZ operation for {} is in progress. Retry purge.",
+            qso.worked_callsign
+        ));
+        return Ok(());
+    };
+    let Some(current) = store.get_qso(&qso.local_id).await? else {
+        return Ok(());
+    };
+    if !qsoripper_core::domain::qso::qso_semantically_equal(&qso, &current) {
+        outcome
+            .errors
+            .push(format!("QSO {} changed. Retry purge.", qso.worked_callsign));
+        return Ok(());
+    }
+    if !current.pending_remote_delete {
+        if store.purge_deleted_qso_if_unchanged(&current).await? {
+            outcome.purged_count = outcome.purged_count.saturating_add(1);
+        }
+        return Ok(());
+    }
+    if current
+        .qrz_logid
+        .as_deref()
+        .is_none_or(|id| id.trim().is_empty())
+    {
+        outcome.remote_deletes_failed += 1;
+        outcome.errors.push(format!(
+            "QRZ deletion for {} needs a QRZ record ID. Resolve the upload before purge.",
+            qso.worked_callsign
+        ));
+        return Ok(());
+    }
+    let Some(client) = client else {
+        outcome.remote_deletes_failed += 1;
+        outcome.errors.push(format!(
+            "QRZ delete was not attempted for QSO '{}' because QRZ Logbook is not configured.",
+            qso.local_id
+        ));
+        return Ok(());
+    };
+    let current_logid = match store.begin_qrz_delete(&qso.local_id).await {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            outcome
+                .errors
+                .push(format!("QSO {} changed. Retry purge.", qso.worked_callsign));
+            return Ok(());
+        }
+        Err(_) => {
+            outcome.remote_deletes_failed += 1;
+            outcome.errors.push(format!(
+                "QRZ deletion for {} could not be prepared. Review the QSO.",
+                qso.worked_callsign
+            ));
+            return Ok(());
+        }
+    };
+    if client.delete_qso(&current_logid).await.is_err() {
+        outcome.remote_deletes_failed += 1;
+        outcome.errors.push(format!(
+            "QRZ deletion for {} is unconfirmed. Retry sync before restoring.",
+            qso.worked_callsign
+        ));
+        return Ok(());
+    }
+    if !store
+        .complete_qrz_delete(&qso.local_id, &current_logid)
+        .await?
+    {
+        outcome.remote_deletes_failed += 1;
+        outcome.errors.push(format!(
+            "QRZ deletion for {} could not be confirmed locally. Retry sync.",
+            qso.worked_callsign
+        ));
+        return Ok(());
+    }
+    outcome.remote_deletes_pushed += 1;
+    let mut expected = current;
+    expected.qrz_logid = None;
+    expected.pending_remote_delete = false;
+    expected.extra_fields.remove("APP_QRZLOG_LOGID");
+    expected.extra_fields.remove("APP_QRZ_LOGID");
+    if store.purge_deleted_qso_if_unchanged(&expected).await? {
+        outcome.purged_count = outcome.purged_count.saturating_add(1);
+    } else {
+        outcome
+            .errors
+            .push(format!("QSO {} changed. Retry purge.", qso.worked_callsign));
+    }
+    Ok(())
 }
 
 fn timestamp_to_millis(timestamp: &prost_types::Timestamp) -> i64 {
@@ -253,7 +322,7 @@ struct SyncCounters {
     deletes_skipped_remote: u32,
     /// Number of queued remote deletes that were pushed to QRZ in Phase 2.
     remote_deletes_pushed: u32,
-    /// Number of uploads retried with OPTION=REPLACE due to duplicate detection.
+    /// Legacy counter. New uploads do not replace records with unknown IDs.
     duplicate_replaces: u32,
     errors: Vec<String>,
 }
@@ -707,6 +776,26 @@ async fn upload_phase(
 
     let mut uploaded_logids = HashSet::new();
     for qso in &pending_qsos {
+        match store
+            .has_unresolved_create_sync(&qso.local_id, CreateSyncProvider::Qrz)
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                counters.errors.push(format!(
+                    "QRZ upload for {} has an unresolved prior attempt.",
+                    qso.worked_callsign
+                ));
+                continue;
+            }
+            Err(_) => {
+                counters.errors.push(format!(
+                    "Could not check QRZ upload for {}.",
+                    qso.worked_callsign
+                ));
+                continue;
+            }
+        }
         match sync_single_qso(client, store, qso, book_owner).await {
             Ok(outcome) => {
                 if let Some(logid) = outcome.qso.qrz_logid.as_deref() {
@@ -715,9 +804,6 @@ async fn upload_phase(
                     }
                 }
                 counters.uploaded += 1;
-                if outcome.was_duplicate_replace {
-                    counters.duplicate_replaces += 1;
-                }
             }
             Err(err) => {
                 eprintln!(
@@ -789,8 +875,6 @@ pub(crate) async fn resolve_book_owner_for_upload(
 pub(crate) struct SyncOutcome {
     /// The locally-persisted QSO with refreshed logid and `sync_status`.
     pub qso: QsoRecord,
-    /// `true` when the upload succeeded only after a duplicate-retry with REPLACE.
-    pub was_duplicate_replace: bool,
 }
 
 /// Push a single QSO to QRZ, then mirror the QRZ-assigned logid + Synced
@@ -802,9 +886,8 @@ pub(crate) struct SyncOutcome {
 ///   so QRZ keeps the same row (no duplicate). This applies regardless of
 ///   whether `sync_status` is Modified or Synced.
 /// * Otherwise INSERT a new remote row and adopt the returned logid.
-/// * If INSERT fails with a "duplicate" error (the QSO already exists on
-///   QRZ but we don't have its logid), retry with `OPTION=REPLACE` to
-///   auto-match the existing record and adopt its logid.
+/// * If INSERT reports a duplicate without a known remote ID, retain the
+///   unresolved upload for operator review.
 ///
 /// Returns a [`SyncOutcome`] on success. Returns a human-readable error
 /// string on either upload failure or local-store write failure; callers
@@ -815,7 +898,17 @@ pub(crate) async fn sync_single_qso(
     qso: &QsoRecord,
     book_owner: Option<&str>,
 ) -> Result<SyncOutcome, String> {
-    sync_single_qso_with_metadata_patch(client, store, qso, book_owner).await
+    sync_single_qso_with_metadata_patch(client, store, qso, book_owner, None).await
+}
+
+pub(crate) async fn sync_created_qso(
+    client: &dyn QrzLogbookApi,
+    store: &dyn LogbookStore,
+    qso: &QsoRecord,
+    book_owner: Option<&str>,
+    operation_id: &str,
+) -> Result<SyncOutcome, String> {
+    sync_single_qso_with_metadata_patch(client, store, qso, book_owner, Some(operation_id)).await
 }
 
 pub(crate) async fn sync_single_qso_metadata_only(
@@ -824,7 +917,7 @@ pub(crate) async fn sync_single_qso_metadata_only(
     qso: &QsoRecord,
     book_owner: Option<&str>,
 ) -> Result<SyncOutcome, String> {
-    sync_single_qso_with_metadata_patch(client, store, qso, book_owner).await
+    sync_single_qso_with_metadata_patch(client, store, qso, book_owner, None).await
 }
 
 async fn sync_single_qso_with_metadata_patch(
@@ -832,52 +925,71 @@ async fn sync_single_qso_with_metadata_patch(
     store: &dyn LogbookStore,
     qso: &QsoRecord,
     book_owner: Option<&str>,
+    create_operation_id: Option<&str>,
 ) -> Result<SyncOutcome, String> {
-    let current = store
-        .get_qso(&qso.local_id)
+    use qsoripper_core::storage::UploadCompletion;
+    let _lease = store
+        .try_upload_lease(&qso.local_id, CreateSyncProvider::Qrz)
         .await
-        .map_err(|err| format!("QRZ sync failed to read current local QSO: {err}"))?
+        .map_err(|_| "Could not coordinate the QRZ upload.".to_string())?
+        .ok_or_else(|| "A QRZ upload is already in progress.".to_string())?;
+    let claim = store
+        .begin_upload_claim(&qso.local_id, CreateSyncProvider::Qrz, create_operation_id)
+        .await
+        .map_err(|error| match error {
+            qsoripper_core::storage::StorageError::Duplicate {
+                entity: "QRZ logbook ID",
+                ..
+            } => "The QRZ record ID is linked to another QSO.".to_string(),
+            qsoripper_core::storage::StorageError::CorruptData(message)
+                if message == "The stored QRZ record ID is blank."
+                    || message == "The stored QRZ record ID is invalid." =>
+            {
+                message
+            }
+            _ => "Could not prepare the QRZ upload.".to_string(),
+        })?
         .ok_or_else(|| {
-            format!(
-                "QRZ sync skipped because local QSO '{}' no longer exists.",
-                qso.local_id
-            )
+            "The QRZ upload is no longer eligible or needs reconciliation.".to_string()
         })?;
-    if current.deleted_at.is_some() {
-        return Err(format!(
-            "QRZ sync skipped because local QSO '{}' is deleted.",
-            current.local_id
-        ));
-    }
-    let expected_updated_at = current.updated_at;
-    let (result, was_duplicate_replace) = upload_single_qso(client, &current, book_owner).await?;
-
-    let patched = store
-        .update_qrz_sync_metadata(
-            &current.local_id,
-            expected_updated_at.as_ref(),
-            result.logid.as_str(),
+    let upload = upload_single_qso(client, &claim.attempted_qso, book_owner).await;
+    let result = match upload {
+        Ok(result) => result,
+        Err(error) => {
+            store
+                .complete_upload_claim(&claim, UploadCompletion::Unknown, None)
+                .await
+                .map_err(|_| "Could not record the uncertain QRZ result.".to_string())?;
+            return Err(error);
+        }
+    };
+    if !store
+        .complete_upload_claim(
+            &claim,
+            UploadCompletion::Succeeded {
+                qrz_logid: Some(result.logid),
+            },
+            None,
         )
         .await
-        .map_err(|err| format!("QRZ upload succeeded but local metadata update failed: {err}"))?
-        .ok_or_else(|| {
-            format!(
-                "QRZ upload succeeded but local QSO '{}' no longer exists.",
-                current.local_id
-            )
-        })?;
+        .map_err(|_| "QRZ accepted the upload but its local result is unknown.".to_string())?
+    {
+        return Err("QRZ accepted the upload but its local result is unknown.".to_string());
+    }
+    let patched = store
+        .get_qso(&qso.local_id)
+        .await
+        .map_err(|_| "QRZ accepted the upload but the local QSO could not be read.".to_string())?
+        .ok_or_else(|| "QRZ accepted the upload but the local QSO is missing.".to_string())?;
 
-    Ok(SyncOutcome {
-        qso: patched,
-        was_duplicate_replace,
-    })
+    Ok(SyncOutcome { qso: patched })
 }
 
 async fn upload_single_qso(
     client: &dyn QrzLogbookApi,
     qso: &QsoRecord,
     book_owner: Option<&str>,
-) -> Result<(QrzUploadResult, bool), String> {
+) -> Result<QrzUploadResult, String> {
     let existing_logid = qso.qrz_logid.clone().filter(|s| !s.is_empty());
 
     let result = match existing_logid.as_deref() {
@@ -885,31 +997,14 @@ async fn upload_single_qso(
         None => client.upload_qso(qso, book_owner).await,
     };
 
-    // When a plain INSERT fails because QRZ already has a matching QSO
-    // (e.g. uploaded via the QRZ web UI), retry with OPTION=REPLACE so we
-    // can adopt the remote logid and stop re-attempting on every sync.
-    let (result, was_duplicate_replace) = match result {
+    match result {
         Err(QrzLogbookError::ApiError(ref reason))
             if existing_logid.is_none() && is_duplicate_error(reason) =>
         {
-            eprintln!(
-                "[sync] INSERT for {} got duplicate; retrying with OPTION=REPLACE",
-                qso.worked_callsign
-            );
-            let r = client
-                .upload_qso_with_replace(qso, book_owner)
-                .await
-                .map_err(|err| format!("QRZ upload failed (REPLACE retry): {err}"));
-            (r, true)
+            Err(DUPLICATE_REVIEW_MESSAGE.into())
         }
-        other => (
-            other.map_err(|err| format!("QRZ upload failed: {err}")),
-            false,
-        ),
-    };
-    let result = result?;
-
-    Ok((result, was_duplicate_replace))
+        other => other.map_err(|err| format!("QRZ upload failed: {err}")),
+    }
 }
 
 /// Check whether a QRZ API error reason indicates a duplicate QSO.
@@ -969,59 +1064,59 @@ async fn push_pending_remote_deletes(
     .await;
 
     for qso in pending {
-        let logid = qso.qrz_logid.as_deref().unwrap_or("").to_string();
+        let lease = store
+            .try_upload_lease(&qso.local_id, CreateSyncProvider::Qrz)
+            .await;
+        let _lease = match lease {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                counters.errors.push(format!(
+                    "QRZ deletion for {} is in progress. Retry sync.",
+                    qso.worked_callsign
+                ));
+                continue;
+            }
+            Err(_) => {
+                counters.errors.push(format!(
+                    "QRZ deletion for {} could not be prepared. Retry sync.",
+                    qso.worked_callsign
+                ));
+                continue;
+            }
+        };
+        let logid = match store.begin_qrz_delete(&qso.local_id).await {
+            Ok(Some(logid)) => logid,
+            Ok(None) => continue,
+            Err(_) => {
+                counters.errors.push(format!(
+                    "QRZ deletion for {} could not be prepared. Review the QSO.",
+                    qso.worked_callsign
+                ));
+                continue;
+            }
+        };
         match client.delete_qso(&logid).await {
             Ok(()) => {
-                match complete_remote_delete(store, qso).await {
+                match store.complete_qrz_delete(&qso.local_id, &logid).await {
                     Ok(true) => counters.remote_deletes_pushed += 1,
                     Ok(false) => counters.errors.push(format!(
                         "Remote delete cleared for {} could not be applied because the local QSO kept changing.",
                         qso.worked_callsign
                     )),
-                    Err(err) => counters.errors.push(format!(
-                        "Remote delete cleared for {} failed locally: {err}",
+                    Err(_) => counters.errors.push(format!(
+                        "QRZ deletion for {} could not be confirmed locally. Retry sync.",
                         qso.worked_callsign
                     )),
                 }
             }
-            Err(err) => {
-                eprintln!(
-                    "[sync] Remote delete failed for logid {logid} ({}): {err}",
-                    qso.worked_callsign
-                );
+            Err(_) => {
                 counters.errors.push(format!(
-                    "Remote delete failed for {}: {err}",
+                    "QRZ deletion for {} is unconfirmed. Retry sync before restoring.",
                     qso.worked_callsign
                 ));
             }
         }
     }
-}
-
-async fn complete_remote_delete(
-    store: &dyn LogbookStore,
-    deleted_snapshot: &QsoRecord,
-) -> Result<bool, qsoripper_core::storage::StorageError> {
-    for _ in 0..3 {
-        let Some(current) = store.get_qso(&deleted_snapshot.local_id).await? else {
-            return Ok(false);
-        };
-        if current.qrz_logid != deleted_snapshot.qrz_logid {
-            return Ok(true);
-        }
-
-        let mut cleared = current.clone();
-        cleared.qrz_logid = None;
-        cleared.pending_remote_delete = false;
-        if cleared.deleted_at.is_none() {
-            cleared.sync_status = SyncStatus::LocalOnly as i32;
-        }
-        if store.update_qso_if_unchanged(&current, &cleared).await? {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,19 +1205,13 @@ async fn merge_with_local(
                 .map(String::from)
                 .or_else(|| local.qrz_logid.clone());
 
-            match store.update_qso_if_unchanged(local, &updated).await {
+            match store
+                .update_qso_if_unchanged_and_no_qrz_claim(local, &updated)
+                .await
+            {
                 Ok(true) => counters.downloaded += 1,
-                Ok(false) => {}
-                Err(err) => {
-                    eprintln!(
-                        "[sync] Failed to update QSO {} from remote: {err}",
-                        local.local_id
-                    );
-                    counters.errors.push(format!(
-                        "Update failed for {}: {err}",
-                        local.worked_callsign
-                    ));
-                }
+                Ok(false) => report_skipped_remote_merge(counters, local),
+                Err(_) => report_remote_merge_error(counters, local),
             }
         }
         Ok(SyncStatus::LocalOnly) => {
@@ -1135,18 +1224,13 @@ async fn merge_with_local(
             if let Some(logid) = remote_logid {
                 linked.qrz_logid = Some(logid.to_string());
             }
-            match store.update_qso_if_unchanged(local, &linked).await {
+            match store
+                .update_qso_if_unchanged_and_no_qrz_claim(local, &linked)
+                .await
+            {
                 Ok(true) => counters.downloaded += 1,
-                Ok(false) => {}
-                Err(err) => {
-                    eprintln!(
-                        "[sync] Failed to link local-only QSO {} to remote: {err}",
-                        local.local_id
-                    );
-                    counters
-                        .errors
-                        .push(format!("Link failed for {}: {err}", local.worked_callsign));
-                }
+                Ok(false) => report_skipped_remote_merge(counters, local),
+                Err(_) => report_remote_merge_error(counters, local),
             }
         }
         Ok(SyncStatus::Modified) => {
@@ -1158,6 +1242,20 @@ async fn merge_with_local(
     }
 }
 
+fn report_skipped_remote_merge(counters: &mut SyncCounters, local: &QsoRecord) {
+    counters.errors.push(format!(
+        "QRZ download for {} was skipped because the QSO changed or has an unresolved upload.",
+        local.worked_callsign
+    ));
+}
+
+fn report_remote_merge_error(counters: &mut SyncCounters, local: &QsoRecord) {
+    counters.errors.push(format!(
+        "QRZ download for {} could not be applied.",
+        local.worked_callsign
+    ));
+}
+
 fn fill_missing_remote_enrichment(target: &mut QsoRecord, remote: &QsoRecord) {
     copy_string_if_missing(
         &mut target.worked_operator_callsign,
@@ -1167,7 +1265,19 @@ fn fill_missing_remote_enrichment(target: &mut QsoRecord, remote: &QsoRecord) {
         &mut target.worked_operator_name,
         remote.worked_operator_name.as_deref(),
     );
+    let missing_grid = target
+        .worked_grid
+        .as_deref()
+        .is_none_or(|value| value.trim().is_empty());
     copy_string_if_missing(&mut target.worked_grid, remote.worked_grid.as_deref());
+    if missing_grid
+        && target
+            .worked_grid
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        target.worked_grid_unverified = remote.worked_grid_unverified;
+    }
     copy_string_if_missing(&mut target.worked_country, remote.worked_country.as_deref());
     copy_u32_if_missing(&mut target.worked_dxcc, remote.worked_dxcc);
     copy_string_if_missing(&mut target.worked_state, remote.worked_state.as_deref());
@@ -1258,19 +1368,13 @@ async fn resolve_modified_conflict(
                 updated.local_id.clone_from(&local.local_id);
                 updated.sync_status = SyncStatus::Synced as i32;
                 updated.qrz_logid = extract_qrz_logid(remote).or_else(|| local.qrz_logid.clone());
-                match store.update_qso_if_unchanged(local, &updated).await {
+                match store
+                    .update_qso_if_unchanged_and_no_qrz_claim(local, &updated)
+                    .await
+                {
                     Ok(true) => counters.downloaded += 1,
-                    Ok(false) => {}
-                    Err(err) => {
-                        eprintln!(
-                            "[sync] Failed to overwrite QSO {} with newer remote: {err}",
-                            local.local_id
-                        );
-                        counters.errors.push(format!(
-                            "Overwrite failed for {}: {err}",
-                            local.worked_callsign,
-                        ));
-                    }
+                    Ok(false) => report_skipped_remote_merge(counters, local),
+                    Err(_) => report_remote_merge_error(counters, local),
                 }
             } else {
                 // Local is newer — keep MODIFIED; upload phase will push it.
@@ -1283,19 +1387,13 @@ async fn resolve_modified_conflict(
         ConflictPolicy::Unspecified | ConflictPolicy::FlagForReview => {
             let mut conflicted = local.clone();
             conflicted.sync_status = SyncStatus::Conflict as i32;
-            match store.update_qso_if_unchanged(local, &conflicted).await {
+            match store
+                .update_qso_if_unchanged_and_no_qrz_claim(local, &conflicted)
+                .await
+            {
                 Ok(true) => counters.conflicts += 1,
-                Ok(false) => {}
-                Err(err) => {
-                    eprintln!(
-                        "[sync] Failed to mark QSO {} as conflict: {err}",
-                        local.local_id
-                    );
-                    counters.errors.push(format!(
-                        "Conflict mark failed for {}: {err}",
-                        local.worked_callsign
-                    ));
-                }
+                Ok(false) => report_skipped_remote_merge(counters, local),
+                Err(_) => report_remote_merge_error(counters, local),
             }
         }
     }
@@ -1305,6 +1403,9 @@ fn merge_remote_authoritative(local: &QsoRecord, remote: &QsoRecord) -> QsoRecor
     let mut merged = local.clone();
     if merged.merge(remote.encode_to_vec().as_slice()).is_err() {
         return local.clone();
+    }
+    if remote.worked_grid.is_some() {
+        merged.worked_grid_unverified = remote.worked_grid_unverified;
     }
     merged.created_at.clone_from(&local.created_at);
     merged.updated_at.clone_from(&local.updated_at);
@@ -1483,9 +1584,150 @@ mod tests {
         QrzLogbookApi,
     };
 
+    #[test]
+    fn imported_grid_verification_follows_the_grid_during_sync() {
+        let local = QsoRecord {
+            worked_grid: Some("CN87".into()),
+            worked_grid_unverified: true,
+            ..Default::default()
+        };
+        let remote = QsoRecord {
+            worked_grid: Some("FN31".into()),
+            worked_grid_unverified: false,
+            ..Default::default()
+        };
+        let merged = super::merge_remote_authoritative(&local, &remote);
+        assert_eq!(merged.worked_grid.as_deref(), Some("FN31"));
+        assert!(!merged.worked_grid_unverified);
+
+        let mut filled = QsoRecord::default();
+        let unverified = QsoRecord {
+            worked_grid: Some("CN87".into()),
+            worked_grid_unverified: true,
+            ..Default::default()
+        };
+        super::fill_missing_remote_enrichment(&mut filled, &unverified);
+        assert_eq!(filled.worked_grid.as_deref(), Some("CN87"));
+        assert!(filled.worked_grid_unverified);
+        super::fill_missing_remote_enrichment(&mut filled, &remote);
+        assert_eq!(filled.worked_grid.as_deref(), Some("CN87"));
+        assert!(filled.worked_grid_unverified);
+    }
+
+    #[tokio::test]
+    async fn purge_with_unresolved_upload_does_not_call_remote_delete() {
+        let store = MemoryStorage::new();
+        let mut qso = make_qso("W1AW", "K7TST", Band::Band20m, Mode::Cw, 1_700_000_000);
+        qso.qrz_logid = Some("12345".into());
+        qso.sync_status = SyncStatus::Modified as i32;
+        store.insert_qso(&qso).await.unwrap();
+        store
+            .begin_upload_claim(
+                &qso.local_id,
+                qsoripper_core::storage::CreateSyncProvider::Qrz,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .soft_delete_qso(&qso.local_id, 1_700_000_500_000, true)
+            .await
+            .unwrap();
+        let api = MockQrzApi::new(Ok(Vec::new()), Vec::new());
+        let error = purge_deleted_qsos(Some(&api), &store, &[qso.local_id.clone()], None, true)
+            .await
+            .err()
+            .expect("unresolved upload blocks purge");
+        assert!(error.to_string().contains("Resolve"));
+        assert!(api.delete_calls.lock().unwrap().is_empty());
+        assert!(store.get_qso(&qso.local_id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_known_qrz_id_is_not_sent_to_provider() {
+        for store in [
+            Box::new(MemoryStorage::new()) as Box<dyn LogbookStore>,
+            Box::new(
+                qsoripper_storage_sqlite::SqliteStorageBuilder::new()
+                    .in_memory()
+                    .build()
+                    .unwrap(),
+            ),
+        ] {
+            let mut existing = make_qso("K7TST", "K7OLD", Band::Band20m, Mode::Cw, 1_700_000_000);
+            existing
+                .extra_fields
+                .insert("APP_QRZ_LOGID".into(), "12345".into());
+            store.insert_qso(&existing).await.unwrap();
+            store
+                .soft_delete_qso(&existing.local_id, 1_700_000_500_000, false)
+                .await
+                .unwrap();
+            let mut candidate = make_qso("K7TST", "K7NEW", Band::Band20m, Mode::Cw, 1_700_000_001);
+            candidate.qrz_logid = Some("12345".into());
+            candidate.sync_status = SyncStatus::Modified as i32;
+            store.insert_qso(&candidate).await.unwrap();
+            let api = MockQrzApi::new(Ok(Vec::new()), Vec::new());
+
+            let error = sync_single_qso(&api, store.as_ref(), &candidate, None)
+                .await
+                .expect_err("ambiguous QRZ ID must fail closed");
+            assert!(error.contains("linked to another QSO"));
+            assert!(api.upload_calls.lock().unwrap().is_empty());
+            assert!(api.replace_calls.lock().unwrap().is_empty());
+            assert!(store.list_upload_claims().await.unwrap().is_empty());
+            assert_eq!(
+                store
+                    .get_qso(&candidate.local_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .qrz_logid
+                    .as_deref(),
+                Some("12345")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_qrz_id_is_not_sent_to_provider() {
+        for store in [
+            Box::new(MemoryStorage::new()) as Box<dyn LogbookStore>,
+            Box::new(
+                qsoripper_storage_sqlite::SqliteStorageBuilder::new()
+                    .in_memory()
+                    .build()
+                    .unwrap(),
+            ),
+        ] {
+            for id in [
+                " \t".to_string(),
+                "1,REPLACE".into(),
+                "1:2".into(),
+                "é".into(),
+                "x".repeat(257),
+            ] {
+                let mut qso = make_qso("K7TST", "K7BLANK", Band::Band20m, Mode::Cw, 1_700_000_000);
+                qso.qrz_logid = Some(id);
+                qso.sync_status = SyncStatus::Modified as i32;
+                store.insert_qso(&qso).await.unwrap();
+                let api = MockQrzApi::new(Ok(Vec::new()), Vec::new());
+                let error = sync_single_qso(&api, store.as_ref(), &qso, None)
+                    .await
+                    .expect_err("invalid QRZ ID must fail closed");
+                assert!(error.contains("record ID is"));
+                assert!(api.upload_calls.lock().unwrap().is_empty());
+                assert!(api.replace_calls.lock().unwrap().is_empty());
+                assert!(store.list_upload_claims().await.unwrap().is_empty());
+            }
+        }
+    }
+
     struct EditAfterReadStorage {
         inner: MemoryStorage,
         injected: Mutex<bool>,
+        purge_interleave: Mutex<Option<bool>>,
     }
 
     impl EditAfterReadStorage {
@@ -1493,12 +1735,90 @@ mod tests {
             Self {
                 inner: MemoryStorage::new(),
                 injected: Mutex::new(false),
+                purge_interleave: Mutex::new(None),
             }
         }
     }
 
     #[tonic::async_trait]
     impl LogbookStore for EditAfterReadStorage {
+        async fn try_upload_lease(
+            &self,
+            id: &str,
+            provider: qsoripper_core::storage::CreateSyncProvider,
+        ) -> Result<Option<Box<dyn Send>>, qsoripper_core::storage::StorageError> {
+            let interleave = self.purge_interleave.lock().unwrap().take();
+            if let Some(restore_first) = interleave {
+                if restore_first {
+                    self.inner.restore_qso(id).await?;
+                }
+                self.inner
+                    .soft_delete_qso(id, 1_700_000_900_000, true)
+                    .await?;
+            }
+            self.inner.try_upload_lease(id, provider).await
+        }
+
+        async fn list_upload_claims(
+            &self,
+        ) -> Result<Vec<qsoripper_core::storage::UploadClaim>, qsoripper_core::storage::StorageError>
+        {
+            self.inner.list_upload_claims().await
+        }
+
+        async fn purge_deleted_qso_if_unchanged(
+            &self,
+            expected: &QsoRecord,
+        ) -> Result<bool, qsoripper_core::storage::StorageError> {
+            self.inner.purge_deleted_qso_if_unchanged(expected).await
+        }
+
+        async fn begin_upload_claim(
+            &self,
+            id: &str,
+            provider: qsoripper_core::storage::CreateSyncProvider,
+            operation: Option<&str>,
+        ) -> Result<
+            Option<qsoripper_core::storage::UploadClaim>,
+            qsoripper_core::storage::StorageError,
+        > {
+            self.inner.begin_upload_claim(id, provider, operation).await
+        }
+
+        async fn complete_upload_claim(
+            &self,
+            claim: &qsoripper_core::storage::UploadClaim,
+            completion: qsoripper_core::storage::UploadCompletion,
+            audit: Option<i32>,
+        ) -> Result<bool, qsoripper_core::storage::StorageError> {
+            let should_inject = {
+                let mut injected = self.injected.lock().unwrap();
+                if *injected {
+                    false
+                } else {
+                    *injected = true;
+                    true
+                }
+            };
+            if should_inject {
+                if let Some(mut edited) = self.inner.get_qso(&claim.attempted_qso.local_id).await? {
+                    edited.notes = Some("operator edit after QRZ readback".into());
+                    edited.updated_at = Some(Timestamp {
+                        seconds: edited
+                            .updated_at
+                            .as_ref()
+                            .map_or(1, |stamp| stamp.seconds + 1),
+                        nanos: 0,
+                    });
+                    edited.sync_status = SyncStatus::Modified as i32;
+                    self.inner.update_qso(&edited).await?;
+                }
+            }
+            self.inner
+                .complete_upload_claim(claim, completion, audit)
+                .await
+        }
+
         async fn insert_qso(
             &self,
             qso: &QsoRecord,
@@ -1553,31 +1873,7 @@ mod tests {
             &self,
             local_id: &str,
         ) -> Result<Option<QsoRecord>, qsoripper_core::storage::StorageError> {
-            let record = self.inner.get_qso(local_id).await?;
-            let should_inject = {
-                let mut injected = self.injected.lock().unwrap();
-                if *injected {
-                    false
-                } else {
-                    *injected = true;
-                    true
-                }
-            };
-            if should_inject {
-                if let Some(mut edited) = record.clone() {
-                    edited.notes = Some("operator edit after QRZ readback".into());
-                    edited.updated_at = Some(Timestamp {
-                        seconds: edited
-                            .updated_at
-                            .as_ref()
-                            .map_or(1, |stamp| stamp.seconds + 1),
-                        nanos: 0,
-                    });
-                    edited.sync_status = SyncStatus::Modified as i32;
-                    self.inner.update_qso(&edited).await?;
-                }
-            }
-            Ok(record)
+            self.inner.get_qso(local_id).await
         }
 
         async fn list_qsos(
@@ -1630,15 +1926,15 @@ mod tests {
         fetch_calls: Mutex<Vec<Option<String>>>,
         upload_results: Mutex<Vec<Result<QrzUploadResult, QrzLogbookError>>>,
         upload_calls: Mutex<Vec<(QsoRecord, Option<String>)>>,
-        upload_replace_results: Mutex<Vec<Result<QrzUploadResult, QrzLogbookError>>>,
-        upload_replace_calls: Mutex<Vec<(QsoRecord, Option<String>)>>,
         replace_calls: Mutex<Vec<(String, String)>>, // (logid, local_id)
         replace_results: Mutex<Vec<Result<QrzUploadResult, QrzLogbookError>>>,
         status_result: Mutex<Option<Result<QrzLogbookStatus, QrzLogbookError>>>,
         delete_calls: Mutex<Vec<String>>,
         delete_results: Mutex<Vec<Result<(), QrzLogbookError>>>,
         fetch_edit: Mutex<Option<(Arc<MemoryStorage>, String)>>,
+        fetch_claim: Mutex<Option<(Arc<MemoryStorage>, String)>>,
         delete_restore: Mutex<Option<(Arc<MemoryStorage>, String)>>,
+        delete_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     }
 
     impl MockQrzApi {
@@ -1651,8 +1947,6 @@ mod tests {
                 fetch_calls: Mutex::new(Vec::new()),
                 upload_results: Mutex::new(uploads),
                 upload_calls: Mutex::new(Vec::new()),
-                upload_replace_results: Mutex::new(Vec::new()),
-                upload_replace_calls: Mutex::new(Vec::new()),
                 replace_calls: Mutex::new(Vec::new()),
                 replace_results: Mutex::new(Vec::new()),
                 status_result: Mutex::new(Some(Ok(QrzLogbookStatus {
@@ -1662,7 +1956,9 @@ mod tests {
                 delete_calls: Mutex::new(Vec::new()),
                 delete_results: Mutex::new(Vec::new()),
                 fetch_edit: Mutex::new(None),
+                fetch_claim: Mutex::new(None),
                 delete_restore: Mutex::new(None),
+                delete_pause: Mutex::new(None),
             }
         }
 
@@ -1678,6 +1974,11 @@ mod tests {
 
         fn with_fetch_edit(self, store: Arc<MemoryStorage>, local_id: String) -> Self {
             *self.fetch_edit.lock().unwrap() = Some((store, local_id));
+            self
+        }
+
+        fn with_fetch_claim(self, store: Arc<MemoryStorage>, local_id: String) -> Self {
+            *self.fetch_claim.lock().unwrap() = Some((store, local_id));
             self
         }
 
@@ -1715,6 +2016,19 @@ mod tests {
                 }
             }
 
+            let fetch_claim = self.fetch_claim.lock().unwrap().take();
+            if let Some((store, local_id)) = fetch_claim {
+                store
+                    .begin_upload_claim(
+                        &local_id,
+                        qsoripper_core::storage::CreateSyncProvider::Qrz,
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .expect("claim created during remote fetch");
+            }
+
             let mut fetch_results = self.fetch_results.lock().unwrap();
             if fetch_results.is_empty() {
                 Ok(Vec::new())
@@ -1737,26 +2051,6 @@ mod tests {
                 Err(QrzLogbookError::ApiError(
                     "no more mock upload results".into(),
                 ))
-            } else {
-                results.remove(0)
-            }
-        }
-
-        async fn upload_qso_with_replace(
-            &self,
-            qso: &QsoRecord,
-            book_owner: Option<&str>,
-        ) -> Result<QrzUploadResult, QrzLogbookError> {
-            self.upload_replace_calls
-                .lock()
-                .unwrap()
-                .push((qso.clone(), book_owner.map(str::to_owned)));
-            let mut results = self.upload_replace_results.lock().unwrap();
-            if results.is_empty() {
-                // Default: succeed with a synthetic logid.
-                Ok(QrzUploadResult {
-                    logid: "REPLACE_LOGID".into(),
-                })
             } else {
                 results.remove(0)
             }
@@ -1800,7 +2094,12 @@ mod tests {
             self.delete_calls.lock().unwrap().push(logid.to_string());
             let delete_restore = self.delete_restore.lock().unwrap().take();
             if let Some((store, local_id)) = delete_restore {
-                store.restore_qso(&local_id).await.unwrap();
+                assert!(store.restore_qso(&local_id).await.is_err());
+            }
+            let pause = self.delete_pause.lock().unwrap().take();
+            if let Some((started, release)) = pause {
+                started.notify_one();
+                release.notified().await;
             }
             let mut results = self.delete_results.lock().unwrap();
             if results.is_empty() {
@@ -1824,16 +2123,6 @@ mod tests {
         }
 
         async fn upload_qso(
-            &self,
-            _qso: &QsoRecord,
-            _book_owner: Option<&str>,
-        ) -> Result<QrzUploadResult, QrzLogbookError> {
-            Ok(QrzUploadResult {
-                logid: "ignored".into(),
-            })
-        }
-
-        async fn upload_qso_with_replace(
             &self,
             _qso: &QsoRecord,
             _book_owner: Option<&str>,
@@ -2031,7 +2320,6 @@ mod tests {
         );
 
         let outcome = sync_single_qso(&api, &store, &q, None).await.expect("ok");
-        assert!(!outcome.was_duplicate_replace);
         assert_eq!(outcome.qso.qrz_logid.as_deref(), Some("QRZ-NEW"));
         assert_eq!(outcome.qso.sync_status, SyncStatus::Synced as i32);
 
@@ -2056,7 +2344,6 @@ mod tests {
         let api = MockQrzApi::new(Ok(vec![]), vec![]);
 
         let outcome = sync_single_qso(&api, &store, &q, None).await.expect("ok");
-        assert!(!outcome.was_duplicate_replace);
         assert_eq!(outcome.qso.qrz_logid.as_deref(), Some("QRZ-EXISTING"));
         assert_eq!(outcome.qso.sync_status, SyncStatus::Synced as i32);
 
@@ -2297,12 +2584,60 @@ mod tests {
             .await
             .expect_err("deleted current row should skip upload");
 
-        assert!(err.contains("deleted"), "{err}");
+        assert!(err.contains("eligible"), "{err}");
         assert!(api.upload_calls.lock().unwrap().is_empty());
         let stored = store.get_qso(&imported.local_id).await.unwrap().unwrap();
         assert!(stored.deleted_at.is_some());
         assert_eq!(stored.qrz_logid, None);
         assert!(!stored.pending_remote_delete);
+    }
+
+    #[tokio::test]
+    async fn bulk_upload_skips_unresolved_qrz_create_but_not_lotw_create() {
+        use qsoripper_core::proto::qsoripper::services::LogQsoOnceSyncState;
+        use qsoripper_core::storage::CreateOperation;
+        let store = MemoryStorage::new();
+        let logbook_id = store.logbook_identity().await.unwrap();
+        for (worked, qrz, lotw) in [
+            (
+                "K7PEND",
+                LogQsoOnceSyncState::Pending,
+                LogQsoOnceSyncState::NotRequested,
+            ),
+            (
+                "K7UNKN",
+                LogQsoOnceSyncState::Unknown,
+                LogQsoOnceSyncState::NotRequested,
+            ),
+            (
+                "K7LOTW",
+                LogQsoOnceSyncState::NotRequested,
+                LogQsoOnceSyncState::Unknown,
+            ),
+        ] {
+            let qso = make_qso("W1AW", worked, Band::Band20m, Mode::Cw, 1_700_000_000);
+            let operation = CreateOperation {
+                operation_id: worked.to_string(),
+                request_digest: vec![1],
+                local_id: qso.local_id.clone(),
+                qrz_sync_state: qrz as i32,
+                lotw_sync_state: lotw as i32,
+                qrz_logid: None,
+            };
+            store
+                .create_qso_once(&logbook_id, &operation, &qso)
+                .await
+                .unwrap();
+        }
+        let api = MockQrzApi::new(Ok(vec![]), vec![Ok(QrzUploadResult { logid: "id".into() })]);
+        let (tx, rx) = mpsc::channel(16);
+        execute_sync(&api, &store, true, ConflictPolicy::LastWriteWins, &tx).await;
+        drop(tx);
+        let result = collect_final(rx).await;
+        assert_eq!(result.uploaded_records, 1);
+        let calls = api.upload_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0.worked_callsign, "K7LOTW");
     }
 
     #[tokio::test]
@@ -3747,7 +4082,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn push_pending_remote_deletes_preserves_concurrent_restore() {
+    async fn push_pending_remote_deletes_blocks_concurrent_restore() {
         let store = Arc::new(MemoryStorage::new());
         let mut local = make_qso("W1AW", "JA1ZZZ", Band::Band40m, Mode::Cw, 1_700_000_000);
         local.sync_status = SyncStatus::Synced as i32;
@@ -3778,10 +4113,171 @@ mod tests {
             .await
             .unwrap()
             .expect("saved QSO");
-        assert!(saved.deleted_at.is_none());
+        assert!(saved.deleted_at.is_some());
         assert!(!saved.pending_remote_delete);
         assert!(saved.qrz_logid.as_deref().is_none_or(str::is_empty));
-        assert_eq!(saved.sync_status, SyncStatus::LocalOnly as i32);
+        let restored = qsoripper_core::application::logbook::LogbookEngine::new(store.clone())
+            .restore_qso(&local.local_id)
+            .await
+            .unwrap();
+        assert!(restored.deleted_at.is_none());
+        assert_eq!(restored.sync_status, SyncStatus::LocalOnly as i32);
+    }
+
+    #[tokio::test]
+    async fn purge_preserves_pending_delete_without_remote_id() {
+        for store in [
+            Box::new(MemoryStorage::new()) as Box<dyn LogbookStore>,
+            Box::new(
+                qsoripper_storage_sqlite::SqliteStorageBuilder::new()
+                    .in_memory()
+                    .build()
+                    .unwrap(),
+            ),
+        ] {
+            let mut qso = make_qso("W1AW", "K7TST", Band::Band20m, Mode::Cw, 1_700_000_000);
+            qso.deleted_at = Some(Timestamp {
+                seconds: 1_700_000_500,
+                nanos: 0,
+            });
+            qso.pending_remote_delete = true;
+            store.insert_qso(&qso).await.unwrap();
+            let api = MockQrzApi::new(Ok(vec![]), vec![]);
+            let outcome = purge_deleted_qsos(Some(&api), store.as_ref(), &[], None, true)
+                .await
+                .unwrap();
+            assert_eq!(outcome.purged_count, 0);
+            assert_eq!(outcome.remote_deletes_failed, 1);
+            assert!(api.delete_calls.lock().unwrap().is_empty());
+            assert!(store.get_qso(&qso.local_id).await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_skips_tombstones_changed_after_listing() {
+        for restore_first in [false, true] {
+            let store = EditAfterReadStorage::new();
+            let mut qso = make_qso("W1AW", "K7TST", Band::Band20m, Mode::Cw, 1_700_000_000);
+            qso.qrz_logid = Some("12345".into());
+            store.insert_qso(&qso).await.unwrap();
+            store
+                .soft_delete_qso(&qso.local_id, 1_700_000_500_000, false)
+                .await
+                .unwrap();
+            *store.purge_interleave.lock().unwrap() = Some(restore_first);
+            let api = MockQrzApi::new(Ok(vec![]), vec![]);
+            let outcome = purge_deleted_qsos(Some(&api), &store, &[], None, true)
+                .await
+                .unwrap();
+            assert_eq!(outcome.purged_count, 0);
+            assert!(api.delete_calls.lock().unwrap().is_empty());
+            let saved = store.get_qso(&qso.local_id).await.unwrap().unwrap();
+            assert!(saved.pending_remote_delete);
+            assert!(saved.deleted_at.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn paused_remote_delete_blocks_restore_and_preserves_uncertainty() {
+        use qsoripper_core::storage::EngineStorage;
+        for sqlite in [false, true] {
+            for purge in [false, true] {
+                for fail in [false, true] {
+                    let store: Arc<dyn EngineStorage> = if sqlite {
+                        Arc::new(
+                            qsoripper_storage_sqlite::SqliteStorageBuilder::new()
+                                .in_memory()
+                                .build()
+                                .unwrap(),
+                        )
+                    } else {
+                        Arc::new(MemoryStorage::new())
+                    };
+                    let mut qso = make_qso("W1AW", "K7TST", Band::Band20m, Mode::Cw, 1_700_000_000);
+                    qso.qrz_logid = Some("12345".into());
+                    qso.notes = Some("operator notes".into());
+                    qso.sync_status = SyncStatus::Synced as i32;
+                    store.logbook().insert_qso(&qso).await.unwrap();
+                    store
+                        .logbook()
+                        .soft_delete_qso(&qso.local_id, 1_700_000_500_000, true)
+                        .await
+                        .unwrap();
+                    let api = Arc::new(MockQrzApi::new(Ok(vec![]), vec![]));
+                    let started = Arc::new(tokio::sync::Notify::new());
+                    let release = Arc::new(tokio::sync::Notify::new());
+                    *api.delete_pause.lock().unwrap() = Some((started.clone(), release.clone()));
+                    if fail {
+                        api.delete_results
+                            .lock()
+                            .unwrap()
+                            .push(Err(QrzLogbookError::ApiError("unconfirmed".into())));
+                    }
+                    let store_task = store.clone();
+                    let api_task = api.clone();
+                    let task = tokio::spawn(async move {
+                        if purge {
+                            let _ = purge_deleted_qsos(
+                                Some(api_task.as_ref()),
+                                store_task.logbook(),
+                                &[],
+                                None,
+                                true,
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            let (tx, _rx) = mpsc::channel(16);
+                            super::push_pending_remote_deletes(
+                                api_task.as_ref(),
+                                store_task.logbook(),
+                                &tx,
+                                &mut super::SyncCounters::new(),
+                            )
+                            .await;
+                        }
+                    });
+                    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+                        .await
+                        .unwrap();
+                    let engine =
+                        qsoripper_core::application::logbook::LogbookEngine::new(store.clone());
+                    assert!(engine.restore_qso(&qso.local_id).await.is_err());
+                    assert!(store.logbook().update_qso(&qso).await.is_err());
+                    release.notify_one();
+                    task.await.unwrap();
+                    if fail {
+                        assert!(store
+                            .logbook()
+                            .has_unresolved_qrz_delete(&qso.local_id)
+                            .await
+                            .unwrap());
+                        assert!(engine.restore_qso(&qso.local_id).await.is_err());
+                        let (tx, _rx) = mpsc::channel(16);
+                        super::push_pending_remote_deletes(
+                            api.as_ref(),
+                            store.logbook(),
+                            &tx,
+                            &mut super::SyncCounters::new(),
+                        )
+                        .await;
+                    }
+                    if purge && !fail {
+                        assert!(store
+                            .logbook()
+                            .get_qso(&qso.local_id)
+                            .await
+                            .unwrap()
+                            .is_none());
+                    } else {
+                        let restored = engine.restore_qso(&qso.local_id).await.unwrap();
+                        assert_eq!(restored.notes.as_deref(), Some("operator notes"));
+                        assert_eq!(restored.sync_status, SyncStatus::LocalOnly as i32);
+                        assert!(restored.qrz_logid.is_none());
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3839,12 +4335,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplicate_insert_retries_with_replace_and_syncs() {
-        // Scenario: a local QSO has sync_status = LocalOnly and no qrz_logid,
-        // but the same QSO already exists on QRZ (uploaded via web UI). The
-        // plain INSERT fails with "duplicate". The sync should automatically
-        // retry with OPTION=REPLACE, adopt the returned LOGID, and mark the
-        // QSO as Synced.
+    async fn duplicate_insert_waits_for_operator_review() {
         let store = MemoryStorage::new();
 
         let local = make_qso("W1AW", "AK7S", Band::Band20m, Mode::Ft8, 1_700_000_000);
@@ -3852,47 +4343,140 @@ mod tests {
         assert_eq!(local.sync_status, SyncStatus::LocalOnly as i32);
         store.insert_qso(&local).await.unwrap();
 
-        // INSERT returns duplicate error, then REPLACE retry should succeed.
         let api = MockQrzApi::new(
             Ok(vec![]),
             vec![Err(QrzLogbookError::ApiError(
-                "Unable to add QSO to database: duplicate".into(),
+                "duplicate sensitive-provider-detail".into(),
             ))],
         );
-        // Pre-load the upload_replace_results with a success.
-        api.upload_replace_results
-            .lock()
-            .unwrap()
-            .push(Ok(QrzUploadResult {
-                logid: "QRZ_ADOPTED_123".into(),
-            }));
 
         let (tx, rx) = mpsc::channel(16);
         execute_sync(&api, &store, false, ConflictPolicy::LastWriteWins, &tx).await;
         drop(tx);
         let final_msg = collect_final(rx).await;
 
-        // Should have no errors — the duplicate was handled gracefully.
-        assert!(
-            final_msg.error.is_none(),
-            "expected no sync error but got: {:?}",
-            final_msg.error
-        );
-        assert_eq!(final_msg.uploaded_records, 1);
-        assert_eq!(final_msg.duplicate_replaces, 1);
-
-        // Verify upload_qso_with_replace was called.
-        {
-            let replace_calls = api.upload_replace_calls.lock().unwrap();
-            assert_eq!(replace_calls.len(), 1, "expected one REPLACE retry call");
-            assert_eq!(replace_calls[0].0.worked_callsign, "AK7S");
-        }
-
-        // Verify the local QSO is now Synced with the adopted LOGID.
+        let error = final_msg.error.as_deref().expect("review is reported");
+        assert!(error.contains("QRZ reports a possible duplicate"));
+        assert!(error.contains("Check the remote log"));
+        assert!(!error.contains("sensitive-provider-detail"));
+        assert_eq!(final_msg.uploaded_records, 0);
+        assert_eq!(final_msg.duplicate_replaces, 0);
+        assert_eq!(api.upload_calls.lock().unwrap().len(), 1);
+        assert!(api.replace_calls.lock().unwrap().is_empty());
+        assert_eq!(store.list_upload_claims().await.unwrap().len(), 1);
         let qsos = store.list_qsos(&QsoListQuery::default()).await.unwrap();
         assert_eq!(qsos.len(), 1);
-        assert_eq!(qsos[0].sync_status, SyncStatus::Synced as i32);
-        assert_eq!(qsos[0].qrz_logid.as_deref(), Some("QRZ_ADOPTED_123"));
+        assert_eq!(qsos[0].sync_status, SyncStatus::LocalOnly as i32);
+        assert!(qsos[0].qrz_logid.is_none());
+
+        let (retry_tx, retry_rx) = mpsc::channel(16);
+        execute_sync(
+            &api,
+            &store,
+            false,
+            ConflictPolicy::LastWriteWins,
+            &retry_tx,
+        )
+        .await;
+        drop(retry_tx);
+        let retry = collect_final(retry_rx).await;
+        assert!(retry.error.is_some());
+        assert_eq!(api.upload_calls.lock().unwrap().len(), 1);
+        assert!(api.replace_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn qrz_download_does_not_link_an_unresolved_upload() {
+        for store in [
+            Box::new(MemoryStorage::new()) as Box<dyn LogbookStore>,
+            Box::new(
+                qsoripper_storage_sqlite::SqliteStorageBuilder::new()
+                    .in_memory()
+                    .build()
+                    .unwrap(),
+            ),
+        ] {
+            let local = make_qso("K7TST", "K7MATCH", Band::Band20m, Mode::Cw, 1_700_000_000);
+            store.insert_qso(&local).await.unwrap();
+            let claim = store
+                .begin_upload_claim(
+                    &local.local_id,
+                    qsoripper_core::storage::CreateSyncProvider::Qrz,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .complete_upload_claim(
+                    &claim,
+                    qsoripper_core::storage::UploadCompletion::Unknown,
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut remote = local.clone();
+            remote.local_id = "remote-only".into();
+            remote.qrz_logid = Some("12345".into());
+            remote.comment = Some("remote comment".into());
+            let api = MockQrzApi::new(Ok(vec![remote]), Vec::new());
+            let (tx, rx) = mpsc::channel(16);
+            execute_sync(
+                &api,
+                store.as_ref(),
+                true,
+                ConflictPolicy::LastWriteWins,
+                &tx,
+            )
+            .await;
+            drop(tx);
+            let response = collect_final(rx).await;
+            assert!(response
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unresolved upload"));
+            assert!(api.upload_calls.lock().unwrap().is_empty());
+            assert!(api.replace_calls.lock().unwrap().is_empty());
+            let saved = store.get_qso(&local.local_id).await.unwrap().unwrap();
+            assert_eq!(saved.sync_status, SyncStatus::LocalOnly as i32);
+            assert!(saved.qrz_logid.is_none());
+            assert!(saved.comment.is_none());
+            assert_eq!(store.list_upload_claims().await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn qrz_download_does_not_link_claim_created_during_fetch() {
+        let store = Arc::new(MemoryStorage::new());
+        let local = make_qso("K7TST", "K7RACE", Band::Band20m, Mode::Cw, 1_700_000_000);
+        store.insert_qso(&local).await.unwrap();
+        let mut remote = local.clone();
+        remote.local_id = "remote-race".into();
+        remote.qrz_logid = Some("12345".into());
+        let api = MockQrzApi::new(Ok(vec![remote]), Vec::new())
+            .with_fetch_claim(store.clone(), local.local_id.clone());
+        let (tx, rx) = mpsc::channel(16);
+        execute_sync(
+            &api,
+            store.as_ref(),
+            true,
+            ConflictPolicy::LastWriteWins,
+            &tx,
+        )
+        .await;
+        drop(tx);
+        let response = collect_final(rx).await;
+        assert!(response
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("unresolved upload"));
+        let saved = store.get_qso(&local.local_id).await.unwrap().unwrap();
+        assert!(saved.qrz_logid.is_none());
+        assert_eq!(saved.sync_status, SyncStatus::LocalOnly as i32);
+        assert_eq!(store.list_upload_claims().await.unwrap().len(), 1);
+        assert!(api.replace_calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3929,8 +4513,7 @@ mod tests {
         assert_eq!(final_msg.uploaded_records, 0);
         assert_eq!(final_msg.duplicate_replaces, 0);
 
-        // REPLACE retry must NOT have been called.
-        let replace_calls = api.upload_replace_calls.lock().unwrap();
+        let replace_calls = api.replace_calls.lock().unwrap();
         assert!(
             replace_calls.is_empty(),
             "REPLACE retry should not fire for non-duplicate errors"

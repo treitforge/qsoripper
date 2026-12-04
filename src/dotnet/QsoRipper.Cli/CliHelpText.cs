@@ -33,6 +33,8 @@ internal static class CliHelpText
               status                           Show sync status and QSO counts
               sync [--force]                   Sync with QRZ logbook (--force = full sync)
               sync-status                      Detailed sync status and scheduling info
+              upload-review-list               List uploads that need review (JSON)
+              upload-review-resolve [args]     Record a decision for an upload
               test-logbook [--api-key <key>]   Test QRZ logbook API key
               space-weather [--refresh]        Show current NOAA space weather snapshot
               contests active [filters]        Show active or upcoming contests
@@ -57,6 +59,17 @@ internal static class CliHelpText
     {
         return command switch
         {
+            "upload-review-list" => "List uploads that need review. Output is JSON.",
+            "upload-review-resolve" => """
+                Usage: upload-review-resolve <logbook-id> <local-id> <provider> <revision> <decision> [--logid-stdin]
+
+                Check the remote log before you record a decision.
+                Use qrz or lotw for the provider.
+                Use uploaded or not-uploaded for the decision.
+                A QRZ uploaded decision requires --logid-stdin.
+                Send QSU1, a newline, the UTF-8 byte count, a newline, then the ID bytes on standard input.
+                A decision does not start an upload.
+                """,
             "log" => """
                 Usage: log <callsign> [band] [mode] [options]
 

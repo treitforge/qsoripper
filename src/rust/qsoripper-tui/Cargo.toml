@@ -18,6 +18,10 @@ crossterm = "0.28"
 tonic = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 prost-types = { workspace = true }
+prost = { workspace = true }
+uuid = { workspace = true }
+tempfile = "3"
+unicode-width = "0.2"
 time = { workspace = true }
 anyhow = "1"
 

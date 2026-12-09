@@ -124,6 +124,42 @@ internal sealed class EngineGrpcService : IEngineClient, IDisposable
             cancellationToken: ct);
     }
 
+    public async Task<MergeQsoUpdateResponse> MergeQsoUpdateAsync(
+        QsoRecord baseQso,
+        QsoRecord qso,
+        bool syncToQrz = false,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(baseQso);
+        ArgumentNullException.ThrowIfNull(qso);
+        return await _logbookClient.MergeQsoUpdateAsync(
+            new MergeQsoUpdateRequest { BaseQso = baseQso, Qso = qso, SyncToQrz = syncToQrz },
+            cancellationToken: ct);
+    }
+
+    public async Task<MergeQsoUpdateResponse> ResolveQsoUpdateAsync(
+        QsoRecord baseQso,
+        QsoRecord qso,
+        QsoRecord currentQso,
+        IReadOnlyList<QsoMergeResolution> resolutions,
+        bool syncToQrz = false,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(baseQso);
+        ArgumentNullException.ThrowIfNull(qso);
+        ArgumentNullException.ThrowIfNull(currentQso);
+        ArgumentNullException.ThrowIfNull(resolutions);
+        var request = new MergeQsoUpdateRequest
+        {
+            BaseQso = baseQso,
+            Qso = qso,
+            ResolutionCurrent = currentQso,
+            SyncToQrz = syncToQrz,
+        };
+        request.Resolutions.AddRange(resolutions);
+        return await _logbookClient.MergeQsoUpdateAsync(request, cancellationToken: ct);
+    }
+
     public async Task<SyncWithQrzResponse> SyncWithQrzAsync(CancellationToken ct = default)
     {
         using var call = _logbookClient.SyncWithQrz(
@@ -144,6 +180,12 @@ internal sealed class EngineGrpcService : IEngineClient, IDisposable
         return await _logbookClient.GetSyncStatusAsync(
             new GetSyncStatusRequest(), cancellationToken: ct);
     }
+
+    public async Task<ListUnresolvedUploadsResponse> ListUnresolvedUploadsAsync(ListUnresolvedUploadsRequest request, CancellationToken ct = default) =>
+        await _logbookClient.ListUnresolvedUploadsAsync(request, cancellationToken: ct);
+
+    public async Task<ResolveUnresolvedUploadResponse> ResolveUnresolvedUploadAsync(ResolveUnresolvedUploadRequest request, CancellationToken ct = default) =>
+        await _logbookClient.ResolveUnresolvedUploadAsync(request, cancellationToken: ct);
 
     public async Task<LookupResponse> LookupCallsignAsync(string callsign, CancellationToken ct = default)
     {
@@ -194,6 +236,12 @@ internal sealed class EngineGrpcService : IEngineClient, IDisposable
 
         return await _logbookClient.PurgeDeletedQsosAsync(request, cancellationToken: ct);
     }
+
+    public async Task<GetLogbookIdentityResponse> GetLogbookIdentityAsync(CancellationToken ct = default) =>
+        await _logbookClient.GetLogbookIdentityAsync(new GetLogbookIdentityRequest(), cancellationToken: ct);
+
+    public async Task<LogQsoOnceResponse> LogQsoOnceAsync(LogQsoOnceRequest request, CancellationToken ct = default) =>
+        await _logbookClient.LogQsoOnceAsync(request, cancellationToken: ct);
 
     public async Task<LogQsoResponse> LogQsoAsync(
         QsoRecord qso,

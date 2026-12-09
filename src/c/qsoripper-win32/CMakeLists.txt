@@ -6,6 +6,10 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 add_executable(qsoripper-win32 WIN32
     src/main.c
+    src/upload_review.c
+    src/conflict_editor.c
+    src/extra_editor.c
+    src/extra_fields.c
     src/json_parser.c
     src/backend_ffi_gate.c
     resources/app.rc
@@ -105,9 +109,22 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(qsoripper-win32-extra-fields-tests tests/extra_fields_tests.c src/extra_fields.c)
+    target_include_directories(qsoripper-win32-extra-fields-tests PRIVATE src)
+    add_test(NAME win32-extra-fields-tests COMMAND qsoripper-win32-extra-fields-tests)
+    add_executable(qsoripper-win32-editor-dialog-tests tests/editor_dialog_tests.c
+        src/extra_fields.c src/extra_editor.c src/conflict_editor.c src/upload_review.c)
+    target_include_directories(qsoripper-win32-editor-dialog-tests PRIVATE src)
+    target_compile_definitions(qsoripper-win32-editor-dialog-tests PRIVATE UNICODE _UNICODE)
+    target_link_libraries(qsoripper-win32-editor-dialog-tests PRIVATE user32)
+    add_test(NAME win32-editor-dialog-tests COMMAND qsoripper-win32-editor-dialog-tests)
     add_executable(qsoripper-win32-cli-exitcode-regression
         tests/cli_exit_code_regression.c
         src/main.c
+        src/upload_review.c
+        src/conflict_editor.c
+        src/extra_editor.c
+        src/extra_fields.c
         src/json_parser.c
         src/backend_ffi_gate.c
     )
@@ -137,6 +154,10 @@ if(BUILD_TESTING)
     add_executable(qsoripper-win32-issue-regressions
         tests/win32_issue_regressions.c
         src/main.c
+        src/upload_review.c
+        src/conflict_editor.c
+        src/extra_editor.c
+        src/extra_fields.c
         src/json_parser.c
         src/backend_ffi_gate.c
     )
@@ -163,10 +184,14 @@ if(BUILD_TESTING)
     add_executable(qsoripper-win32-cli-fallback-integration
         tests/cli_fallback_integration.c
         src/main.c
+        src/upload_review.c
+        src/conflict_editor.c
+        src/extra_editor.c
+        src/extra_fields.c
         src/json_parser.c
         src/backend_ffi_gate.c
     )
-    target_include_directories(qsoripper-win32-cli-fallback-integration PRIVATE ${FFI_INCLUDE} ${WIN32_RES_DIR})
+    target_include_directories(qsoripper-win32-cli-fallback-integration PRIVATE ${FFI_INCLUDE} ${WIN32_RES_DIR} src)
     target_link_libraries(qsoripper-win32-cli-fallback-integration PRIVATE user32 gdi32 shell32 comctl32)
     target_compile_definitions(qsoripper-win32-cli-fallback-integration PRIVATE UNICODE _UNICODE QSORIPPER_WIN32_TESTING)
     if(MSVC)

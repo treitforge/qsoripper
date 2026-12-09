@@ -4,9 +4,11 @@
 #include <string.h>
 
 #include "json_parser.h"
+#include "extra_fields.h"
 
 void qsr_test_set_cli_path(const WCHAR *path);
 char *qsr_test_run_qr_command(const char *args);
+char *qsr_test_run_qr_command_input(const char *args, const unsigned char *bytes, size_t length);
 void qsr_test_cli_prepare_new_qso(void);
 int qsr_test_cli_set_field(const char *name, const char *value);
 int qsr_test_cli_build(char *cmd, size_t size, int is_update);
@@ -57,6 +59,14 @@ static char *run_cli(const char *args)
     int length = snprintf(command, sizeof(command), "--endpoint %s %s", endpoint, args);
     if (length < 0 || (size_t)length >= sizeof(command)) return NULL;
     return qsr_test_run_qr_command(command);
+}
+
+static char *run_cli_input(const char *args, const unsigned char *bytes, size_t length)
+{
+    char command[8192];
+    int count = snprintf(command, sizeof(command), "--endpoint %s %s", endpoint, args);
+    if (count < 0 || (size_t)count >= sizeof(command)) return NULL;
+    return qsr_test_run_qr_command_input(command, bytes, length);
 }
 
 static int value_equals(const char *object, const char *key, const char *expected)
@@ -157,6 +167,10 @@ static int round_trip(void)
     char command[4096];
     char *initial = NULL, *saved = NULL, *list = NULL, *row = NULL, *id = NULL;
     char *get = NULL, *edited = NULL, *updated = NULL, *qso = NULL, *deleted = NULL, *final = NULL;
+    char *base = NULL;
+    unsigned char *frame = NULL;
+    size_t frame_len = 0;
+    ExtraMap fields = {0};
     int result = 1;
 
     initial = run_cli("list --limit 2 --json");
@@ -182,10 +196,12 @@ static int round_trip(void)
     snprintf(command, sizeof(command), "get %s --json", id);
     get = run_cli(command);
     CHECK(get && qsr_test_cli_load_qso_json(get), "The fallback did not load the get response.");
+    base = json_get_object(get, "qso");
+    CHECK(base && extra_frame_encode(base, strlen(base), 0, &fields, &frame, &frame_len), "Cannot prepare the protected edit.");
     CHECK(qsr_test_cli_set_field("comment", ""), "Cannot clear the test comment.");
     CHECK(qsr_test_cli_set_field("callsign", "N1TST"), "Cannot change the test callsign.");
     CHECK(qsr_test_cli_build(command, sizeof(command), 1), "Cannot build the fallback update command.");
-    edited = run_cli(command);
+    edited = run_cli_input(command, frame, frame_len);
     CHECK(edited, "Fallback update command failed.");
 
     snprintf(command, sizeof(command), "get %s --json", id);
@@ -209,6 +225,7 @@ static int round_trip(void)
     result = 0;
 
 cleanup:
+    free(frame); free(base); extra_map_free(&fields);
     free(final); free(deleted); free(qso); free(updated); free(edited); free(get);
     free(id); free(row); free(list); free(saved); free(initial);
     return result;

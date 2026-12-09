@@ -65,7 +65,11 @@ internal static class FrequencyFormatter
             return false;
         }
 
-        if (parts[2].Length <= 2)
+        if (parts[2].Length == 1)
+        {
+            fractionalHz *= 100;
+        }
+        else if (parts[2].Length == 2)
         {
             fractionalHz *= 10;
         }

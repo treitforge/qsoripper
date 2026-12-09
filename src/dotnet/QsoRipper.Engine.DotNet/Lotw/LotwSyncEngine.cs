@@ -296,9 +296,13 @@ internal sealed class LotwClient : ILotwApi, IDisposable
     }
 }
 
-internal sealed class LotwSyncEngine(ILotwApi api, ILogbookStore store)
+internal sealed class LotwSyncEngine(
+    ILotwApi api,
+    ILogbookStore store,
+    QsoUploadLocks? sharedUploadLocks = null)
 {
     private const double MatchToleranceMinutes = 30;
+    private readonly QsoUploadLocks _uploadLocks = sharedUploadLocks ?? new();
 
     public async Task<LotwSyncResult> SyncAsync(
         bool fullSync,
@@ -317,26 +321,106 @@ internal sealed class LotwSyncEngine(ILotwApi api, ILogbookStore store)
 
         if (upload)
         {
-            var pending = localQsos.Where(IsUploadPending).Select(static qso => qso.Clone()).ToArray();
-            if (pending.Length > 0)
+            var candidates = localQsos.Where(IsUploadPending).OrderBy(static qso => qso.LocalId, StringComparer.Ordinal).ToArray();
+            var heldLocks = new List<SemaphoreSlim>(candidates.Length);
+            var guards = new List<IDisposable>(candidates.Length);
+            try
             {
-                try
+                foreach (var uploadLock in _uploadLocks.GetBatch(candidates.Select(static qso => qso.LocalId)))
                 {
-                    uploaded = await api.UploadQsosAsync(pending, cancellationToken).ConfigureAwait(false);
-                    processed += uploaded;
-                    foreach (var qso in pending)
+                    await uploadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    heldLocks.Add(uploadLock);
+                }
+                var claims = new List<UploadClaim>(candidates.Length);
+                var logbookIdentity = await store.GetLogbookIdentityAsync().ConfigureAwait(false);
+                var stripeStates = new Dictionary<byte, bool>();
+                foreach (var candidate in candidates)
+                {
+                    var stripe = UploadGuardStripe.Get(logbookIdentity, CreateSyncProvider.Lotw, candidate.LocalId);
+                    if (!stripeStates.TryGetValue(stripe, out var acquired))
                     {
-                        await PatchUploadAsync(qso, success: true).ConfigureAwait(false);
+                        var guard = await store.TryAcquireUploadGuardAsync(candidate.LocalId, CreateSyncProvider.Lotw).ConfigureAwait(false);
+                        acquired = guard is not null;
+                        stripeStates.Add(stripe, acquired);
+                        if (guard is not null)
+                        {
+                            guards.Add(guard);
+                        }
+                    }
+                    if (!acquired)
+                    {
+                        errors++;
+                        errorMessages.Add("A LoTW upload is already in progress.");
+                        continue;
+                    }
+                    var current = await store.GetQsoAsync(candidate.LocalId).ConfigureAwait(false);
+                    if (current is null || current.DeletedAt is not null || !IsUploadPending(current))
+                    {
+                        continue;
+                    }
+                    if (await store.HasUnresolvedCreateSyncAsync(current.LocalId, CreateSyncProvider.Lotw).ConfigureAwait(false))
+                    {
+                        errors++;
+                        const string unresolved = "Some LoTW uploads have an unknown result and need review.";
+                        if (!errorMessages.Contains(unresolved))
+                        {
+                            errorMessages.Add(unresolved);
+                        }
+                        continue;
+                    }
+                    var claim = await store.BeginUploadClaimAsync(current, CreateSyncProvider.Lotw, null).ConfigureAwait(false);
+                    if (claim is null)
+                    {
+                        errors++;
+                        errorMessages.Add("A LoTW upload needs review or is no longer eligible.");
+                        continue;
+                    }
+                    claims.Add(claim);
+                }
+                if (claims.Count > 0)
+                {
+                    var accepted = false;
+                    try
+                    {
+                        uploaded = await api.UploadQsosAsync(claims.Select(static claim => claim.AttemptedQso).ToArray(), cancellationToken).ConfigureAwait(false);
+                        if (uploaded != claims.Count)
+                        {
+                            throw new InvalidOperationException("LoTW did not confirm the complete upload batch.");
+                        }
+                        processed += uploaded;
+                        accepted = true;
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        errors += claims.Count;
+                        errorMessages.Add(exception.Message);
+                    }
+                    if (accepted)
+                    {
+                        foreach (var claim in claims)
+                        {
+                            try
+                            {
+                                await store.CompleteUploadClaimAsync(claim, null).ConfigureAwait(false);
+                            }
+                            catch (Exception exception) when (exception is not OperationCanceledException)
+                            {
+                                errors++;
+                                errorMessages.Add(exception.Message);
+                            }
+                        }
                     }
                 }
-                catch (Exception exception) when (exception is not OperationCanceledException)
+            }
+            finally
+            {
+                foreach (var guard in guards)
                 {
-                    errors += pending.Length;
-                    errorMessages.Add(exception.Message);
-                    foreach (var qso in pending)
-                    {
-                        await PatchUploadAsync(qso, success: false).ConfigureAwait(false);
-                    }
+                    guard.Dispose();
+                }
+                foreach (var uploadLock in heldLocks)
+                {
+                    uploadLock.Release();
                 }
             }
         }
@@ -400,49 +484,45 @@ internal sealed class LotwSyncEngine(ILotwApi api, ILogbookStore store)
             errorMessages.Count == 0 ? null : string.Join(" ", errorMessages));
     }
 
-    public async Task UploadSingleAsync(QsoRecord snapshot, CancellationToken cancellationToken)
+    public async Task UploadSingleAsync(QsoRecord snapshot, CancellationToken cancellationToken, string? createOperationId = null)
     {
+        var uploadLock = _uploadLocks.Get(snapshot.LocalId);
+        await uploadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await api.UploadQsosAsync([snapshot], cancellationToken).ConfigureAwait(false);
-            await PatchUploadAsync(snapshot, success: true).ConfigureAwait(false);
-        }
-        catch
-        {
-            await PatchUploadAsync(snapshot, success: false).ConfigureAwait(false);
-            throw;
-        }
-    }
-
-    private async Task PatchUploadAsync(QsoRecord snapshot, bool success)
-    {
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            var current = await store.GetQsoAsync(snapshot.LocalId);
-            if (current is null || current.DeletedAt is not null)
+            using var guard = await store.TryAcquireUploadGuardAsync(snapshot.LocalId, CreateSyncProvider.Lotw).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("A LoTW upload is already in progress.");
+            var current = await store.GetQsoAsync(snapshot.LocalId).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("The QSO no longer exists.");
+            if (current.DeletedAt is not null)
             {
+                throw new InvalidOperationException("The QSO was deleted.");
+            }
+            if (createOperationId is null &&
+                await store.HasUnresolvedCreateSyncAsync(current.LocalId, CreateSyncProvider.Lotw).ConfigureAwait(false))
+            {
+                throw new InvalidOperationException("The previous LoTW upload has an unknown result. Resolve it before uploading again.");
+            }
+            if (!IsUploadPending(current))
+            {
+                if (createOperationId is not null)
+                {
+                    throw new InvalidOperationException("The LoTW create upload needs review because its local status changed.");
+                }
                 return;
             }
-
-            var replacement = current.Clone();
-            if (success)
+            var claim = await store.BeginUploadClaimAsync(current, CreateSyncProvider.Lotw, createOperationId).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("The LoTW upload needs review or is no longer eligible.");
+            var count = await api.UploadQsosAsync([claim.AttemptedQso], cancellationToken).ConfigureAwait(false);
+            if (count != 1)
             {
-                replacement.LotwSent = true;
-                replacement.LotwSentStatus = QslStatus.Yes;
-                replacement.LotwSentDate = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
-                replacement.LotwSyncStatus = Equals(current.UpdatedAt, snapshot.UpdatedAt)
-                    ? LotwSyncStatus.Uploaded
-                    : LotwSyncStatus.Modified;
+                throw new InvalidOperationException("LoTW did not confirm the upload.");
             }
-            else
-            {
-                replacement.LotwSyncStatus = LotwSyncStatus.Failed;
-            }
-
-            if (await store.UpdateQsoIfUnchangedAsync(current, replacement))
-            {
-                return;
-            }
+            await store.CompleteUploadClaimAsync(claim, null).ConfigureAwait(false);
+        }
+        finally
+        {
+            uploadLock.Release();
         }
     }
 

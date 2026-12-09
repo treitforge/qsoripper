@@ -42,8 +42,7 @@ public sealed record SyncResult
     public uint DeletesSkippedRemote { get; init; }
 
     /// <summary>
-    /// Number of uploads retried with <c>OPTION=REPLACE</c> because QRZ
-    /// already had a matching QSO (duplicate INSERT → auto-matched REPLACE).
+    /// Legacy counter. The sync engine leaves this value at zero.
     /// </summary>
     public uint DuplicateReplaceCount { get; init; }
 }

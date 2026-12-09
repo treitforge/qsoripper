@@ -69,24 +69,27 @@ pub(crate) async fn backfill_qrz_logids(
 
     // ---- Step 1: backfill the dedicated field from extra_fields ----------
     let mut after_backfill: Vec<QsoRecord> = Vec::with_capacity(qsos.len());
-    for mut qso in qsos {
+    for qso in qsos {
         let needs_backfill = qso.qrz_logid.as_deref().is_none_or(str::is_empty)
             && extract_legacy_logid(&qso).is_some();
 
         if needs_backfill {
             if let Some(logid) = extract_legacy_logid(&qso) {
-                qso.qrz_logid = Some(logid);
+                let mut repaired = qso.clone();
+                repaired.qrz_logid = Some(logid);
                 for key in QRZ_LOGID_EXTRA_FIELD_KEYS {
-                    qso.extra_fields.remove(*key);
+                    repaired.extra_fields.remove(*key);
                 }
-                match store.update_qso(&qso).await {
-                    Ok(true) => report.backfilled += 1,
-                    Ok(false) => {
-                        eprintln!(
-                            "[repair] update_qso reported no row for {} during backfill",
-                            qso.local_id
-                        );
+                match store
+                    .repair_qrz_group_if_unchanged(std::slice::from_ref(&qso), &repaired)
+                    .await
+                {
+                    Ok(true) => {
+                        report.backfilled += 1;
+                        after_backfill.push(repaired);
+                        continue;
                     }
+                    Ok(false) => {}
                     Err(err) => {
                         eprintln!(
                             "[repair] failed to backfill qrz_logid for {}: {err}",
@@ -113,8 +116,6 @@ pub(crate) async fn backfill_qrz_logids(
         if rows.len() < 2 {
             continue;
         }
-        report.merged_groups += 1;
-
         // Keep the oldest row (smallest created_at_ms; fall back to
         // lexicographic local_id so the choice is deterministic).
         rows.sort_by(|a, b| {
@@ -129,30 +130,21 @@ pub(crate) async fn backfill_qrz_logids(
             a_key.cmp(&b_key)
         });
 
-        let mut keeper = rows.remove(0);
-        let mut keeper_changed = false;
-        for victim in rows {
-            keeper_changed |= merge_in_place(&mut keeper, &victim);
-            match store.delete_qso(&victim.local_id).await {
-                Ok(true) => report.duplicates_removed += 1,
-                Ok(false) => {
-                    eprintln!(
-                        "[repair] delete_qso reported no row for duplicate {} (logid {logid})",
-                        victim.local_id
-                    );
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[repair] failed to delete duplicate {} (logid {logid}): {err}",
-                        victim.local_id
-                    );
-                }
-            }
+        let Some(mut keeper) = rows.first().cloned() else {
+            continue;
+        };
+        for victim in rows.iter().skip(1) {
+            merge_in_place(&mut keeper, victim);
         }
-        if keeper_changed {
-            if let Err(err) = store.update_qso(&keeper).await {
+        match store.repair_qrz_group_if_unchanged(&rows, &keeper).await {
+            Ok(true) => {
+                report.merged_groups += 1;
+                report.duplicates_removed += rows.len() - 1;
+            }
+            Ok(false) => {}
+            Err(err) => {
                 eprintln!(
-                    "[repair] failed to write merged keeper {} (logid {logid}): {err}",
+                    "[repair] failed to merge keeper {} (logid {logid}): {err}",
                     keeper.local_id
                 );
             }
@@ -204,7 +196,7 @@ mod tests {
     use prost_types::Timestamp;
     use qsoripper_core::domain::qso::QsoRecordBuilder;
     use qsoripper_core::proto::qsoripper::domain::{Band, Mode, QsoCompletion};
-    use qsoripper_core::storage::{LogbookStore, QsoListQuery};
+    use qsoripper_core::storage::{CreateOperation, LogbookStore, QsoListQuery};
     use qsoripper_storage_memory::MemoryStorage;
 
     use super::backfill_qrz_logids;
@@ -366,6 +358,61 @@ mod tests {
         let all = store.list_qsos(&QsoListQuery::default()).await.unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all.first().unwrap().qrz_logid.as_deref(), Some("DUP"));
+    }
+
+    #[tokio::test]
+    async fn repair_leaves_pending_uploads_and_their_duplicate_intact() {
+        let store = MemoryStorage::new();
+        let identity = store.logbook_identity().await.unwrap();
+        let mut pending = qso("PENDING", "K7ABC", Band::Band20m, Mode::Ft8, 1_700_000_000);
+        pending.qrz_logid = Some("42".into());
+        let operation = CreateOperation {
+            operation_id: "op".into(),
+            request_digest: vec![1],
+            local_id: pending.local_id.clone(),
+            qrz_sync_state: 2,
+            lotw_sync_state: 1,
+            qrz_logid: None,
+        };
+        store
+            .create_qso_once(&identity, &operation, &pending)
+            .await
+            .unwrap();
+        let mut other = qso("OTHER", "K7ABC", Band::Band20m, Mode::Ft8, 1_700_000_001);
+        other.qrz_logid = Some("42".into());
+        other.notes = Some("preserve".into());
+        store.insert_qso(&other).await.unwrap();
+
+        let report = backfill_qrz_logids(&store).await.unwrap();
+
+        assert!(report.is_no_op());
+        assert_eq!(store.get_qso("PENDING").await.unwrap().unwrap(), pending);
+        assert_eq!(store.get_qso("OTHER").await.unwrap().unwrap(), other);
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_change_a_pending_upload_snapshot() {
+        let store = MemoryStorage::new();
+        let identity = store.logbook_identity().await.unwrap();
+        let mut pending = qso("PENDING", "K7ABC", Band::Band20m, Mode::Ft8, 1_700_000_000);
+        pending
+            .extra_fields
+            .insert("APP_QRZLOG_LOGID".into(), "42".into());
+        let operation = CreateOperation {
+            operation_id: "op".into(),
+            request_digest: vec![1],
+            local_id: pending.local_id.clone(),
+            qrz_sync_state: 2,
+            lotw_sync_state: 1,
+            qrz_logid: None,
+        };
+        store
+            .create_qso_once(&identity, &operation, &pending)
+            .await
+            .unwrap();
+
+        assert!(backfill_qrz_logids(&store).await.unwrap().is_no_op());
+        assert_eq!(store.get_qso("PENDING").await.unwrap().unwrap(), pending);
     }
 
     #[tokio::test]

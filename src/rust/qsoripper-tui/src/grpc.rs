@@ -16,8 +16,10 @@ use qsoripper_core::proto::qsoripper::services::{
     logbook_service_client::LogbookServiceClient, lookup_service_client::LookupServiceClient,
     rig_control_service_client::RigControlServiceClient,
     space_weather_service_client::SpaceWeatherServiceClient, DeleteQsoRequest,
-    GetCurrentSpaceWeatherRequest, GetRigSnapshotRequest, ListQsosRequest, LogQsoRequest,
-    LookupRequest, PurgeDeletedQsosRequest, UpdateQsoRequest,
+    GetCurrentSpaceWeatherRequest, GetLogbookIdentityRequest, GetRigSnapshotRequest,
+    ListQsosRequest, ListUnresolvedUploadsRequest, LogQsoOnceRequest, LogQsoOnceResponse,
+    LookupRequest, MergeQsoUpdateRequest, PurgeDeletedQsosRequest, ResolveUnresolvedUploadRequest,
+    UnresolvedUpload,
 };
 
 use crate::app::{CallsignInfo, RecentQso, RigInfo, RigStatus, SpaceWeatherInfo};
@@ -40,25 +42,86 @@ pub(crate) fn create_channel(endpoint: &str) -> anyhow::Result<Channel> {
 /// Log a QSO from the form and return the engine-assigned `local_id`.
 ///
 /// `lookup` carries enrichment from the callsign lookup: `(grid, country, cq_zone, dxcc)`.
-pub(crate) async fn log_qso(
-    channel: Channel,
-    form: &LogForm,
-    lookup: LookupEnrichment,
-) -> anyhow::Result<String> {
+pub(crate) async fn logbook_identity(channel: Channel) -> Result<String, tonic::Status> {
     let mut client = LogbookServiceClient::new(channel);
-    let qso = build_new_qso(form, lookup)?;
-
-    let request = LogQsoRequest {
-        qso: Some(qso),
-        sync_to_qrz: false,
-        sync_to_lotw: false,
-    };
-
-    let response = client.log_qso(request).await?.into_inner();
-    Ok(response.local_id)
+    let mut request = tonic::Request::new(GetLogbookIdentityRequest {});
+    request.set_timeout(std::time::Duration::from_secs(5));
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        client.get_logbook_identity(request),
+    )
+    .await
+    .map_err(|_| tonic::Status::deadline_exceeded("identity request timed out"))??;
+    Ok(response.into_inner().logbook_id)
 }
 
-fn build_new_qso(form: &LogForm, lookup: LookupEnrichment) -> anyhow::Result<QsoRecord> {
+pub(crate) async fn log_qso_once(
+    channel: Channel,
+    request: LogQsoOnceRequest,
+) -> Result<LogQsoOnceResponse, tonic::Status> {
+    let mut client = LogbookServiceClient::new(channel);
+    let mut request = tonic::Request::new(request);
+    request.set_timeout(std::time::Duration::from_secs(15));
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(16),
+        client.log_qso_once(request),
+    )
+    .await
+    .map_err(|_| tonic::Status::deadline_exceeded("save request timed out"))??;
+    Ok(response.into_inner())
+}
+
+pub(crate) async fn list_unresolved_uploads(
+    channel: Channel,
+    identity: Option<String>,
+) -> Result<(String, Vec<UnresolvedUpload>), String> {
+    let id = match identity {
+        Some(id) => id,
+        None => logbook_identity(channel.clone())
+            .await
+            .map_err(|_| "Cannot identify the logbook. R retries.".to_string())?,
+    };
+    let mut client = LogbookServiceClient::new(channel);
+    let mut request = tonic::Request::new(ListUnresolvedUploadsRequest {
+        expected_logbook_id: id.clone(),
+    });
+    let timeout = std::time::Duration::from_secs(10);
+    request.set_timeout(timeout);
+    let response = tokio::time::timeout(timeout, client.list_unresolved_uploads(request))
+        .await
+        .map_err(|_| "Upload list timed out. R retries.".to_string())?
+        .map_err(|error| reconciliation_error(error.code()))?;
+    Ok((id, response.into_inner().uploads))
+}
+
+pub(crate) async fn resolve_unresolved_upload(
+    channel: Channel,
+    request: ResolveUnresolvedUploadRequest,
+) -> Result<(), String> {
+    let mut client = LogbookServiceClient::new(channel);
+    let mut request = tonic::Request::new(request);
+    let timeout = std::time::Duration::from_secs(10);
+    request.set_timeout(timeout);
+    tokio::time::timeout(timeout, client.resolve_unresolved_upload(request))
+        .await
+        .map_err(|_| "Decision outcome unknown. Press R to refresh.".to_string())?
+        .map_err(|error| reconciliation_error(error.code()))?;
+    Ok(())
+}
+
+fn reconciliation_error(code: tonic::Code) -> String {
+    match code {
+        tonic::Code::Aborted | tonic::Code::FailedPrecondition | tonic::Code::NotFound => {
+            "Upload changed or is in progress. Press R to refresh.".into()
+        }
+        tonic::Code::Unimplemented => {
+            "Engine does not support reconciliation. Update the engine.".into()
+        }
+        _ => "Could not confirm the result. Press R to refresh.".into(),
+    }
+}
+
+pub(crate) fn build_new_qso(form: &LogForm, lookup: LookupEnrichment) -> anyhow::Result<QsoRecord> {
     let band: Band = BANDS
         .get(form.band_idx)
         .and_then(|s| band_from_adif(s))
@@ -71,7 +134,7 @@ fn build_new_qso(form: &LogForm, lookup: LookupEnrichment) -> anyhow::Result<Qso
     let utc_end_timestamp = if form.time_off.trim().is_empty() {
         None
     } else {
-        Some(parse_timestamp(&form.date, &form.time_off).context("invalid end time")?)
+        Some(parse_end_timestamp(&form.date, &form.time, &form.time_off)?)
     };
 
     let frequency_hz = parse_optional_frequency(&form.frequency_mhz)?;
@@ -140,7 +203,7 @@ fn build_new_qso(form: &LogForm, lookup: LookupEnrichment) -> anyhow::Result<Qso
         sat_name: opt_string(&form.sat_name),
         sat_mode: opt_string(&form.sat_mode),
         station_snapshot: station_snapshot_from_form(form)?,
-        extra_fields: parse_extra_fields(&form.extra_fields)?,
+        extra_fields: extra_fields_from_form(form, None)?,
         cw_decode_rx_wpm: parse_optional_u32(&form.cw_decode_rx_wpm, "CW speed")?,
         cw_decode_transcript: opt_string(&form.cw_decode_transcript),
         ..Default::default()
@@ -168,54 +231,66 @@ pub(crate) async fn list_recent_qsos(
 
     while let Some(response) = stream.message().await? {
         let Some(qso) = response.qso else { continue };
-
-        let (date, utc) = qso
-            .utc_timestamp
-            .as_ref()
-            .and_then(utc::from_timestamp)
-            .map(|dt| (utc::format_date(dt), utc::format_minutes(dt)))
-            .unwrap_or_default();
-
-        let band = Band::try_from(qso.band)
-            .ok()
-            .and_then(band_to_adif)
-            .unwrap_or("?")
-            .to_string();
-
-        let mode = Mode::try_from(qso.mode)
-            .ok()
-            .and_then(mode_to_adif)
-            .unwrap_or("?")
-            .to_string();
-
-        let rst_sent = qso
-            .rst_sent
-            .as_ref()
-            .map(|r| r.raw.clone())
-            .unwrap_or_default();
-        let rst_rcvd = qso
-            .rst_received
-            .as_ref()
-            .map(|r| r.raw.clone())
-            .unwrap_or_default();
-
-        result.push(RecentQso {
-            local_id: qso.local_id.clone(),
-            date,
-            utc,
-            callsign: qso.worked_callsign.clone(),
-            band,
-            mode,
-            rst_sent,
-            rst_rcvd,
-            country: qso.worked_country.clone(),
-            grid: qso.worked_grid.clone(),
-            name: qso.worked_operator_name.clone(),
-            source_record: qso,
-        });
+        result.push(recent_qso_from_record(qso));
     }
-
     Ok(result)
+}
+
+pub(crate) fn recent_qso_from_record(qso: QsoRecord) -> RecentQso {
+    let (date, utc) = qso
+        .utc_timestamp
+        .as_ref()
+        .and_then(utc::from_timestamp)
+        .map(|dt| (utc::format_date(dt), utc::format_minutes(dt)))
+        .unwrap_or_default();
+
+    let band = Band::try_from(qso.band)
+        .ok()
+        .and_then(band_to_adif)
+        .unwrap_or("?")
+        .to_string();
+
+    let mode = Mode::try_from(qso.mode)
+        .ok()
+        .and_then(mode_to_adif)
+        .unwrap_or("?")
+        .to_string();
+    let mode = qso
+        .submode
+        .as_deref()
+        .and_then(|submode| {
+            MODES.iter().copied().find(|candidate| {
+                candidate.eq_ignore_ascii_case(submode)
+                    && i32::from(resolve_mode(candidate).0) == qso.mode
+            })
+        })
+        .map_or(mode, str::to_string);
+
+    let rst_sent = qso
+        .rst_sent
+        .as_ref()
+        .map(|r| r.raw.clone())
+        .unwrap_or_default();
+    let rst_rcvd = qso
+        .rst_received
+        .as_ref()
+        .map(|r| r.raw.clone())
+        .unwrap_or_default();
+
+    RecentQso {
+        local_id: qso.local_id.clone(),
+        date,
+        utc,
+        callsign: qso.worked_callsign.clone(),
+        band,
+        mode,
+        rst_sent,
+        rst_rcvd,
+        country: qso.worked_country.clone(),
+        grid: qso.worked_grid.clone(),
+        name: qso.worked_operator_name.clone(),
+        source_record: qso,
+    }
 }
 
 /// Look up a callsign via the lookup service and return display-ready info.
@@ -231,18 +306,20 @@ pub(crate) async fn lookup_callsign(
     };
 
     let response = client.lookup(request).await?.into_inner();
+    parse_lookup_response(response)
+}
 
-    let Some(result) = response.result else {
-        return Ok(None);
-    };
-
-    if result.state != LookupState::Found as i32 {
+fn parse_lookup_response(
+    response: qsoripper_core::proto::qsoripper::services::LookupResponse,
+) -> anyhow::Result<Option<CallsignInfo>> {
+    let result = response.result.context("lookup returned no result")?;
+    if result.state == LookupState::NotFound as i32 {
         return Ok(None);
     }
-
-    let Some(record) = result.record else {
-        return Ok(None);
-    };
+    if result.state != LookupState::Found as i32 {
+        bail!("lookup did not complete successfully");
+    }
+    let record = result.record.context("lookup returned no record")?;
 
     let name = record.formatted_name.or_else(|| {
         let full = format!("{} {}", record.first_name, record.last_name);
@@ -355,9 +432,8 @@ pub(crate) async fn get_rig_snapshot(channel: Channel) -> anyhow::Result<Option<
 
 /// Update an existing QSO record identified by `local_id` with data from the form.
 ///
-/// `base` is the original `QsoRecord` loaded during editing. When present, form values
-/// are overlaid on the clone so that non-form fields (QSL status, metadata, extra ADIF
-/// fields, etc.) are preserved.  When `None`, falls back to a default record.
+/// `base` is the original `QsoRecord` loaded during editing. The engine needs it
+/// to merge independent changes without replacing newer edits.
 pub(crate) async fn update_qso(
     channel: Channel,
     local_id: &str,
@@ -365,18 +441,117 @@ pub(crate) async fn update_qso(
     lookup: LookupEnrichment,
     base: Option<QsoRecord>,
     initial_form: Option<&LogForm>,
-) -> anyhow::Result<()> {
-    let mut client = LogbookServiceClient::new(channel);
-    let qso = build_updated_qso(local_id, form, lookup, base, initial_form)?;
+) -> anyhow::Result<MergeOutcome> {
+    let base = base.context("The original QSO is unavailable; reload it before saving")?;
+    let qso = build_updated_qso(local_id, form, lookup, Some(base.clone()), initial_form)?;
 
-    client
-        .update_qso(UpdateQsoRequest {
-            qso: Some(qso),
-            sync_to_qrz: false,
-            sync_to_lotw: false,
-        })
-        .await?;
-    Ok(())
+    Box::pin(submit_merge(channel, base, qso, None, Vec::new())).await
+}
+
+pub(crate) enum MergeOutcome {
+    Updated {
+        submitted: Box<QsoRecord>,
+        stored: Box<QsoRecord>,
+    },
+    Conflict {
+        base: Box<QsoRecord>,
+        desired: Box<QsoRecord>,
+        conflict: Box<qsoripper_core::proto::qsoripper::services::QsoMergeConflict>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct UpdateOutcomeUnknown;
+
+impl std::fmt::Display for UpdateOutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QSO update outcome is unknown")
+    }
+}
+
+impl std::error::Error for UpdateOutcomeUnknown {}
+
+fn parse_merge_response(
+    response: qsoripper_core::proto::qsoripper::services::MergeQsoUpdateResponse,
+    base: QsoRecord,
+    desired: QsoRecord,
+) -> anyhow::Result<MergeOutcome> {
+    use qsoripper_core::proto::qsoripper::services::merge_qso_update_response::Result;
+    match response.result {
+        Some(Result::Qso(stored)) => {
+            anyhow::ensure!(
+                stored.local_id == base.local_id,
+                "The engine returned a different QSO"
+            );
+            Ok(MergeOutcome::Updated {
+                submitted: Box::new(desired),
+                stored: Box::new(stored),
+            })
+        }
+        Some(Result::Conflict(conflict)) => Ok(MergeOutcome::Conflict {
+            base: Box::new(base),
+            desired: Box::new(desired),
+            conflict: Box::new(conflict),
+        }),
+        None => anyhow::bail!("The engine returned no update result"),
+    }
+}
+
+pub(crate) async fn submit_merge(
+    channel: Channel,
+    base: QsoRecord,
+    qso: QsoRecord,
+    resolution_current: Option<QsoRecord>,
+    resolutions: Vec<qsoripper_core::proto::qsoripper::services::QsoMergeResolution>,
+) -> anyhow::Result<MergeOutcome> {
+    Box::pin(submit_merge_with_timeout(
+        channel,
+        base,
+        qso,
+        resolution_current,
+        resolutions,
+        std::time::Duration::from_secs(15),
+    ))
+    .await
+}
+
+async fn submit_merge_with_timeout(
+    channel: Channel,
+    base: QsoRecord,
+    qso: QsoRecord,
+    resolution_current: Option<QsoRecord>,
+    resolutions: Vec<qsoripper_core::proto::qsoripper::services::QsoMergeResolution>,
+    timeout: std::time::Duration,
+) -> anyhow::Result<MergeOutcome> {
+    let mut client = LogbookServiceClient::new(channel);
+    let frozen_base = base.clone();
+    let frozen_desired = qso.clone();
+    let mut request = tonic::Request::new(MergeQsoUpdateRequest {
+        qso: Some(qso),
+        sync_to_qrz: false,
+        sync_to_lotw: false,
+        base_qso: Some(base),
+        resolution_current,
+        resolutions,
+    });
+    request.set_timeout(timeout);
+    let response = Box::pin(tokio::time::timeout(
+        timeout,
+        client.merge_qso_update(request),
+    ))
+    .await
+    .map_err(|_| UpdateOutcomeUnknown)?
+    .map_err(|status| match status.code() {
+        tonic::Code::Aborted => anyhow::anyhow!(
+            "This QSO changed in another client. Review the conflict before saving again."
+        ),
+        tonic::Code::Unimplemented => anyhow::anyhow!(
+            "The engine does not support safe QSO edits. Update the engine before saving."
+        ),
+        _ => anyhow::Error::new(UpdateOutcomeUnknown),
+    })?;
+    parse_merge_response(response.into_inner(), frozen_base, frozen_desired)
+        .map_err(|_| anyhow::Error::new(UpdateOutcomeUnknown))
 }
 
 #[expect(clippy::too_many_lines, reason = "the field mapping belongs together")]
@@ -421,11 +596,11 @@ fn build_updated_qso(
     if changed!(date) || changed!(time) {
         qso.utc_timestamp = Some(parse_timestamp(&form.date, &form.time)?);
     }
-    if changed!(time_off) {
+    if changed!(time_off) || changed!(date) || changed!(time) {
         qso.utc_end_timestamp = if form.time_off.trim().is_empty() {
             None
         } else {
-            Some(parse_timestamp(&form.date, &form.time_off).context("invalid end time")?)
+            Some(parse_end_timestamp(&form.date, &form.time, &form.time_off)?)
         };
     }
     if changed!(frequency_mhz) {
@@ -583,7 +758,7 @@ fn build_updated_qso(
     {
         qso.station_snapshot = station_snapshot_from_form(form)?;
     }
-    apply_extra_fields(&mut qso, &form.extra_fields)?;
+    qso.extra_fields = extra_fields_from_form(form, Some(&qso.extra_fields))?;
     if changed!(cw_decode_rx_wpm) {
         qso.cw_decode_rx_wpm = parse_optional_u32(&form.cw_decode_rx_wpm, "CW speed")?;
     }
@@ -592,6 +767,14 @@ fn build_updated_qso(
     }
 
     Ok(qso)
+}
+
+pub(crate) fn build_recovered_qso(
+    form: &LogForm,
+    original: &QsoRecord,
+    initial: &LogForm,
+) -> anyhow::Result<QsoRecord> {
+    build_updated_qso("", form, None, Some(original.clone()), Some(initial))
 }
 /// Delete a QSO by its local ID.
 pub(crate) async fn delete_qso(channel: Channel, local_id: &str) -> anyhow::Result<()> {
@@ -679,9 +862,11 @@ fn parse_radio_style_frequency(value: &str) -> Option<u64> {
         return None;
     }
 
-    if tail.len() <= 2 {
-        fractional_hz *= 10;
-    }
+    fractional_hz *= match tail.len() {
+        1 => 100,
+        2 => 10,
+        _ => 1,
+    };
 
     mhz.checked_mul(1_000_000)?
         .checked_add(khz.checked_mul(1_000)?)?
@@ -808,16 +993,37 @@ fn parse_extra_fields(text: &str) -> anyhow::Result<HashMap<String, String>> {
         if key.is_empty() {
             bail!("invalid extra ADIF field on line {}: key is empty", idx + 1);
         }
-        fields.insert(key, value.trim().to_string());
+        if fields
+            .insert(key.clone(), value.trim().to_string())
+            .is_some()
+        {
+            bail!("duplicate extra ADIF field: {key}");
+        }
     }
     Ok(fields)
 }
 
+#[cfg(test)]
 fn apply_extra_fields(qso: &mut QsoRecord, text: &str) -> anyhow::Result<()> {
     if text != format_extra_fields(&qso.extra_fields) {
         qso.extra_fields = parse_extra_fields(text)?;
     }
     Ok(())
+}
+
+pub(crate) fn extra_fields_from_form(
+    form: &LogForm,
+    original: Option<&HashMap<String, String>>,
+) -> anyhow::Result<HashMap<String, String>> {
+    if let Some(rows) = &form.extra_field_rows {
+        return crate::extra_fields::rows_to_map(rows, original).map_err(anyhow::Error::msg);
+    }
+    if let Some(original) = original {
+        if form.extra_fields == format_extra_fields(original) {
+            return Ok(original.clone());
+        }
+    }
+    parse_extra_fields(&form.extra_fields)
 }
 
 fn station_snapshot_from_form(form: &LogForm) -> anyhow::Result<Option<StationSnapshot>> {
@@ -871,6 +1077,22 @@ fn parse_timestamp(date: &str, time: &str) -> anyhow::Result<prost_types::Timest
     Ok(utc::to_timestamp(date.with_time(time).assume_utc()))
 }
 
+fn parse_end_timestamp(
+    date: &str,
+    start: &str,
+    end: &str,
+) -> anyhow::Result<prost_types::Timestamp> {
+    let start = parse_timestamp(date, start).context("invalid start time")?;
+    let mut end = parse_timestamp(date, end).context("invalid end time")?;
+    if end.seconds < start.seconds {
+        end.seconds = end
+            .seconds
+            .checked_add(24 * 60 * 60)
+            .context("invalid end date")?;
+    }
+    Ok(end)
+}
+
 /// Parse an RST string (e.g., `"59"` or `"599"`) into an [`RstReport`].
 fn parse_rst(s: &str) -> Option<RstReport> {
     if s.is_empty() {
@@ -918,6 +1140,90 @@ fn resolve_mode(mode_str: &str) -> (Mode, Option<&'static str>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_mode_displays_a_matching_supported_submode() {
+        for (mode, submode) in [(Mode::Mfsk, "FT4"), (Mode::Psk, "PSK31")] {
+            let qso = QsoRecord {
+                mode: i32::from(mode),
+                submode: Some(submode.into()),
+                ..Default::default()
+            };
+            assert_eq!(recent_qso_from_record(qso).mode, submode);
+        }
+    }
+
+    #[test]
+    fn radio_frequency_tail_uses_decimal_place_values() {
+        for (input, expected) in [
+            ("14.225.1", 14_225_100),
+            ("14.225.12", 14_225_120),
+            ("14.225.123", 14_225_123),
+            ("14.225.01", 14_225_010),
+            ("14.225.001", 14_225_001),
+        ] {
+            assert_eq!(parse_radio_style_frequency(input), Some(expected));
+        }
+    }
+
+    #[test]
+    fn merge_response_conflict_is_not_a_success() {
+        use qsoripper_core::proto::qsoripper::services::{
+            merge_qso_update_response::Result as MergeResult, MergeQsoUpdateResponse,
+            QsoMergeConflict,
+        };
+        let response = MergeQsoUpdateResponse {
+            result: Some(MergeResult::Conflict(QsoMergeConflict::default())),
+            ..Default::default()
+        };
+        assert!(matches!(
+            parse_merge_response(response, QsoRecord::default(), QsoRecord::default()),
+            Ok(MergeOutcome::Conflict { .. })
+        ));
+    }
+
+    #[test]
+    fn merge_response_without_a_result_or_with_the_wrong_id_fails_closed() {
+        use qsoripper_core::proto::qsoripper::services::{
+            merge_qso_update_response::Result as MergeResult, MergeQsoUpdateResponse,
+        };
+        let base = QsoRecord {
+            local_id: "q1".into(),
+            ..Default::default()
+        };
+        assert!(parse_merge_response(
+            MergeQsoUpdateResponse::default(),
+            base.clone(),
+            base.clone()
+        )
+        .is_err());
+        let wrong = MergeQsoUpdateResponse {
+            result: Some(MergeResult::Qso(QsoRecord {
+                local_id: "q2".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(parse_merge_response(wrong, base.clone(), base).is_err());
+    }
+
+    #[test]
+    fn provider_error_is_distinct_from_not_found() {
+        use qsoripper_core::proto::qsoripper::{domain::LookupResult, services::LookupResponse};
+
+        let response = |state: LookupState| LookupResponse {
+            result: Some(LookupResult {
+                state: state as i32,
+                ..Default::default()
+            }),
+        };
+        assert!(parse_lookup_response(response(LookupState::Error)).is_err());
+        assert!(parse_lookup_response(response(LookupState::NotFound))
+            .unwrap()
+            .is_none());
+        assert!(parse_lookup_response(LookupResponse::default()).is_err());
+        assert!(parse_lookup_response(response(LookupState::Found)).is_err());
+    }
 
     #[test]
     fn portable_call_does_not_inherit_lookup_grid_but_keeps_manual_grid() {
@@ -1165,6 +1471,36 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_extra_field_keys_are_rejected() {
+        assert!(parse_extra_fields("APP_TEST=one\nAPP_TEST=two").is_err());
+    }
+
+    #[test]
+    fn structured_extra_field_edits_preserve_other_values() {
+        let original: HashMap<String, String> = HashMap::from([
+            ("APP_KEEP".into(), "  hello\nOTHER=value\r\n雪  ".into()),
+            ("APP_EDIT".into(), "before".into()),
+        ]);
+        let mut form = LogForm::new();
+        form.extra_field_rows = Some(vec![
+            crate::extra_fields::ExtraFieldRow {
+                key: "APP_KEEP".into(),
+                value: original.get("APP_KEEP").unwrap().clone(),
+            },
+            crate::extra_fields::ExtraFieldRow {
+                key: "APP_EDIT".into(),
+                value: "after".into(),
+            },
+        ]);
+        let result = extra_fields_from_form(&form, Some(&original)).unwrap();
+        assert_eq!(
+            result.get("APP_KEEP").map(String::as_str),
+            Some("  hello\nOTHER=value\r\n雪  ")
+        );
+        assert_eq!(result.get("APP_EDIT").map(String::as_str), Some("after"));
+    }
+
+    #[test]
     fn station_snapshot_from_form_uses_snapshot_fields() {
         let mut form = LogForm::new();
         form.snapshot_station_callsign = "k7abc".to_string();
@@ -1177,5 +1513,52 @@ mod tests {
         assert_eq!(snapshot.operator_callsign, Some("N0OP".to_string()));
         assert_eq!(snapshot.latitude, Some(47.6));
         assert_eq!(snapshot.longitude, Some(-122.3));
+    }
+    #[test]
+    fn manual_end_time_crosses_utc_midnight() {
+        let mut form = LogForm::new();
+        form.date = "2026-12-03".into();
+        form.time = "23:59".into();
+        form.time_off = "00:01".into();
+        let qso = build_new_qso(&form, None).unwrap();
+        let end =
+            qsoripper_core::utc::from_timestamp(qso.utc_end_timestamp.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            qsoripper_core::utc::format_datetime(end),
+            "2026-12-04 00:01:00"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_update_reports_unknown_within_the_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (_socket, _) = accepted.unwrap();
+                    let _ = done_rx.await;
+                }
+                _ = &mut done_rx => {}
+            }
+        });
+        let channel = create_channel(&format!("http://{address}")).unwrap();
+        let start = std::time::Instant::now();
+        let error = Box::pin(submit_merge_with_timeout(
+            channel,
+            QsoRecord::default(),
+            QsoRecord::default(),
+            None,
+            Vec::new(),
+            std::time::Duration::from_millis(150),
+        ))
+        .await
+        .err()
+        .unwrap();
+        assert!(error.is::<UpdateOutcomeUnknown>());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        let _ = done_tx.send(());
+        server.await.unwrap();
     }
 }

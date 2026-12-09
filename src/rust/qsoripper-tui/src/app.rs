@@ -87,6 +87,7 @@ pub(crate) struct CallsignInfo {
 }
 
 /// Display-ready row for the recent QSOs list.
+#[derive(Clone)]
 pub(crate) struct RecentQso {
     /// QsoRipper-assigned local UUID.
     pub(crate) local_id: String,
@@ -200,12 +201,17 @@ pub(crate) struct App {
     pub(crate) terminal_height: u16,
     /// QSO entry form state.
     pub(crate) form: LogForm,
+    /// Temporary editor state; changes apply only when the operator confirms.
+    pub(crate) extra_fields_editor: Option<crate::extra_fields::ExtraFieldsEditor>,
     /// Current UTC date+time string for the clock display (`YYYY-MM-DD HH:MM:SS`).
     pub(crate) utc_now: String,
     /// Most recent callsign lookup result (used for field auto-population; not displayed).
     pub(crate) lookup_result: Option<CallsignInfo>,
     /// All QSOs loaded from the engine (unfiltered source of truth).
     pub(crate) recent_qsos: Vec<RecentQso>,
+    pub(crate) refresh_inflight: bool,
+    pub(crate) refresh_again: bool,
+    pub(crate) last_refresh: Instant,
     filtered_qso_cache: RefCell<FilterCache>,
     /// Current space weather snapshot.
     pub(crate) space_weather: Option<SpaceWeatherInfo>,
@@ -233,12 +239,39 @@ pub(crate) struct App {
     pub(crate) editing_source_record: Option<QsoRecord>,
     /// Snapshot of the one QSO save currently in progress.
     pub(crate) pending_save: Option<(LogForm, Option<String>, u64)>,
+    pub(crate) pending_create: Option<crate::safe_create::PendingCreate>,
+    pub(crate) unresolved_creates:
+        Vec<qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest>,
+    pub(crate) rejected_creates: Vec<qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest>,
+    pub(crate) rejected_dir: Option<std::path::PathBuf>,
+    pub(crate) pending_rejected_load: bool,
+    pub(crate) pending_rejected_discard: bool,
+    pub(crate) recovered_draft: Option<(
+        qsoripper_core::proto::qsoripper::services::LogQsoOnceRequest,
+        LogForm,
+        u64,
+    )>,
+    pub(crate) unresolved_draft_forms: Vec<(String, LogForm)>,
+    pub(crate) reconciliation: Option<crate::reconciliation::Reconciliation>,
+    pub(crate) reconciliation_session: u64,
+    pub(crate) unresolved_draft_generations: Vec<(String, u64, u64)>,
+    pub(crate) draft_session: u64,
+    pub(crate) resolved_draft_session: Option<u64>,
+    pub(crate) create_notice: Option<String>,
+    pub(crate) update_unknown: Option<String>,
+    pub(crate) operation_dir: Option<std::path::PathBuf>,
+    pub(crate) operation_storage_error: Option<String>,
+    /// Frozen save and operator choices for a conflicting edit.
+    pub(crate) conflict_review: Option<crate::conflict::ConflictReview>,
+    /// Selected record awaiting confirmation before replacing a draft.
+    pub(crate) pending_load: Option<(String, bool)>,
     /// Changes when an operator starts a different draft.
     pub(crate) draft_generation: u64,
     /// Local ID of the QSO pending deletion (set when `ConfirmDeleteQso` view is active).
     pub(crate) delete_candidate_id: Option<String>,
     /// Search / filter text for the QSO list.
     pub(crate) search_text: String,
+    pub(crate) search_cursor: usize,
     /// Whether keyboard focus is on the search box.
     pub(crate) search_focused: bool,
     /// Whether the main event loop should keep running.
@@ -269,9 +302,13 @@ impl App {
             terminal_too_small: false,
             terminal_height: 24,
             form: LogForm::new(),
+            extra_fields_editor: None,
             utc_now: qsoripper_core::utc::format_datetime(now),
             lookup_result: None,
             recent_qsos: Vec::new(),
+            refresh_inflight: false,
+            refresh_again: false,
+            last_refresh: Instant::now(),
             filtered_qso_cache: RefCell::new(FilterCache::default()),
             space_weather: None,
             rig_info: None,
@@ -287,9 +324,29 @@ impl App {
             editing_initial_form: None,
             editing_source_record: None,
             pending_save: None,
+            pending_create: None,
+            unresolved_creates: Vec::new(),
+            rejected_creates: Vec::new(),
+            rejected_dir: None,
+            pending_rejected_load: false,
+            pending_rejected_discard: false,
+            recovered_draft: None,
+            unresolved_draft_forms: Vec::new(),
+            reconciliation: None,
+            reconciliation_session: 0,
+            unresolved_draft_generations: Vec::new(),
+            draft_session: 0,
+            resolved_draft_session: None,
+            create_notice: None,
+            update_unknown: None,
+            operation_dir: None,
+            operation_storage_error: None,
+            conflict_review: None,
+            pending_load: None,
             draft_generation: 0,
             delete_candidate_id: None,
             search_text: String::new(),
+            search_cursor: 0,
             search_focused: false,
             running: true,
             endpoint,

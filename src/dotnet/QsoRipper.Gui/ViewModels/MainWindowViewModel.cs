@@ -47,6 +47,21 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
     private string? _persistedEngineProfileId;
     private string? _persistedEngineEndpoint;
     private StationProfile? _activeStationProfile;
+    private QsoConflictPresenter? _conflictPresenter;
+
+    internal QsoConflictPresenter? ConflictPresenter
+    {
+        get => _conflictPresenter;
+        set
+        {
+            _conflictPresenter = value;
+            RecentQsos.ConflictPresenter = value;
+            if (FullQsoCard is not null)
+            {
+                FullQsoCard.ConflictPresenter = value;
+            }
+        }
+    }
 
     [ObservableProperty]
     private bool _isSettingsOpen;
@@ -98,6 +113,9 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
 
     [ObservableProperty]
     private bool _isSyncing;
+
+    [ObservableProperty]
+    private UploadReconciliationViewModel? _uploadReview;
 
     [ObservableProperty]
     private string _syncStatusText = "Sync: never";
@@ -206,7 +224,9 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         _engine = _switchableEngine;
         RecentQsos = new RecentQsoListViewModel(_engine);
         RecentQsos.PropertyChanged += OnRecentQsosPropertyChanged;
-        Logger = new QsoLoggerViewModel(_engine);
+        Logger = new QsoLoggerViewModel(_engine, cwWpmAggregator: null,
+            pendingOperations: new PendingQsoOperations(_engine, PendingQsoOperations.DefaultDirectory));
+        Logger.RestoreRejectedDraft = OpenRejectedQsoCard;
         Logger.QsoLogged += OnQsoLogged;
         Logger.LoggerFocusRequested += OnLoggerFocusRequested;
         Logger.CwEpisodeBoundary += OnCwEpisodeBoundary;
@@ -237,6 +257,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         RecentQsos = new RecentQsoListViewModel(engine);
         RecentQsos.PropertyChanged += OnRecentQsosPropertyChanged;
         Logger = new QsoLoggerViewModel(engine);
+        Logger.RestoreRejectedDraft = OpenRejectedQsoCard;
         Logger.QsoLogged += OnQsoLogged;
         Logger.LoggerFocusRequested += OnLoggerFocusRequested;
         Logger.CwEpisodeBoundary += OnCwEpisodeBoundary;
@@ -413,6 +434,23 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
     }
 
     private bool CanSyncNow() => !IsSyncing && !IsWizardOpen;
+
+    [RelayCommand]
+    private async Task OpenUploadReviewAsync()
+    {
+        if (UploadReview is not null)
+        {
+            return;
+        }
+        var review = new UploadReconciliationViewModel(_engine);
+        review.CloseRequested = () =>
+        {
+            UploadReview = null;
+            GridFocusRequested?.Invoke(this, EventArgs.Empty);
+        };
+        UploadReview = review;
+        await review.RefreshCommand.ExecuteAsync(null);
+    }
 
     partial void OnIsSyncingChanged(bool value) => SyncNowCommand.NotifyCanExecuteChanged();
 
@@ -1236,10 +1274,26 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
             vm = FullQsoCardViewModel.ForNew(_engine, Logger, _activeStationProfile?.Clone());
         }
 
+        vm.ConflictPresenter = ConflictPresenter;
         vm.CloseRequested += OnFullQsoCardCloseRequested;
         vm.Saved += OnFullQsoCardSaved;
         FullQsoCard = vm;
         IsFullQsoCardOpen = true;
+    }
+
+    private bool OpenRejectedQsoCard(PendingQsoOperation operation)
+    {
+        if (IsFullQsoCardOpen)
+        {
+            return false;
+        }
+        var card = FullQsoCardViewModel.ForRestoredNew(_engine, Logger, operation);
+        card.ConflictPresenter = ConflictPresenter;
+        card.CloseRequested += OnFullQsoCardCloseRequested;
+        card.Saved += OnFullQsoCardSaved;
+        FullQsoCard = card;
+        IsFullQsoCardOpen = true;
+        return true;
     }
 
     [RelayCommand]

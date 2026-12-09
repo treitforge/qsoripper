@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+// The value selected for a conflicting field group.
+enum QsoMergeChoice {
+  QSO_MERGE_CHOICE_UNSPECIFIED = 0;
+  QSO_MERGE_CHOICE_CURRENT = 1;
+  QSO_MERGE_CHOICE_DRAFT = 2;
+}

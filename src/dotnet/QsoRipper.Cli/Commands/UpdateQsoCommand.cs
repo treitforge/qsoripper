@@ -1,3 +1,8 @@
+using System.Globalization;
+using System.Text.Json;
+using Google.Protobuf;
+using Google.Protobuf.Reflection;
+using Grpc.Core;
 using Grpc.Net.Client;
 using QsoRipper.Cli;
 using QsoRipper.Domain;
@@ -17,6 +22,10 @@ internal static class UpdateQsoCommand
         }
 
         var client = new LogbookService.LogbookServiceClient(channel);
+        if (args[0] == "--edit-stdin-v1")
+        {
+            return await RunProtectedAsync(channel, client, localId, args[1..]);
+        }
 
         var getResponse = await client.GetQsoAsync(new GetQsoRequest { LocalId = localId });
         if (getResponse.Qso is not { } qso)
@@ -65,6 +74,159 @@ internal static class UpdateQsoCommand
         }
 
         return 0;
+    }
+
+    private static async Task<int> RunProtectedAsync(GrpcChannel channel, LogbookService.LogbookServiceClient client,
+        string localId, string[] args)
+    {
+        StructuredQsoInput input;
+        try
+        {
+            using var stdin = Console.OpenStandardInput();
+            input = await StructuredQsoInput.ReadAsync(stdin, requireBase: true);
+        }
+        catch (FormatException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 1;
+        }
+        if (!TryBuildProtectedUpdate(localId, args, input, out var request, out var enrich, out var error))
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+        if (enrich)
+        { await EnrichFromLookup(channel, request!.Qso); }
+        try
+        {
+            var response = await client.MergeQsoUpdateAsync(request!);
+            return ReportProtectedResult(localId, response, Console.Out, Console.Error, request!.BaseQso, request.Qso);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Aborted)
+        {
+            Console.Error.WriteLine("The QSO could not be saved because it changed. Try again.");
+            return 2;
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Unimplemented)
+        {
+            Console.Error.WriteLine("The engine does not support protected QSO edits.");
+            return 1;
+        }
+    }
+
+    internal static int ReportProtectedResult(string localId, MergeQsoUpdateResponse response, TextWriter output, TextWriter errors,
+        QsoRecord? baseline = null, QsoRecord? draft = null)
+    {
+        if (response.Conflict is { } conflict)
+        {
+            if (baseline is null || draft is null || conflict.CurrentQso is null ||
+                !string.Equals(localId, conflict.CurrentQso.LocalId, StringComparison.Ordinal))
+            {
+                errors.WriteLine("The engine returned invalid conflict information.");
+                return 1;
+            }
+            output.Write("{\"conflict\":");
+            output.Write(JsonFormatter.Default.Format(conflict));
+            output.Write(",\"display\":[");
+            for (var i = 0; i < conflict.Groups.Count; i++)
+            {
+                if (i != 0)
+                { output.Write(','); }
+                var group = conflict.Groups[i];
+                output.Write("{\"label\":");
+                WriteJsonString(output, string.Join(", ", group.FieldPaths.Concat(group.ExtraFieldKeys.Select(static key => $"Extra: {key}"))));
+                output.Write(",\"original\":");
+                WriteJsonString(output, FormatConflictGroup(group, baseline));
+                output.Write(",\"current\":");
+                WriteJsonString(output, FormatConflictGroup(group, conflict.CurrentQso));
+                output.Write(",\"draft\":");
+                WriteJsonString(output, FormatConflictGroup(group, draft));
+                output.Write('}');
+            }
+            output.WriteLine("]}");
+            errors.WriteLine("The QSO changed in another client. Resolve the conflict before saving.");
+            return 2;
+        }
+        if (response.Qso is null)
+        {
+            errors.WriteLine("The engine did not return the updated QSO.");
+            return 1;
+        }
+        output.WriteLine($"Updated QSO: {localId}");
+        return 0;
+    }
+
+    private static void WriteJsonString(TextWriter output, string text)
+    {
+        output.Write('"');
+        output.Write(JsonEncodedText.Encode(text).ToString());
+        output.Write('"');
+    }
+
+    private static string FormatConflictGroup(QsoMergeConflictGroup group, QsoRecord qso)
+    {
+        var lines = new List<string>();
+        foreach (var path in group.FieldPaths)
+        {
+            FieldDescriptor? field = QsoRecord.Descriptor.FindFieldByName(path);
+            var value = field is null || field.IsMap || field.IsRepeated ? "(unavailable)"
+                : field.HasPresence && !field.Accessor.HasValue(qso) ? "(not set)"
+                : FormatConflictValue(field.Accessor.GetValue(qso));
+            lines.Add($"{path}: {value}");
+        }
+        foreach (var key in group.ExtraFieldKeys)
+        {
+            var value = qso.ExtraFields.TryGetValue(key, out var text)
+                ? $"\"{JsonEncodedText.Encode(text)}\"" : "(not set)";
+            lines.Add($"{key}: {value}");
+        }
+        return string.Join("\n", lines);
+    }
+
+    private static string FormatConflictValue(object value) => value switch
+    {
+        string text => $"\"{JsonEncodedText.Encode(text)}\"",
+        IMessage message => JsonFormatter.Default.Format(message),
+        IFormattable formatted => formatted.ToString(null, CultureInfo.InvariantCulture),
+        _ => value.ToString() ?? string.Empty,
+    };
+
+    internal static bool TryBuildProtectedUpdate(string localId, string[] args, StructuredQsoInput input,
+        out MergeQsoUpdateRequest? request, out bool enrich, out string? error)
+    {
+        request = null;
+        enrich = false;
+        if (input.BaseQso is not { } baseline || !string.Equals(localId, baseline.LocalId, StringComparison.Ordinal))
+        {
+            error = "The QSO edit baseline does not match the selected record.";
+            return false;
+        }
+        var desired = baseline.Clone();
+        if (!TryApplyUpdates(args, desired, ref enrich, out error))
+        { return false; }
+        if (input.ReplaceExtraFields)
+        {
+            desired.ExtraFields.Clear();
+            foreach (var field in input.ExtraFields)
+            { desired.ExtraFields.Add(field.Key, field.Value); }
+        }
+        request = new MergeQsoUpdateRequest { BaseQso = baseline.Clone(), Qso = desired };
+        if (input.ReviewedConflict is { } conflict)
+        {
+            if (conflict.CurrentQso is null || !string.Equals(localId, conflict.CurrentQso.LocalId, StringComparison.Ordinal) ||
+                input.Choices is null || input.Choices.Count != conflict.Groups.Count || conflict.Groups.Count == 0)
+            {
+                error = "The conflict information does not match the selected record.";
+                request = null;
+                return false;
+            }
+            request.ResolutionCurrent = conflict.CurrentQso.Clone();
+            for (var i = 0; i < conflict.Groups.Count; i++)
+            {
+                request.Resolutions.Add(new QsoMergeResolution { Group = conflict.Groups[i].Clone(), Choice = input.Choices[i] });
+            }
+        }
+        return true;
     }
 
     internal static bool TryApplyUpdates(string[] args, QsoRecord qso, ref bool enrich, out string? error)

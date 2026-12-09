@@ -2,6 +2,7 @@
 
 mod advanced_form;
 mod confirm_dialog;
+mod extra_fields;
 mod footer;
 mod header;
 mod help;
@@ -37,6 +38,24 @@ pub(crate) fn render_ui(app: &App, frame: &mut Frame) {
             .wrap(ratatui::widgets::Wrap { trim: true }),
             area,
         );
+        return;
+    }
+
+    if let Some(review) = &app.conflict_review {
+        crate::conflict::render(
+            frame,
+            area,
+            review,
+            app.pending_save.is_some(),
+            app.status_message
+                .as_ref()
+                .map(|status| status.text.as_str()),
+        );
+        return;
+    }
+
+    if let Some(state) = &app.reconciliation {
+        crate::reconciliation::render(frame, area, state);
         return;
     }
 
@@ -85,6 +104,51 @@ pub(crate) fn render_ui(app: &App, frame: &mut Frame) {
     if matches!(app.view, View::ConfirmPurge) {
         confirm_dialog::render_purge(frame);
     }
+    if let Some(editor) = &app.extra_fields_editor {
+        extra_fields::render(frame, area, editor);
+    }
+    if app.pending_load.is_some() || app.pending_rejected_load {
+        let width = area.width.min(68);
+        let height = area.height.min(7);
+        let popup = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        frame.render_widget(ratatui::widgets::Clear, popup);
+        frame.render_widget(Paragraph::new("Loading this QSO will replace your unsaved draft.\n\nY / Enter: Replace     N / Esc: Keep draft")
+            .block(Block::bordered().title(" Replace unsaved draft? "))
+            .wrap(ratatui::widgets::Wrap { trim: true }), popup);
+    }
+    if app.pending_rejected_discard {
+        render_rejected_discard(app, frame, area);
+    }
+}
+
+fn render_rejected_discard(app: &App, frame: &mut Frame, area: Rect) {
+    let width = area.width.min(68);
+    let height = area.height.min(7);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let callsign = app
+        .rejected_creates
+        .first()
+        .and_then(|request| request.qso.as_ref())
+        .map_or("unknown", |qso| qso.worked_callsign.as_str());
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "Discard saved draft for {callsign}?\n\nY / Enter: Discard     N / Esc: Keep draft"
+        ))
+        .block(Block::bordered().title(" Discard rejected draft? "))
+        .wrap(ratatui::widgets::Wrap { trim: true }),
+        popup,
+    );
 }
 
 /// Render the status bar (QSO log / error feedback).
@@ -103,11 +167,51 @@ fn render_status_bar(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) 
             &msg.text,
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ))
-    } else if app.pending_save.is_some() {
+    } else if app.pending_save.is_some() || app.pending_create.is_some() {
         Line::from(Span::styled(
             "Saving QSO...",
             Style::default().fg(Color::Yellow),
         ))
+    } else if !app.unresolved_creates.is_empty() {
+        let callsign = app
+            .unresolved_creates
+            .first()
+            .and_then(|request| request.qso.as_ref())
+            .map_or("unknown", |qso| qso.worked_callsign.as_str());
+        Line::from(Span::styled(
+            format!(
+                "{} UNKNOWN save(s). F9 retries {callsign}",
+                app.unresolved_creates.len()
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else if app.update_unknown.is_some() {
+        Line::from(Span::styled(
+            "QSO update UNKNOWN. Save again to check",
+            Style::default().fg(Color::Yellow),
+        ))
+    } else if app.operation_storage_error.is_some() {
+        Line::from(Span::styled(
+            "Pending QSO storage unavailable",
+            Style::default().fg(Color::Red),
+        ))
+    } else if !app.rejected_creates.is_empty() {
+        let callsign = app
+            .rejected_creates
+            .first()
+            .and_then(|request| request.qso.as_ref())
+            .map_or("unknown", |qso| qso.worked_callsign.as_str());
+        Line::from(Span::styled(
+            format!(
+                "{} rejected draft(s). F9 restore {callsign}, F12 discard",
+                app.rejected_creates.len()
+            ),
+            Style::default().fg(Color::Yellow),
+        ))
+    } else if let Some(notice) = &app.create_notice {
+        Line::from(Span::styled(notice, Style::default().fg(Color::Yellow)))
     } else {
         Line::from(Span::styled("Ready", Style::default().fg(Color::DarkGray)))
     };
@@ -130,6 +234,45 @@ mod tests {
 
     fn make_app() -> App {
         App::new("http://localhost:50051".to_string())
+    }
+
+    #[test]
+    fn unknown_save_shows_the_retry_target_at_minimum_width() {
+        use qsoripper_core::proto::qsoripper::{domain::QsoRecord, services::LogQsoOnceRequest};
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = make_app();
+        app.unresolved_creates.push(LogQsoOnceRequest {
+            qso: Some(QsoRecord {
+                worked_callsign: "K1TEST".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        terminal
+            .draw(|frame| super::render_ui(&app, frame))
+            .unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("UNKNOWN save"));
+        assert!(screen.contains("F9 retries K1TEST"));
+    }
+
+    #[test]
+    fn structured_extra_editor_renders_on_small_and_large_terminals() {
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = make_app();
+            app.extra_fields_editor = Some(crate::extra_fields::ExtraFieldsEditor::new(
+                &std::collections::HashMap::from([("APP_TEST".into(), "one\ntwo".into())]),
+            ));
+            terminal
+                .draw(|frame| super::render_ui(&app, frame))
+                .unwrap();
+            let screen = screen_text(&terminal);
+            assert!(screen.contains("Extra fields"));
+            assert!(screen.contains("Ctrl+N Add"));
+            assert!(screen.contains("Ctrl+S Apply"));
+            assert!(screen.contains("APP_TEST"));
+        }
     }
 
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {
@@ -252,6 +395,26 @@ mod tests {
         app.view = View::Advanced;
         app.form.advanced_tab = AdvancedTab::Lookup;
         terminal.draw(|f| super::render_ui(&app, f)).unwrap();
+    }
+
+    #[test]
+    fn render_unverified_imported_grid_until_changed() {
+        use qsoripper_core::proto::qsoripper::domain::QsoRecord;
+        let mut terminal = make_terminal();
+        let mut app = make_app();
+        app.view = View::Advanced;
+        app.form.advanced_tab = AdvancedTab::Lookup;
+        app.form.worked_grid = "FN31".into();
+        app.editing_source_record = Some(QsoRecord {
+            worked_grid: Some("FN31".into()),
+            worked_grid_unverified: true,
+            ..Default::default()
+        });
+        terminal.draw(|f| super::render_ui(&app, f)).unwrap();
+        assert!(screen_text(&terminal).contains("Grid unverified"));
+        app.form.worked_grid = "EN80".into();
+        terminal.draw(|f| super::render_ui(&app, f)).unwrap();
+        assert!(!screen_text(&terminal).contains("Grid unverified"));
     }
 
     #[test]

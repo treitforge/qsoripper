@@ -4,7 +4,7 @@ internal static class CliCommandMetadata
 {
     public static bool UsesPrimaryArgument(string? command)
     {
-        return command is "lookup" or "stream-lookup" or "cache-check" or "log" or "get" or "update" or "delete" or "restore" or "import" or "import-cabrillo";
+        return command is "lookup" or "stream-lookup" or "cache-check" or "log" or "get" or "update" or "delete" or "restore" or "import" or "import-cabrillo" or "pending-get" or "pending-retry" or "pending-ack";
     }
 
     public static bool RequiresPrimaryArgument(string? command)

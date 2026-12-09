@@ -78,6 +78,18 @@ fn help_lines() -> Vec<Line<'static>> {
         "Switch advanced card sections",
     ));
     lines.push(binding("F10 / Alt+Enter  ", "Log the QSO"));
+    lines.push(binding(
+        "F11              ",
+        "Review unresolved remote uploads",
+    ));
+    lines.push(binding(
+        "F12              ",
+        "Discard a rejected draft after confirmation",
+    ));
+    lines.push(binding(
+        "F9               ",
+        "Retry an unknown save or restore a rejected draft",
+    ));
     lines.push(binding("F7               ", "Reset QSO start time to now"));
     lines.push(binding(
         "F8               ",

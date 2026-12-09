@@ -227,18 +227,18 @@ internal sealed partial class CallsignCardViewModel : ObservableObject
             else
             {
                 IsError = true;
-                ErrorMessage = result.ErrorMessage ?? $"Lookup failed ({result.State}).";
+                ErrorMessage = "Lookup error";
             }
         }
-        catch (Grpc.Core.RpcException ex)
+        catch (Grpc.Core.RpcException)
         {
             IsError = true;
-            ErrorMessage = $"Lookup error: {ex.Status.Detail}";
+            ErrorMessage = "Lookup error";
         }
-        catch (InvalidOperationException ex)
+        catch (InvalidOperationException)
         {
             IsError = true;
-            ErrorMessage = $"Lookup error: {ex.Message}";
+            ErrorMessage = "Lookup error";
         }
         finally
         {

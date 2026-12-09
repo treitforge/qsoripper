@@ -983,6 +983,16 @@ static void test_extract_object_exact_boundary(void)
     ASSERT_STR_EQ("{\"a\":1}", v); free(v);
 }
 
+static void test_get_array_by_key(void)
+{
+    char *array = json_get_array("{\"other\":[1],\"display\":[{\"label\":\"a]b\"}]}", "display");
+    ASSERT_STR_EQ("[{\"label\":\"a]b\"}]", array);
+    free(array);
+    array = json_get_array("{\"display\":[{}", "display");
+    ASSERT_NULL(array);
+    free(array);
+}
+
 int main(void)
 {
     printf("=== JSON Parser Tests ===\n\n");
@@ -1039,6 +1049,7 @@ int main(void)
     test_value_boundary_chars();
     test_repeated_keys();
     test_extract_object_exact_boundary();
+    test_get_array_by_key();
 
     printf("\n=== Results: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;

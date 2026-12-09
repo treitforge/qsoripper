@@ -11,8 +11,32 @@ internal static class LogQsoCommand
 {
     public static async Task<int> RunAsync(GrpcChannel channel, string callsign, string[] args)
     {
+        StructuredQsoInput? structured = null;
+        var protectedCreate = args.Length > 0 && args[0] == "--protected-stdin-v1";
+        if (args.Length > 0 && (args[0] == "--extra-stdin-v1" || protectedCreate))
+        {
+            try
+            {
+                using var stdin = Console.OpenStandardInput();
+                structured = await StructuredQsoInput.ReadAsync(stdin, requireBase: false);
+            }
+            catch (FormatException ex)
+            {
+                if (protectedCreate)
+                {
+                    return ProtectedCreateCommand.WriteOutcome(Console.Out, new PendingCreateOutcome("not_sent"));
+                }
+                Console.Error.WriteLine(ex.Message);
+                return 1;
+            }
+            args = args[1..];
+        }
         if (!TryBuildQso(callsign, args, out var qso, out var noEnrich, out var fromRig, out var error))
         {
+            if (protectedCreate)
+            {
+                return ProtectedCreateCommand.WriteOutcome(Console.Out, new PendingCreateOutcome("not_sent"));
+            }
             if (error is not null)
             {
                 Console.Error.WriteLine(error);
@@ -26,17 +50,32 @@ internal static class LogQsoCommand
         }
 
         var requestQso = qso!;
+        if (structured is not null)
+        {
+            foreach (var field in structured.ExtraFields)
+            {
+                requestQso.ExtraFields.Add(field.Key, field.Value);
+            }
+        }
 
         if (fromRig)
         {
             if (!await ApplyRigSnapshotFromEngine(channel, requestQso))
             {
+                if (protectedCreate)
+                {
+                    return ProtectedCreateCommand.WriteOutcome(Console.Out, new PendingCreateOutcome("not_sent"));
+                }
                 return 1;
             }
         }
 
         if (requestQso.Band == Band.Unspecified || requestQso.Mode == Mode.Unspecified)
         {
+            if (protectedCreate)
+            {
+                return ProtectedCreateCommand.WriteOutcome(Console.Out, new PendingCreateOutcome("not_sent"));
+            }
             Console.Error.WriteLine("Band and mode are required. Provide them as positional args, with --band/--mode flags, or use --from-rig.");
             return 1;
         }
@@ -46,6 +85,11 @@ internal static class LogQsoCommand
         if (!noEnrich)
         {
             await EnrichFromLookup(channel, requestQso);
+        }
+
+        if (protectedCreate)
+        {
+            return await ProtectedCreateCommand.CreateAsync(channel, requestQso);
         }
 
         var client = new LogbookService.LogbookServiceClient(channel);

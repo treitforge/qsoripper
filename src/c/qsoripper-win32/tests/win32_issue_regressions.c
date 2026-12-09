@@ -53,8 +53,18 @@ int qsr_test_ui_text_to_wide(const char *text, wchar_t *wbuf, int wbuf_len);
 UINT qsr_test_ui_text_codepage(void);
 void qsr_test_reset_state(void);
 void qsr_test_set_backend_ffi(struct QsrClient *client, fn_qsr_log_qso log_qso_fn, fn_qsr_update_qso update_qso_fn);
+void qsr_test_set_pending_count(int count);
+void qsr_test_set_safe_log_result(int result);
+void qsr_test_disable_safe_log(void);
+int qsr_test_safe_dispatch(void);
+void qsr_test_complete_log_unknown(void);
+void qsr_test_complete_log_rejected(void);
+int qsr_test_restored_pending_allowed(const char *restored, const char *pending, int count);
+int qsr_test_cli_saved_operation(const char *json, const char *expected);
+int qsr_test_upload_logid_frame(const char *logid, unsigned char **frame, size_t *frame_len);
 void qsr_test_set_report_exports(fn_qsr_log_qso_hz_reports log_fn, fn_qsr_update_qso_hz_reports update_fn);
 int qsr_test_dispatch_report_save(int is_update, uint64_t hz, const char *sent, const char *received, uint32_t changes);
+int qsr_test_unchanged_extra_dispatch(void);
 void qsr_test_set_log_in_progress(int active);
 void qsr_test_set_backend_ffi_get_delete_weather(struct QsrClient *client, fn_qsr_get_qso get_qso_fn, fn_qsr_delete_qso delete_qso_fn, fn_qsr_get_space_weather get_space_weather_fn);
 void qsr_test_set_form_basics(const char *callsign, const char *date, const char *time_str);
@@ -131,6 +141,7 @@ void qsr_test_cli_prepare_new_qso(void);
 int qsr_test_cli_set_field(const char *name, const char *value);
 int qsr_test_cli_build(char *cmd, size_t size, int is_update);
 int qsr_test_cli_load_qso_json(const char *json);
+int qsr_test_grid_unverified(void);
 int qsr_test_cli_parse_summary(const char *json, struct QsrQsoSummary *output);
 int qsr_test_cli_parse_lookup(const char *json, struct QsrLookupResult *output);
 void qsr_test_cli_parse_rig(const char *json, struct QsrRigStatus *output);
@@ -424,6 +435,25 @@ static int32_t not_found_lookup(struct QsrClient *client, const char *callsign, 
     return 0;
 }
 
+static int32_t provider_error_lookup(struct QsrClient *client, const char *callsign, struct QsrLookupResult *result)
+{
+    (void)client;
+    (void)callsign;
+    snprintf((char *)result->error_msg, sizeof(result->error_msg), "%s", "sensitive-marker");
+    return 0;
+}
+
+static int test_provider_error_hides_details(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+    qsr_test_run_ffi_lookup((struct QsrClient *)1, provider_error_lookup, "K1ABC");
+    if (strcmp(qsr_test_lookup_error(), "Callsign lookup failed") != 0)
+        return fail("provider error details were exposed or no error was shown");
+    if (qsr_test_lookup_not_found()) return fail("provider error was shown as not found");
+    return 0;
+}
+
 static int test_ffi_lookup_unavailable_or_failed_retries(void)
 {
     qsr_test_reset_state();
@@ -517,6 +547,39 @@ static int test_invalid_frequency_keeps_draft(void)
         if (strcmp(qsr_test_get_callsign(), "K1ABC") != 0)
             return fail("invalid frequency cleared the draft");
     }
+    return 0;
+}
+
+static int test_protected_create_preserves_unresolved_draft(void)
+{
+    qsr_test_reset_state();
+    qsr_test_set_backend_ffi((struct QsrClient *)0x1, stub_log_qso, stub_update_qso);
+    qsr_test_set_form_basics("K1ABC", "2026-01-02", "03:04");
+    qsr_test_set_pending_count(1);
+    qsr_test_invoke_log_qso();
+    if (!strstr(qsr_test_get_status(), "pending QSOs") || strcmp(qsr_test_get_callsign(), "K1ABC"))
+        return fail("pending operation did not preserve and block duplicate draft");
+    qsr_test_set_pending_count(0);
+    qsr_test_disable_safe_log();
+    qsr_test_invoke_log_qso();
+    if (!strstr(qsr_test_get_status(), "updated backend") || strcmp(qsr_test_get_callsign(), "K1ABC"))
+        return fail("old backend did not fail closed");
+    qsr_test_set_backend_ffi((struct QsrClient *)0x1, stub_log_qso, stub_update_qso);
+    qsr_test_set_safe_log_result(-2);
+    if (qsr_test_safe_dispatch() != -2) return fail("unknown save was treated as a failure");
+    qsr_test_capture_submitted_form();
+    qsr_test_complete_log_unknown();
+    if (!strstr(qsr_test_get_status(), "unknown") || strcmp(qsr_test_get_callsign(), "K1ABC"))
+        return fail("unknown save did not preserve the draft");
+    qsr_test_capture_submitted_form();
+    qsr_test_set_form_basics("K1LATER", "2026-01-02", "03:05");
+    qsr_test_complete_log_rejected();
+    if (!strstr(qsr_test_get_status(), "rejected") || strcmp(qsr_test_get_callsign(), "K1LATER"))
+        return fail("rejected save replaced a later draft");
+    if (!qsr_test_restored_pending_allowed("11111111-1111-4111-8111-111111111111", "11111111-1111-4111-8111-111111111111", 1) ||
+        qsr_test_restored_pending_allowed("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", 1) ||
+        qsr_test_restored_pending_allowed("11111111-1111-4111-8111-111111111111", "11111111-1111-4111-8111-111111111111", 2))
+        return fail("restored draft ignored another pending operation");
     return 0;
 }
 
@@ -781,8 +844,16 @@ static int test_freq_field_fits_vhf_radio_style_frequency(void)
 
 static int test_legacy_two_digit_radio_frequency_tail_still_parses(void)
 {
+    if (qsr_test_parse_freq_hz("14.225.1") != 14225100ULL) {
+        return fail("One-digit radio frequency tail did not parse as hundreds of Hz");
+    }
     if (qsr_test_parse_freq_hz("14.225.12") != 14225120ULL) {
         return fail("Legacy two-digit radio frequency tail did not parse as tens of Hz");
+    }
+    if (qsr_test_parse_freq_hz("14.225.01") != 14225010ULL ||
+        qsr_test_parse_freq_hz("14.225.001") != 14225001ULL ||
+        qsr_test_parse_freq_hz("14.225.123") != 14225123ULL) {
+        return fail("Radio frequency tail precision changed");
     }
     return 0;
 }
@@ -1340,7 +1411,7 @@ static int test_cli_command_contract_and_preservation(void)
     qsr_test_cli_set_field("grid", "CN87");
     qsr_test_cli_set_field("country", "United States");
     if (!qsr_test_cli_build(cmd, sizeof(cmd), 0)) return fail("CLI log command did not build");
-    if (!strstr(cmd, "log  \"N0TST\"  \"20M\"  \"SSB\"") ||
+    if (!strstr(cmd, "log  \"N0TST\" --protected-stdin-v1  \"20M\"  \"SSB\"") ||
         !strstr(cmd, "--freq \"14.225.123\"") ||
         !strstr(cmd, "--time-off \"2026-12-01T00:10:00Z\"") ||
         !strstr(cmd, "--notes \"--json\"") || !strstr(cmd, "--grid \"CN87\"") ||
@@ -1373,6 +1444,23 @@ static int test_cli_command_contract_and_preservation(void)
 
 static int test_cli_json_contracts(void)
 {
+    unsigned char *frame = NULL;
+    size_t frame_len = 0;
+    const unsigned char expected_frame[] = "QSU1\n5\nA\xC3\xA9Z!";
+    if (!qsr_test_upload_logid_frame("A\xC3\xA9Z!", &frame, &frame_len) ||
+        frame_len != sizeof(expected_frame) - 1 || memcmp(frame, expected_frame, frame_len)) {
+        free(frame); return fail("upload LOGID frame did not preserve UTF-8 bytes");
+    }
+    free(frame);
+    if (qsr_test_upload_logid_frame("", &frame, &frame_len)) { free(frame); return fail("empty LOGID was accepted"); }
+    const char *operation = "11111111-1111-4111-8111-111111111111";
+    const char *saved = "{\"status\":\"saved\",\"operationId\":\"11111111-1111-4111-8111-111111111111\","
+        "\"localId\":\"22222222-2222-4222-8222-222222222222\",\"qsoState\":1}";
+    if (!qsr_test_cli_saved_operation(saved, operation) ||
+        qsr_test_cli_saved_operation(saved, "33333333-3333-4333-8333-333333333333") ||
+        qsr_test_cli_saved_operation("{\"status\":\"saved\"}", NULL) ||
+        qsr_test_cli_saved_operation("{\"status\":\"saved\",\"qsoState\":99}", NULL))
+        return fail("CLI create result did not validate identity and state");
     const char *qso = "{\"localId\":\"id-1\",\"workedCallsign\":\"N0TST\","
         "\"utcTimestamp\":\"2026-11-30T23:50:15Z\",\"band\":\"BAND_20M\","
         "\"mode\":\"MODE_SSB\",\"rstSent\":{\"raw\":\"59\"},"
@@ -1405,9 +1493,24 @@ static int test_cli_json_contracts(void)
     return 0;
 }
 
+static int test_imported_grid_marker(void)
+{
+    const char *json = "{\"qso\":{\"localId\":\"test-id\",\"workedCallsign\":\"W1AW/8\","
+        "\"band\":\"BAND_20M\",\"mode\":\"MODE_CW\",\"workedGrid\":\"FN31\","
+        "\"workedGridUnverified\":true}}";
+    qsr_test_cli_prepare_new_qso();
+    if (!qsr_test_cli_load_qso_json(json) || !qsr_test_grid_unverified())
+        return fail("Imported grid marker was not displayed");
+    if (!qsr_test_cli_set_field("grid", "EN80") || qsr_test_grid_unverified())
+        return fail("Edited grid retained its imported marker");
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
+    failures += test_imported_grid_marker();
+    if (!qsr_test_unchanged_extra_dispatch()) failures += fail("unchanged structured fields were sent as a replacement");
     if (test_cli_command_contract_and_preservation() != 0) failures++;
     if (test_cli_json_contracts() != 0) failures++;
     if (test_failed_save_preserves_form() != 0) failures++;
@@ -1428,11 +1531,13 @@ int main(void)
     if (test_loading_qso_clears_previous_qth() != 0) failures++;
     if (test_failed_lookup_shows_error_and_schedules_retry() != 0) failures++;
     if (test_ffi_lookup_unavailable_or_failed_retries() != 0) failures++;
+    if (test_provider_error_hides_details() != 0) failures++;
     if (test_obsolete_lookup_failure_does_not_retry() != 0) failures++;
     if (test_clear_form_resets_lookup_status() != 0) failures++;
     if (test_portable_lookup_does_not_fill_grid() != 0) failures++;
     if (test_invalid_end_time_keeps_draft() != 0) failures++;
     if (test_invalid_frequency_keeps_draft() != 0) failures++;
+    if (test_protected_create_preserves_unresolved_draft() != 0) failures++;
     if (test_legacy_backend_rejects_fractional_frequency() != 0) failures++;
     if (test_invalid_numeric_fields_report_the_field_and_keep_draft() != 0) failures++;
     if (test_optional_uint_validation_matches_ffi() != 0) failures++;

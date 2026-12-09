@@ -137,8 +137,11 @@ The primary QSO CRUD and sync surface. This is the most critical service in the 
 
 | RPC | Request | Response | Mode |
 |---|---|---|---|
+| `GetLogbookIdentity` | `GetLogbookIdentityRequest` | `GetLogbookIdentityResponse` | Unary |
+| `LogQsoOnce` | `LogQsoOnceRequest` | `LogQsoOnceResponse` | Unary |
 | `LogQso` | `LogQsoRequest` | `LogQsoResponse` | Unary |
 | `UpdateQso` | `UpdateQsoRequest` | `UpdateQsoResponse` | Unary |
+| `MergeQsoUpdate` | `MergeQsoUpdateRequest` | `MergeQsoUpdateResponse` | Unary |
 | `DeleteQso` | `DeleteQsoRequest` | `DeleteQsoResponse` | Unary |
 | `RestoreQso` | `RestoreQsoRequest` | `RestoreQsoResponse` | Unary |
 | `PurgeDeletedQsos` | `PurgeDeletedQsosRequest` | `PurgeDeletedQsosResponse` | Unary |
@@ -148,8 +151,62 @@ The primary QSO CRUD and sync surface. This is the most critical service in the 
 | `SyncWithQrz` | `SyncWithQrzRequest` | `stream SyncWithQrzResponse` | Server-streaming |
 | `SyncWithLotw` | `SyncWithLotwRequest` | `stream SyncWithLotwResponse` | Server-streaming |
 | `GetSyncStatus` | `GetSyncStatusRequest` | `GetSyncStatusResponse` | Unary |
+| `ListUnresolvedUploads` | `ListUnresolvedUploadsRequest` | `ListUnresolvedUploadsResponse` | Unary |
+| `ResolveUnresolvedUpload` | `ResolveUnresolvedUploadRequest` | `ResolveUnresolvedUploadResponse` | Unary |
 | `ImportAdif` | `stream ImportAdifRequest` | `ImportAdifResponse` | Client-streaming |
 | `ExportAdif` | `ExportAdifRequest` | `stream ExportAdifResponse` | Server-streaming |
+
+#### GetLogbookIdentity
+
+Return the stable UUID of the current logbook. The identity stays with the logbook data across engine restarts and engine implementations. A different logbook has a different identity.
+
+#### LogQsoOnce
+
+This RPC gives a client a safe way to retry an uncertain local create. The client supplies a non-nil operation UUID, the expected logbook UUID, the QSO, and the requested sync flags. The client keeps these values unchanged for each retry.
+
+The engine rejects a different logbook identity with `FAILED_PRECONDITION`. It computes the version-one SHA-256 digest from the complete submitted QSO and the sync flags. The digest uses the `qsoripper-log-once-v1` prefix, canonical protobuf field order, and sorted map entries. The operation UUID and logbook UUID are not part of the digest.
+
+The engine commits the QSO and operation journal entry in one storage transaction. It returns `INSERTED` for the first commit. A retry with the same UUID and digest returns `REPLAYED` and the original local ID. A retry with the same UUID and a different digest returns `ALREADY_EXISTS`. Replay does not require an active station and does not repeat remote sync.
+
+If QSO validation fails, the engine can atomically record a rejected operation instead of creating a QSO. It returns `REJECTED` only when the journal proves that the operation cannot create a QSO. Concurrent requests with the same UUID return the result that won the storage transaction. A retry of a rejected operation returns `REJECTED`. The client can discard its pending request after a valid `REJECTED` response and submit a corrected QSO with a new operation UUID. A rejected response has an empty local ID and unspecified QSO and sync states. It has no remote ID or error fields. Errors do not prove rejection and leave the save status unknown.
+
+The operation journal remains for the lifetime of the logbook. It remains after a soft delete or purge. The response reports whether the QSO is active, deleted, or purged. After purge, the journal retains the digest, IDs, and sync states, but no QSO contents or remote QSO ID.
+
+A rejected operation retains only the operation UUID and request digest. Its journal entry has an empty local ID, zero sync states, and no remote ID. Both engine implementations must interpret this entry as rejected.
+
+The response reports each requested remote sync as succeeded, failed, or unknown. Failed means that the engine did not send the upload. Unknown means that the remote service may have accepted it. A pending operation reports unknown. A sync that the client did not request reports not requested. A lost response or internal error leaves the local save status unknown. The client can retry the same frozen request against the same logbook without creating a duplicate.
+
+`LogQso` remains available for legacy clients. It does not provide this retry guarantee. Clients must not fall back to `LogQso` for an uncertain `LogQsoOnce` request.
+
+#### ListUnresolvedUploads
+
+Return the remote upload attempts that have no confirmed result. The request supplies the expected logbook UUID. The engine rejects a different UUID with `FAILED_PRECONDITION`.
+
+Each item identifies the QSO, provider, and attempt revision. The attempted QSO and attempt time help the operator find the remote record. The revision is an opaque value that changes for each new attempt.
+
+`IN_FLIGHT` means that the sender holds the upload lock. `UNKNOWN` means that the sender no longer holds the lock and the engine cannot prove the remote result. The engine must treat a lock error as an inability to resolve the item. The engine must not report a successful resolution when it cannot establish that the sender stopped.
+
+#### ResolveUnresolvedUpload
+
+Record the operator's decision for one unknown upload. The request supplies the expected logbook UUID, QSO ID, provider, attempt revision, and action. The engine rejects a different logbook UUID with `FAILED_PRECONDITION`. It rejects a stale revision with `ABORTED`. It rejects an active upload with `FAILED_PRECONDITION`.
+
+The engine takes the same provider and QSO lock as the sender before it checks the revision. It retains this lock until it commits the decision. The operation does not contact the remote provider. The decision, the upload claim, the related create journal, and QSO sync metadata change in one local transaction. The engine retains an audit record of the decision.
+
+For `ALREADY_UPLOADED`, the operator confirms that the attempted QSO exists in the remote log. QRZ requires a verified, non-empty `qrz_logid`. The engine links that ID to the QSO. LoTW records an uploaded status, not a confirmation. The engine preserves local edits made after the attempt. If the current QSO differs from the uploaded record, its sync state must show that it has changed.
+
+For `VERIFIED_NOT_UPLOADED_ALLOW_RETRY`, the operator confirms that the attempted QSO is absent from the remote log. The engine removes the block on a later upload. The resolution does not initiate that upload. The engine rejects an unsupported action or a QRZ ID that is not applicable to the decision with `INVALID_ARGUMENT`.
+
+#### Remote upload claims
+
+Before a provider send, the engine takes a provider and QSO lock. Under that lock, it atomically checks the current QSO and records an upload claim. The claim identifies the attempt and the QSO snapshot sent to the provider. The engine keeps the lock until it commits the result or stops the send. The primary logbook transaction must not stay open during network I/O.
+
+The engine must not send a second upload for the same provider and QSO while an unresolved claim exists. A crash or uncertain provider result leaves the claim for manual reconciliation. The engine must not expire an unknown claim by time alone. A failure that occurs before the send can release the claim and permit a later attempt.
+
+Cooperating engines that share a logbook must use the same lock and claim state. A process exit must release its lock without removing an unresolved claim. Lock or storage errors must prevent the send. Engines must report blocked uploads in the sync result. Legacy engines do not provide this coordination.
+
+All engines that use one logbook at the same time must support upload claims. Use one canonical path for the SQLite logbook. Distinct hard-link names for one logbook are not supported.
+
+The engine must reject a purge of a QSO that has an unresolved upload. The error must direct the operator to reconcile the upload first. After reconciliation, a purge removes the attempted QSO snapshot and audit content. The engine retains only the records needed to preserve operation integrity.
 
 #### LogQso
 
@@ -159,6 +216,10 @@ Creates a new QSO record in the local logbook.
 1. Generate a new `local_id` (UUID v4).
 2. Normalize the `worked_callsign` (trim whitespace, convert to uppercase).
 3. Validate required fields: `worked_callsign`, `band`, `mode`, `utc_timestamp` must be present and non-default.
+   If an RST component is present, `readability` MUST be 1 through 5.
+   The `strength` and `tone` components MUST be 1 through 9 when present.
+   A signed digital value can use `raw` without structured components.
+   A worked latitude, longitude, or altitude value MUST be finite when present.
 4. Stamp `station_callsign` from the active station profile.
 5. Capture a `StationSnapshot` from the active station context and attach it to the QSO.
 6. Set `created_at` and `updated_at` to the current UTC time.
@@ -227,6 +288,11 @@ Updates an existing QSO record by `local_id`.
    Clients that need the stored row call `GetQso`.
 
 The engine preserves all engine-owned fields from the existing row.
+For an RST component that a client changes, apply the `LogQso` range rules.
+The engine MUST preserve an unchanged legacy component even if it is outside those ranges.
+The engine MUST preserve an unchanged nonfinite legacy worked coordinate.
+An added or changed worked coordinate MUST be finite.
+These client validation rules do not change ADIF import behavior.
 These fields include `local_id`, `station_callsign`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
 They also include sync state, delete state, and optional QRZ linkage.
 The engine resolves records only by `local_id`.
@@ -243,6 +309,16 @@ This requirement includes a QRZ enrichment change.
 - `NOT_FOUND` - no QSO with the given `local_id`.
 - `INVALID_ARGUMENT` - invalid field values.
 - `INTERNAL` - storage write failure.
+
+#### MergeQsoUpdate
+
+The client sends the original QSO and its edited QSO. Both records identify the same local QSO. The engine compares the original, draft, and current records. It applies non-overlapping changes and preserves engine-owned fields. It treats each extra-field key as a separate value.
+
+Related values form conflict groups. These include band and frequency, mode and submode, receive band and frequency, and start and end time. Callsign changes can also form a group with station enrichment fields. When both clients change a group to different values, the engine returns the current QSO and the conflicting groups. It does not commit the draft or start sync.
+
+The operator chooses the current value or draft value for each complete conflict group. The client retries with those choices and the exact current QSO from the conflict response. If the current QSO changed again, the engine returns a new conflict response. The client must compare the new values before it retries. The engine uses an atomic comparison and update to prevent a change between its comparison and commit.
+
+The engine returns the stored QSO after a successful update and any requested sync. The legacy `UpdateQso` RPC remains available and accepts a full replacement without the original record. Legacy updates do not get the concurrent merge guarantee.
 
 #### DeleteQso
 
@@ -391,7 +467,7 @@ The server stream MUST contain a terminal response with `complete=true`. Engines
 | `error` | `string` (optional) | Accumulated error summary if any phase encountered failures. |
 | `remote_deletes_pushed` | `uint32` | Number of pending remote deletes successfully pushed to QRZ (Phase 2.5). |
 | `deletes_skipped_remote` | `uint32` | Number of download records skipped because they matched a soft-deleted local row (Phase 1). |
-| `duplicate_replaces` | `uint32` | INSERT uploads retried successfully as REPLACE after QRZ reported a duplicate. |
+| `duplicate_replaces` | `uint32` | Legacy counter. Engines that follow this specification return zero. |
 
 **Error semantics:**
 - `FAILED_PRECONDITION` - QRZ logbook credentials are not configured. The engine returns this value before the first stream message.
@@ -459,6 +535,21 @@ Imports QSO records from a client-streamed ADIF payload.
 3. Parse the ADIF document into individual QSO records.
 4. For each parsed QSO, generate a `local_id`, normalize fields, and insert into storage.
 5. Return `records_imported`, `records_skipped`, `records_updated`, and sanitized warning strings. The response has no separate total or error fields.
+
+For a refresh, read the current QSO and merge the import into that record.
+Commit the result only if the current QSO has not changed.
+If another writer changes the QSO, read it again and repeat the merge.
+If the matched QSO is deleted, unavailable, or no longer matches, skip it and report a warning.
+If repeated writes prevent the update, skip it and report a warning.
+
+If imported or refreshed records have slash callsigns and nonempty source grids,
+include their count in one warning. Do not include skipped records in that count.
+Preserve the supplied grids. The import does not verify their source locations.
+Set `worked_grid_unverified` on each accepted slash-call record with a source grid.
+Keep this marker with the grid through storage and unrelated edits.
+Clear the marker when an operator changes the grid.
+Apply the same marker to grids downloaded from QRZ.
+An unset marker does not mean that a location has been verified.
 
 **Duplicate handling:** The engine must compare the station callsign, worked callsign, band, and mode.
 It must also compare compatible submode, frequency, and UTC timestamp values.
@@ -2017,12 +2108,24 @@ QRZ can temporarily return the old copy.
      This pass decreases the number of modified rows without a log ID.
 3. Accept both `RESULT=OK` (insert) and `RESULT=REPLACE` (update) as success indicators when parsing the QRZ response.
 4. On success, set `sync_status = SYNCED` and store the returned `LOGID` (or the supplied one for a REPLACE that echoes nothing) in `qrz_logid`.
-5. On per-QSO failure, log the error and continue with remaining QSOs.
+5. If QRZ reports a duplicate for an INSERT without a known `qrz_logid`, do not send REPLACE.
+   Keep the upload claim for manual review.
+   Report a sanitized message that asks the operator to check the remote log.
+   Do not include provider error details in this message.
+6. On other per-QSO failures, report the error and continue with remaining QSOs.
+
+A QRZ download MUST NOT merge into a QSO with an unresolved QRZ upload claim.
+The engine MUST check the QSO snapshot and the claim in the same storage operation.
+A guarded download merge MUST NOT link a QRZ log ID that belongs to another local QSO.
 
 #### Phase 2.5: Push pending remote deletes
 
 1. Query local QSOs where `deleted_at IS NOT NULL AND pending_remote_delete = true AND qrz_logid` is non-empty.
-2. For each such row, call the QRZ logbook API `ACTION=DELETE&KEY=<api_key>&LOGID=<qrz_logid>`.
+2. For each such row, take the shared QRZ and QSO lease.
+   Read the current row again under the lease.
+   Send `ACTION=DELETE&KEY=<api_key>&LOGIDS=<qrz_logid>` only when the current row still requests that remote delete.
+   Record the delete attempt before the send.
+   Keep the lease until the engine records the result.
 3. Treat the following responses as success. The remote row does not exist, which satisfies the operator intent:
    - `RESULT=OK`
    - `RESULT=FAIL&REASON=<text>` where `<text>` matches a not-found indicator (case-insensitive substring match on `not found`, `no such`, `does not exist`, or `no record`)
@@ -2032,6 +2135,9 @@ QRZ can temporarily return the old copy.
    Keep `deleted_at` set so the row remains in the trash view.
    Increment `remote_deletes_pushed`.
 5. On other failures (network, authentication, unrecognized REASON), the engine MUST leave `pending_remote_delete = true` and `qrz_logid` intact so the next sync retries. Append a description of the failure to the sync error summary.
+   Keep the attempt record when the engine cannot confirm the remote result.
+   A later retry uses the same QRZ ID.
+   A successful or not-found response clears the attempt record with the QSO metadata in one transaction.
 6. The QRZ adapter MUST return authentication errors as authentication-failure exceptions.
    It MUST NOT change them to "not found."
    Engines handle them like other Phase 2 authentication errors.
@@ -2066,10 +2172,13 @@ It returns the authoritative QRZ logid in the same request.
 **Selection rule (mirrors Phase 2):**
 - If the local row has a non-empty `qrz_logid`, replace it using `ACTION=INSERT&OPTION=REPLACE`. QRZ identifies the existing record from the ADIF identity fields.
 - Otherwise INSERT (`ACTION=INSERT`).
+- If QRZ reports a duplicate for an INSERT without a known `qrz_logid`, do not send REPLACE.
+  Keep the upload claim for manual review.
+  Report a sanitized message that asks the operator to check the remote log.
 
 **Success path:** adopt the QRZ-assigned `LOGID`, set `sync_status=SYNC_STATUS_SYNCED`, write the row back to local storage, and populate the response's `sync_success=true` (and `qrz_logid` for `LogQsoResponse`).
 
-**Failure path:** the local storage operation MUST occur before the remote call. A remote failure does not change the local result. Report the QRZ failure and keep `sync_status` unchanged. Set `sync_success=false` and put a clear message in `sync_error`. The next `SyncWithQrz` retries the row in Phase 2.
+**Failure path:** the local storage operation MUST occur before the remote call. A remote failure does not change the local result. Report the QRZ failure and keep `sync_status` unchanged. Set `sync_success=false` and put a clear message in `sync_error`. An unresolved upload claim blocks later uploads until the operator resolves it.
 
 **Configuration not present:** if no QRZ logbook API key is configured, return `sync_success=false` with `sync_error="QRZ Logbook API key is not configured."`. The local row still persists.
 
@@ -2240,7 +2349,8 @@ This startup migration is idempotent.
 
 1. Resolve the row by `local_id`.
 2. Set `deleted_at = now (UTC)`.
-3. If `delete_from_qrz = true` AND the row has a non-empty `qrz_logid`, set `pending_remote_delete = true`. Otherwise leave it false.
+3. If `delete_from_qrz = true` and the row has a QRZ ID or an unresolved QRZ upload, set `pending_remote_delete = true`.
+   Otherwise leave it false.
 4. Persist via `SoftDeleteQso` storage path (no row removal).
 5. Return `success = true`, `remote_delete_queued = pending_remote_delete`.
 6. If `delete_from_qrz = true` but `qrz_logid` is empty, the response surfaces an explanatory `qrz_delete_error` - the row is still soft-deleted locally, just not queued for remote delete.
@@ -2256,7 +2366,9 @@ This startup migration is idempotent.
 5. Set `updated_at = now`.
 6. Return `success = true` and the restored `QsoRecord`.
 7. Restoring a row that is not soft-deleted is an idempotent success (no-op).
-8. Engines MAY refuse `RestoreQso` with `FAILED_PRECONDITION` while a sync is in flight.
+8. Take the shared QRZ and QSO lease before the restore.
+   Return `FAILED_PRECONDITION` if a remote delete holds the lease or its result is unknown.
+   Tell the operator to complete the pending QRZ delete before restoring the QSO.
 
 The next sync uploads a restored row without `qrz_logid`.
 

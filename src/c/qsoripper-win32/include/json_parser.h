@@ -13,6 +13,9 @@ char *json_get_string(const char *json, const char *key);
 /* Returns an object value or NULL. Caller must free the returned string. */
 char *json_get_object(const char *json, const char *key);
 
+/* Returns an array value or NULL. Caller must free the returned string. */
+char *json_get_array(const char *json, const char *key);
+
 /* Finds "key": <number> and returns the double value, or dflt if not found. */
 double json_get_double(const char *json, const char *key, double dflt);
 

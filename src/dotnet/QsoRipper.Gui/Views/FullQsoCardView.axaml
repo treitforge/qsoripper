@@ -67,15 +67,20 @@
       </Grid>
 
       <Grid DockPanel.Dock="Bottom"
-            ColumnDefinitions="*,Auto,Auto"
+            ColumnDefinitions="*,Auto,Auto,Auto"
             ColumnSpacing="10"
             Margin="0,14,0,0">
         <Button Grid.Column="1"
+                Content="Retry pending QSO"
+                IsVisible="{Binding HasPendingCreate}"
+                IsEnabled="{Binding !IsSaving}"
+                Command="{Binding RetryPendingCreateCommand}" />
+        <Button Grid.Column="2"
                 Content="Cancel"
                 MinWidth="90"
                 Command="{Binding CloseCommand}"
                 ToolTip.Tip="Discard and close (Esc)" />
-        <Button Grid.Column="2"
+        <Button Grid.Column="3"
                 Content="{Binding SaveButtonText}"
                 MinWidth="120"
                 Classes="accent"
@@ -235,6 +240,7 @@
                   <StackPanel>
                     <TextBlock Classes="fieldLabel" Text="Grid" />
                     <TextBox Text="{Binding WorkedGrid, Mode=TwoWay}" Classes="mono" />
+                    <TextBlock Text="Imported grid: unverified" IsVisible="{Binding IsWorkedGridUnverified}" />
                   </StackPanel>
                   <StackPanel Grid.Column="1">
                     <TextBlock Classes="fieldLabel" Text="Country" />
@@ -664,13 +670,23 @@
               </StackPanel>
 
               <StackPanel Grid.Column="1" Spacing="10">
-                <TextBlock Classes="fieldLabel" Text="Extra ADIF fields (KEY=value per line)" />
-                <TextBox x:Name="ExtraFieldsBox"
-                         Text="{Binding ExtraFieldsText, Mode=TwoWay}"
-                         AcceptsReturn="True"
-                         Height="360"
-                         TextWrapping="NoWrap"
-                         Classes="mono" />
+                <TextBlock Classes="fieldLabel" Text="Extra ADIF fields" />
+                <Button x:Name="ExtraFieldsBox" Content="Add field" Command="{Binding AddExtraFieldCommand}" />
+                <ItemsControl ItemsSource="{Binding ExtraFields}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:ExtraFieldEntryViewModel">
+                      <Grid ColumnDefinitions="150,*,Auto" ColumnSpacing="8" Margin="0,0,0,8">
+                        <TextBox Grid.Column="0" Text="{Binding Key, Mode=TwoWay}"
+                                 PlaceholderText="Key" VerticalAlignment="Top" Classes="mono" />
+                        <TextBox Grid.Column="1" Text="{Binding Value, Mode=TwoWay}"
+                                 PlaceholderText="Value" AcceptsReturn="True" MinHeight="64"
+                                 TextWrapping="Wrap" Classes="mono" />
+                        <Button Grid.Column="2" Content="Remove" Command="{Binding RemoveCommand}"
+                                VerticalAlignment="Top" />
+                      </Grid>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
               </StackPanel>
             </Grid>
           </ScrollViewer>

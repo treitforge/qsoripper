@@ -38,6 +38,15 @@ public sealed class SqliteStorageTests : IDisposable
         Assert.NotNull(_storage.LookupSnapshots);
     }
 
+    [Fact]
+    public async Task Independent_in_memory_stores_have_separate_records()
+    {
+        using var first = new SqliteStorageBuilder().InMemory().Build();
+        using var second = new SqliteStorageBuilder().InMemory().Build();
+        await first.Logbook.InsertQsoAsync(MakeQso("separate", "W1AW", Band._20M, Mode.Ft8, "2026-01-15T12:00:00Z"));
+        Assert.Null(await second.Logbook.GetQsoAsync("separate"));
+    }
+
     // ──────────────────────────────────────────────
     //  QSO CRUD
     // ──────────────────────────────────────────────
@@ -179,6 +188,24 @@ public sealed class SqliteStorageTests : IDisposable
     }
 
     [Fact]
+    public async Task Conditional_update_compares_maps_semantically()
+    {
+        var original = MakeQso("map-order", "W1AW", Band._20M, Mode.Ft8, "2026-01-15T12:00:00Z");
+        original.ExtraFields["A"] = "one";
+        original.ExtraFields["B"] = "two";
+        await _storage.Logbook.InsertQsoAsync(original);
+        var expected = original.Clone();
+        expected.ExtraFields.Clear();
+        expected.ExtraFields["B"] = "two";
+        expected.ExtraFields["A"] = "one";
+        var replacement = expected.Clone();
+        replacement.Comment = "updated";
+
+        Assert.True(await _storage.Logbook.UpdateQsoIfUnchangedAsync(expected, replacement));
+        Assert.Equal("updated", (await _storage.Logbook.GetQsoAsync(original.LocalId))!.Comment);
+    }
+
+    [Fact]
     public async Task Qrz_metadata_patch_preserves_newer_operator_edit()
     {
         var original = MakeQso("metadata", "W1AW", Band._20M, Mode.Ft8, "2026-01-15T12:00:00Z");
@@ -199,6 +226,73 @@ public sealed class SqliteStorageTests : IDisposable
         Assert.Equal("operator edit", patched.Notes);
         Assert.Equal("QRZ-METADATA", patched.QrzLogid);
         Assert.Equal(SyncStatus.Modified, patched.SyncStatus);
+    }
+
+    [Fact]
+    public async Task Qrz_metadata_patch_preserves_edit_during_patch_from_another_connection()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"qsoripper-race-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, "log.db");
+        try
+        {
+            using var storage = new SqliteStorageBuilder().Path(path).Build();
+            using var other = new SqliteStorageBuilder().Path(path).Build();
+            var original = MakeQso("race", "W1AW", Band._20M, Mode.Ft8, "2026-01-15T12:00:00Z");
+            original.UpdatedAt = new Timestamp { Seconds = 1_700_000_000 };
+            await storage.Logbook.InsertQsoAsync(original);
+            var edit = original.Clone();
+            edit.Notes = "concurrent edit";
+            edit.UpdatedAt = new Timestamp { Seconds = 1_700_000_001 };
+            Action interleave = () => Assert.True(other.Logbook.UpdateQsoAsync(edit).AsTask().GetAwaiter().GetResult());
+            var method = typeof(SqliteStorage).GetMethod("PatchQrzSyncMetadata", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var result = (ValueTask<QsoRecord?>)method.Invoke(storage, [original.LocalId, original.UpdatedAt, "QRZ-1", interleave])!;
+            var patched = await result;
+            Assert.NotNull(patched);
+            Assert.Equal("concurrent edit", patched.Notes);
+            Assert.Equal("QRZ-1", patched.QrzLogid);
+            Assert.Equal(SyncStatus.Modified, patched.SyncStatus);
+            Assert.Equal(patched, await storage.Logbook.GetQsoAsync(original.LocalId));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Deletion_patch_preserves_edit_during_patch_from_another_connection(bool delete)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"qsoripper-race-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, "log.db");
+        try
+        {
+            using var storage = new SqliteStorageBuilder().Path(path).Build();
+            using var other = new SqliteStorageBuilder().Path(path).Build();
+            var original = MakeQso("race", "W1AW", Band._20M, Mode.Ft8, "2026-01-15T12:00:00Z");
+            original.DeletedAt = delete ? null : new Timestamp { Seconds = 1_700_000_000 };
+            await storage.Logbook.InsertQsoAsync(original);
+            var edit = original.Clone();
+            edit.Notes = "concurrent edit";
+            Action interleave = () => Assert.True(other.Logbook.UpdateQsoAsync(edit).AsTask().GetAwaiter().GetResult());
+            var method = typeof(SqliteStorage).GetMethod("PatchDeletionCore", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var deletedAt = delete ? new Timestamp { Seconds = 1_700_000_001 } : null;
+            Assert.True((bool)method.Invoke(storage, [original.LocalId, deletedAt, delete, interleave])!);
+            var saved = await storage.Logbook.GetQsoAsync(original.LocalId);
+            Assert.NotNull(saved);
+            Assert.Equal("concurrent edit", saved.Notes);
+            Assert.Equal(deletedAt, saved.DeletedAt);
+            Assert.Equal(delete, saved.PendingRemoteDelete);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]

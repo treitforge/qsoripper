@@ -343,6 +343,12 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     partial void OnWorkedOperatorCallsignChanged(string value)
     {
         TrackManualLookupField(nameof(WorkedOperatorCallsign));
+        if (_initialized && !_applyingLookup)
+        {
+            DisposeLookupCts();
+            IsLookingUp = false;
+            LookupStatusText = string.Empty;
+        }
         if (string.IsNullOrWhiteSpace(value))
         {
             _lastAutoWorkedOperatorCallsign = string.Empty;
@@ -530,7 +536,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private async Task LookupWorkedCallsignAsync()
     {
         var lookupCallsign = NormalizeToken(
-            FirstNonBlank(WorkedCallsign, WorkedOperatorCallsign),
+            FirstNonBlank(WorkedOperatorCallsign, WorkedCallsign),
             uppercase: true);
         if (lookupCallsign.Length == 0)
         {
@@ -549,7 +555,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         try
         {
             var status = await ExecuteLookupAsync(lookupCallsign, updateStatusText: true, generation, ct);
-            if (IsCurrentLookup(lookupCallsign, generation, ct))
+            if (IsCurrentLookup(generation, ct))
             {
                 LookupStatusText = status;
             }
@@ -559,14 +565,14 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
         catch (RpcException ex)
         {
-            if (IsCurrentLookup(lookupCallsign, generation, ct))
+            if (IsCurrentLookup(generation, ct))
             {
                 LookupStatusText = $"Lookup error: {ex.Status.Detail}";
             }
         }
         catch (InvalidOperationException ex)
         {
-            if (IsCurrentLookup(lookupCallsign, generation, ct))
+            if (IsCurrentLookup(generation, ct))
             {
                 LookupStatusText = $"Lookup error: {ex.Message}";
             }
@@ -668,7 +674,8 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         TxPower = qso.TxPower ?? string.Empty;
         WorkedOperatorCallsign = FirstNonBlank(qso.WorkedOperatorCallsign, qso.WorkedCallsign) ?? string.Empty;
         _lastAutoWorkedOperatorCallsign = WorkedOperatorCallsign;
-        if (qso.HasWorkedOperatorCallsign)
+        if (qso.HasWorkedOperatorCallsign
+            && !string.Equals(qso.WorkedOperatorCallsign, qso.WorkedCallsign, StringComparison.OrdinalIgnoreCase))
         {
             _lookupManualFields.Add(nameof(WorkedOperatorCallsign));
         }
@@ -733,8 +740,10 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
     }
 
-    private void ApplyLookup(CallsignRecord record, string lookupCallsign)
+    private void ApplyLookup(CallsignRecord record, string lookupCallsign, bool refreshExisting = false)
     {
+        var replace = refreshExisting || (_sourceQso is not null
+            && !string.Equals(lookupCallsign, _sourceQso.WorkedCallsign, StringComparison.OrdinalIgnoreCase));
         _lastLookupRecord = record;
         _lookupCallsign = lookupCallsign;
         ApplyLookupField(nameof(WorkedOperatorCallsign), WorkedOperatorCallsign, FirstNonBlank(record.Callsign, record.CrossRef, WorkedCallsign), value => WorkedOperatorCallsign = value);
@@ -742,30 +751,38 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         {
             _lastAutoWorkedOperatorCallsign = WorkedOperatorCallsign;
         }
-        ApplyLookupField(nameof(WorkedOperatorName), WorkedOperatorName, BuildName(record), value => WorkedOperatorName = value);
+        ApplyLookupField(nameof(WorkedOperatorName), WorkedOperatorName, BuildName(record), value => WorkedOperatorName = value, replace);
         if (!WorkedCallsign.Contains('/', StringComparison.Ordinal))
         {
-            ApplyLookupField(nameof(WorkedGrid), WorkedGrid, record.GridSquare, value => WorkedGrid = value);
+            ApplyLookupField(nameof(WorkedGrid), WorkedGrid, record.GridSquare, value => WorkedGrid = value, replace);
         }
-        ApplyLookupField(nameof(WorkedCountry), WorkedCountry, FirstNonBlank(record.DxccCountryName, record.Country), value => WorkedCountry = value);
-        ApplyLookupField(nameof(WorkedState), WorkedState, record.State, value => WorkedState = value);
-        ApplyLookupField(nameof(WorkedCounty), WorkedCounty, record.County, value => WorkedCounty = value);
-        ApplyLookupField(nameof(WorkedContinent), WorkedContinent, record.DxccContinent, value => WorkedContinent = value);
-        ApplyLookupField(nameof(WorkedIota), WorkedIota, record.Iota, value => WorkedIota = value);
-        ApplyLookupField(nameof(WorkedDxcc), WorkedDxcc, record.DxccEntityId == 0 ? null : record.DxccEntityId.ToString(CultureInfo.InvariantCulture), value => WorkedDxcc = value);
-        ApplyLookupField(nameof(WorkedCqZone), WorkedCqZone, record.HasCqZone ? record.CqZone.ToString(CultureInfo.InvariantCulture) : null, value => WorkedCqZone = value);
-        ApplyLookupField(nameof(WorkedItuZone), WorkedItuZone, record.HasItuZone ? record.ItuZone.ToString(CultureInfo.InvariantCulture) : null, value => WorkedItuZone = value);
+        else if (replace)
+        {
+            ApplyLookupField(nameof(WorkedGrid), WorkedGrid, null, value => WorkedGrid = value, true);
+        }
+        ApplyLookupField(nameof(WorkedCountry), WorkedCountry, FirstNonBlank(record.DxccCountryName, record.Country), value => WorkedCountry = value, replace);
+        ApplyLookupField(nameof(WorkedState), WorkedState, record.State, value => WorkedState = value, replace);
+        ApplyLookupField(nameof(WorkedCounty), WorkedCounty, record.County, value => WorkedCounty = value, replace);
+        ApplyLookupField(nameof(WorkedContinent), WorkedContinent, record.DxccContinent, value => WorkedContinent = value, replace);
+        ApplyLookupField(nameof(WorkedIota), WorkedIota, record.Iota, value => WorkedIota = value, replace);
+        ApplyLookupField(nameof(WorkedDxcc), WorkedDxcc, record.DxccEntityId == 0 ? null : record.DxccEntityId.ToString(CultureInfo.InvariantCulture), value => WorkedDxcc = value, replace);
+        ApplyLookupField(nameof(WorkedCqZone), WorkedCqZone, record.HasCqZone ? record.CqZone.ToString(CultureInfo.InvariantCulture) : null, value => WorkedCqZone = value, replace);
+        ApplyLookupField(nameof(WorkedItuZone), WorkedItuZone, record.HasItuZone ? record.ItuZone.ToString(CultureInfo.InvariantCulture) : null, value => WorkedItuZone = value, replace);
     }
 
-    private void ApplyLookupField(string field, string current, string? candidate, Action<string> set)
+    private void ApplyLookupField(string field, string current, string? candidate, Action<string> set, bool replace = false)
     {
-        if (_lookupManualFields.Contains(field) || !string.IsNullOrWhiteSpace(current) || string.IsNullOrWhiteSpace(candidate))
+        if (_lookupManualFields.Contains(field) || (!replace && (!string.IsNullOrWhiteSpace(current) || string.IsNullOrWhiteSpace(candidate))))
+        {
+            return;
+        }
+        if (string.Equals(current, candidate ?? string.Empty, StringComparison.Ordinal))
         {
             return;
         }
         _applyingLookup = true;
         try
-        { set(candidate); }
+        { set(candidate ?? string.Empty); }
         finally { _applyingLookup = false; }
         _lookupOwnedFields.Add(field);
     }
@@ -806,7 +823,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return;
         }
 
-        if (!IsCurrentLookup(callsign, generation, ct))
+        if (!IsCurrentLookup(generation, ct))
         {
             return;
         }
@@ -817,7 +834,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         try
         {
             var status = await ExecuteLookupAsync(callsign, updateStatusText: false, generation, ct);
-            if (IsCurrentLookup(callsign, generation, ct))
+            if (IsCurrentLookup(generation, ct))
             {
                 LookupStatusText = status;
             }
@@ -827,28 +844,27 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
         catch (RpcException)
         {
-            if (IsCurrentLookup(callsign, generation, ct))
+            if (IsCurrentLookup(generation, ct))
             {
                 LookupStatusText = "Lookup error";
             }
         }
         catch (InvalidOperationException)
         {
-            if (IsCurrentLookup(callsign, generation, ct))
+            if (IsCurrentLookup(generation, ct))
             {
                 LookupStatusText = "Lookup error";
             }
         }
     }
 
-    private bool IsCurrentLookup(string callsign, long generation, CancellationToken ct) =>
-        !ct.IsCancellationRequested && generation == _lookupGeneration
-        && string.Equals(callsign, NormalizeToken(FirstNonBlank(WorkedCallsign, WorkedOperatorCallsign), uppercase: true), StringComparison.Ordinal);
+    private bool IsCurrentLookup(long generation, CancellationToken ct) =>
+        !ct.IsCancellationRequested && generation == _lookupGeneration;
 
     private async Task<string> ExecuteLookupAsync(string lookupCallsign, bool updateStatusText, long generation, CancellationToken ct)
     {
         var response = await _engine.LookupCallsignAsync(lookupCallsign, ct);
-        if (!IsCurrentLookup(lookupCallsign, generation, ct))
+        if (!IsCurrentLookup(generation, ct))
         {
             return LookupStatusText;
         }
@@ -856,7 +872,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         var result = response.Result;
         if (result.State == LookupState.Found && result.Record is { } record)
         {
-            ApplyLookup(record, lookupCallsign);
+            ApplyLookup(record, lookupCallsign, refreshExisting: updateStatusText);
             return updateStatusText ? BuildLookupStatusText(lookupCallsign, result) : string.Empty;
         }
 

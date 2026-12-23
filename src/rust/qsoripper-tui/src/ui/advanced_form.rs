@@ -57,6 +57,13 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
         layout.get(2).copied().unwrap_or(inner),
         &app.form,
         app.form.advanced_tab,
+        app.editing_source_record.as_ref().is_some_and(|source| {
+            source.worked_grid_unverified
+                && source.worked_grid.as_deref().is_some_and(|grid| {
+                    grid.trim()
+                        .eq_ignore_ascii_case(app.form.worked_grid.trim())
+                })
+        }),
     );
     render_footer(frame, layout.get(3).copied().unwrap_or(inner));
 }
@@ -134,10 +141,16 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, active: AdvancedTab) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_tab_content(frame: &mut Frame, area: Rect, form: &LogForm, tab: AdvancedTab) {
+fn render_tab_content(
+    frame: &mut Frame,
+    area: Rect,
+    form: &LogForm,
+    tab: AdvancedTab,
+    grid_unverified: bool,
+) {
     match tab {
         AdvancedTab::Core => render_core_tab(frame, area, form),
-        AdvancedTab::Lookup => render_lookup_tab(frame, area, form),
+        AdvancedTab::Lookup => render_lookup_tab(frame, area, form, grid_unverified),
         AdvancedTab::Qsl => render_qsl_tab(frame, area, form),
         AdvancedTab::Contest => render_contest_tab(frame, area, form),
         AdvancedTab::Station => render_station_tab(frame, area, form),
@@ -241,7 +254,7 @@ fn render_core_tab(frame: &mut Frame, area: Rect, form: &LogForm) {
     );
 }
 
-fn render_lookup_tab(frame: &mut Frame, area: Rect, form: &LogForm) {
+fn render_lookup_tab(frame: &mut Frame, area: Rect, form: &LogForm, grid_unverified: bool) {
     let cols = two_columns(area);
     render_group(
         frame,
@@ -262,7 +275,11 @@ fn render_lookup_tab(frame: &mut Frame, area: Rect, form: &LogForm) {
             FieldSpec {
                 field: Field::WorkedGrid,
                 key: 'L',
-                label: "Grid",
+                label: if grid_unverified {
+                    "Grid unverified"
+                } else {
+                    "Grid"
+                },
             },
             FieldSpec {
                 field: Field::WorkedCountry,
@@ -610,7 +627,7 @@ fn render_metadata_tab(frame: &mut Frame, area: Rect, form: &LogForm) {
         &[FieldSpec {
             field: Field::ExtraFields,
             key: 'E',
-            label: "KEY=value",
+            label: "Fields",
         }],
     );
 }
@@ -818,7 +835,7 @@ fn has_shortcut(field: Field, key: char) -> bool {
             | (Field::FrequencyMhz, 'f')
             | (Field::Date, 'd')
             | (Field::Time, 't')
-            | (Field::TimeOff, 'e')
+            | (Field::TimeOff | Field::ExtraFields, 'e')
             | (Field::Qth, 'q')
             | (Field::WorkedName, 'a')
             | (Field::Skcc, 'k')

@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "services/qso_merge_choice.proto";
+import "services/qso_merge_conflict_group.proto";
+
+// One operator choice for a complete conflict group.
+message QsoMergeResolution {
+  QsoMergeConflictGroup group = 1;
+  QsoMergeChoice choice = 2;
+}

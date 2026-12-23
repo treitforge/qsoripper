@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+message GetLogbookIdentityResponse {
+  // UUID for the current logbook storage instance. Persistent stores retain
+  // this value across engine restarts and engine implementation changes.
+  string logbook_id = 1;
+}

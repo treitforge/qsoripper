@@ -37,6 +37,12 @@ public sealed class IsolatedEngineGuiTests
         Assert.True(uri.IsLoopback);
         Assert.True(Path.IsPathFullyQualified(root));
         Assert.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar, Path.GetFullPath(configPath), StringComparison.Ordinal);
+        Assert.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar,
+            Path.GetFullPath(PendingQsoOperations.DefaultDirectory), StringComparison.Ordinal);
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        Assert.False(string.IsNullOrEmpty(appData));
+        Assert.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar,
+            Path.GetFullPath(appData), StringComparison.Ordinal);
 
         using var channel = GrpcChannel.ForAddress(endpoint);
         var setup = new SetupService.SetupServiceClient(channel);
@@ -48,6 +54,8 @@ public sealed class IsolatedEngineGuiTests
         Assert.Equal("K7TST", status.StationProfile.StationCallsign);
 
         using var client = new EngineGrpcService(channel);
+        using var otherChannel = GrpcChannel.ForAddress(endpoint);
+        using var otherClient = new EngineGrpcService(otherChannel);
         MainWindow? window = null;
         Window? cardWindow = null;
         MainWindowViewModel? vm = null;
@@ -139,6 +147,85 @@ public sealed class IsolatedEngineGuiTests
             Assert.Equal(original.FrequencyHz, edited.FrequencyHz);
             Assert.Equal(original.Band, edited.Band);
             Assert.Equal(original.Mode, edited.Mode);
+
+            // Use a second client to change the same field while the card is open.
+            edited.ExtraFields["APP_TEST"] = " original\nvalue=1 ";
+            Assert.True((await client.UpdateQsoAsync(edited)).Success);
+            var conflictBase = (await client.ListQsosAsync()).Single(q => q.LocalId == original.LocalId);
+            var reviewedConflict = false;
+            var presenterEntered = false;
+            string? presenterFailure = null;
+            var conflictCard = Dispatcher.UIThread.Invoke(() =>
+            {
+                var next = FullQsoCardViewModel.ForEdit(client, conflictBase);
+                next.ConflictPresenter = (baseQso, draft, conflict) =>
+                {
+                    presenterEntered = true;
+                    try
+                    {
+                        var conflictVm = new QsoConflictResolutionViewModel(baseQso, draft, conflict);
+                        var dialog = new QsoConflictResolutionWindow(conflictVm);
+                        var result = dialog.ShowDialog<QsoConflictResolutionResult?>(cardWindow!);
+                        Dispatcher.UIThread.RunJobs();
+                        Assert.Contains("integration edit", conflictVm.Groups[0].OriginalText, StringComparison.Ordinal);
+                        Assert.Contains("other client", conflictVm.Groups[0].CurrentText, StringComparison.Ordinal);
+                        Assert.Contains("my edit", conflictVm.Groups[0].DraftText, StringComparison.Ordinal);
+                        var apply = dialog.FindControl<Button>("ApplyChoicesButton")!;
+                        Assert.False(apply.IsEnabled);
+                        var choices = dialog.GetVisualDescendants().OfType<ComboBox>().Single();
+                        choices.Focus();
+                        dialog.KeyPressQwerty(PhysicalKey.ArrowDown, RawInputModifiers.None);
+                        dialog.KeyReleaseQwerty(PhysicalKey.ArrowDown, RawInputModifiers.None);
+                        dialog.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                        dialog.KeyReleaseQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                        Dispatcher.UIThread.RunJobs();
+                        Assert.True(apply.IsEnabled);
+                        apply.Focus();
+                        dialog.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                        reviewedConflict = true;
+                        return result;
+                    }
+                    catch (Exception ex)
+                    {
+                        presenterFailure = ex.ToString();
+                        throw;
+                    }
+                };
+                var nextView = new FullQsoCardView { DataContext = next };
+                cardWindow!.Content = nextView;
+                cardWindow.Activate();
+                Dispatcher.UIThread.RunJobs();
+                var comment = nextView.GetVisualDescendants().OfType<TextBox>()
+                    .Single(box => box.AcceptsReturn && box.Height == 56);
+                comment.Focus();
+                comment.SelectAll();
+                cardWindow.KeyTextInput("my edit");
+                return next;
+            });
+            var otherClientQso = conflictBase.Clone();
+            otherClientQso.Comment = "other client's edit";
+            otherClientQso.Notes = "other client's note";
+            Assert.True((await otherClient.UpdateQsoAsync(otherClientQso)).Success);
+            var conflictingDraft = conflictBase.Clone();
+            conflictingDraft.Comment = "my edit";
+            var observedConflict = await client.MergeQsoUpdateAsync(conflictBase, conflictingDraft);
+            Assert.NotNull(observedConflict.Conflict);
+            Dispatcher.UIThread.Invoke(() =>
+            {
+                var activeWindow = cardWindow!;
+                activeWindow.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.Control);
+                activeWindow.KeyReleaseQwerty(PhysicalKey.Enter, RawInputModifiers.Control);
+            });
+            var conflictSave = Dispatcher.UIThread.Invoke(() => conflictCard.SaveCommand.ExecutionTask);
+            Assert.NotNull(conflictSave);
+            await conflictSave.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.True(reviewedConflict, $"Conflict dialog was not shown. Card status: {conflictCard.StatusText}; presenter entered: {presenterEntered}; presenter failure: {presenterFailure}");
+            var resolved = (await client.ListQsosAsync()).Single(q => q.LocalId == original.LocalId);
+            Assert.Equal("my edit", resolved.Comment);
+            Assert.Equal("other client's note", resolved.Notes);
+            Assert.Equal(" original\nvalue=1 ", resolved.ExtraFields["APP_TEST"]);
+            Assert.Equal(original.UtcTimestamp, resolved.UtcTimestamp);
+            Assert.Equal(original.FrequencyHz, resolved.FrequencyHz);
         }
         finally
         {

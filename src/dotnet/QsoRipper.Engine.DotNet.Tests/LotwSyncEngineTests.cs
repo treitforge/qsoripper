@@ -1,13 +1,146 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Reflection;
 using Google.Protobuf.WellKnownTypes;
 using QsoRipper.Domain;
 using QsoRipper.Engine.DotNet.Lotw;
+using QsoRipper.Engine.Storage;
 using QsoRipper.Engine.Storage.Memory;
 
 namespace QsoRipper.Engine.DotNet.Tests;
 
 public sealed class LotwSyncEngineTests
 {
+    [Fact]
+    public async Task BatchUploadsContactsThatShareGuardStripes()
+    {
+        var storage = new MemoryStorage();
+        for (var index = 0; index < 150; index++)
+        {
+            await storage.InsertQsoAsync(CreateQso($"id-{index}", "KC7AVA", "N7XAK", ParseUtc("2026-08-08T02:50:00Z")));
+        }
+        var api = new FakeLotwApi(new LotwReport([], null));
+        var engine = new LotwSyncEngine(api, storage);
+        var result = await engine.SyncAsync(false, true, false, CancellationToken.None);
+        Assert.Equal(150, result.UploadedRecords);
+        Assert.Null(result.ErrorSummary);
+        Assert.Empty(await storage.ListUploadClaimsAsync());
+    }
+    [Fact]
+    public async Task ConcurrentBulkAndSingleUploadsSendTheQsoOnce()
+    {
+        var storage = new MemoryStorage();
+        var qso = CreateQso("local-1", "KC7AVA", "N7XAK", ParseUtc("2026-08-08T02:50:00Z"));
+        await storage.Logbook.InsertQsoAsync(qso);
+        var api = new BlockingLotwApi();
+        var locks = new QsoUploadLocks();
+        var bulkEngine = new LotwSyncEngine(api, storage.Logbook, locks);
+        var singleEngine = new LotwSyncEngine(api, storage.Logbook, locks);
+        var bulk = bulkEngine.SyncAsync(false, true, false, CancellationToken.None);
+        await api.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var single = singleEngine.UploadSingleAsync(qso.Clone(), CancellationToken.None);
+        api.Release.TrySetResult();
+        await Task.WhenAll(bulk, single).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, api.UploadCount);
+    }
+
+    [Fact]
+    public async Task BulkUploadDoesNotBlockAnUnrelatedQso()
+    {
+        var storage = new MemoryStorage();
+        var locks = new QsoUploadLocks();
+        var first = CreateQso("local-1", "KC7AVA", "N7XAK", ParseUtc("2026-08-08T02:50:00Z"));
+        var second = CreateQso("local-2", "KC7AVA", "W1AW", ParseUtc("2026-08-08T02:51:00Z"));
+        while (ReferenceEquals(locks.Get(first.LocalId), locks.Get(second.LocalId)))
+        {
+            second.LocalId += "x";
+        }
+        await storage.Logbook.InsertQsoAsync(first);
+        var api = new BlockingLotwApi();
+        var bulkEngine = new LotwSyncEngine(api, storage.Logbook, locks);
+        var singleEngine = new LotwSyncEngine(api, storage.Logbook, locks);
+        var bulk = bulkEngine.SyncAsync(false, true, false, CancellationToken.None);
+        await api.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        try
+        {
+            await storage.Logbook.InsertQsoAsync(second);
+            await singleEngine.UploadSingleAsync(second, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(2, api.UploadCount);
+        }
+        finally
+        {
+            api.Release.TrySetResult();
+            await bulk.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(5)]
+    public async Task BulkUploadSkipsUnresolvedLotwCreate(int lotwState)
+    {
+        var storage = new MemoryStorage();
+        var qso = CreateQso("local-1", "KC7AVA", "N7XAK", ParseUtc("2026-08-08T02:50:00Z"));
+        var identity = await storage.Logbook.GetLogbookIdentityAsync();
+        await storage.Logbook.InsertLogQsoOnceAsync(identity, "operation", [1], qso, 1, lotwState);
+        var api = new FakeLotwApi(new LotwReport([], null));
+
+        var engine = new LotwSyncEngine(api, storage.Logbook);
+        var result = await engine.SyncAsync(false, true, false, CancellationToken.None);
+
+        Assert.Equal(0, result.UploadedRecords);
+        Assert.NotNull(result.ErrorSummary);
+        Assert.Equal(LotwSyncStatus.LocalOnly, (await storage.Logbook.GetQsoAsync(qso.LocalId))!.LotwSyncStatus);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleAsync(qso, CancellationToken.None));
+        Assert.Equal(0, api.UploadCount);
+        Assert.Equal(LotwSyncStatus.LocalOnly, (await storage.Logbook.GetQsoAsync(qso.LocalId))!.LotwSyncStatus);
+        if (lotwState == 2)
+        {
+            await engine.UploadSingleAsync(qso, CancellationToken.None, createOperationId: "operation");
+            Assert.Equal(1, api.UploadCount);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleAsync(qso, CancellationToken.None, createOperationId: "operation"));
+            Assert.Equal(0, api.UploadCount);
+        }
+    }
+
+    [Fact]
+    public async Task PendingCreateDoesNotReportSuccessWhenLocalLotwStateChanged()
+    {
+        var storage = new MemoryStorage();
+        var qso = CreateQso("local-1", "KC7AVA", "N7XAK", ParseUtc("2026-08-08T02:50:00Z"));
+        var identity = await storage.GetLogbookIdentityAsync();
+        await storage.InsertLogQsoOnceAsync(identity, "operation", [1], qso, 1, 2);
+        qso.LotwSyncStatus = LotwSyncStatus.Uploaded;
+        await storage.UpdateQsoAsync(qso);
+        var api = new FakeLotwApi(new LotwReport([], null));
+        var engine = new LotwSyncEngine(api, storage);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.UploadSingleAsync(qso, CancellationToken.None, createOperationId: "operation"));
+        Assert.Equal(0, api.UploadCount);
+        Assert.Single(await storage.ListUploadClaimsAsync());
+    }
+
+    [Fact]
+    public async Task AcceptedUploadWithRepeatedStorageConflictsIsNotReportedAsSuccess()
+    {
+        var storage = new MemoryStorage();
+        var qso = CreateQso("local-1", "KC7AVA", "N7XAK", ParseUtc("2026-08-08T02:50:00Z"));
+        await storage.Logbook.InsertQsoAsync(qso);
+        var proxy = DispatchProxy.Create<ILogbookStore, UploadConflictProxy>();
+        ((UploadConflictProxy)proxy).Inner = storage.Logbook;
+        var api = new FakeLotwApi(new LotwReport([], null));
+        var engine = new LotwSyncEngine(api, proxy);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleAsync(qso, CancellationToken.None));
+
+        Assert.Equal(1, api.UploadCount);
+        Assert.Equal(LotwSyncStatus.LocalOnly, (await storage.Logbook.GetQsoAsync(qso.LocalId))!.LotwSyncStatus);
+    }
+
     [Fact]
     public void ManagedAdifPreservesFalseAndNonBooleanLotwValues()
     {
@@ -145,14 +278,54 @@ public sealed class LotwSyncEngineTests
     private sealed class FakeLotwApi(LotwReport report) : ILotwApi
     {
         public string? LastSince { get; private set; }
+        public int UploadCount { get; private set; }
 
-        public Task<int> UploadQsosAsync(IReadOnlyList<QsoRecord> qsos, CancellationToken cancellationToken) =>
-            Task.FromResult(qsos.Count);
+        public Task<int> UploadQsosAsync(IReadOnlyList<QsoRecord> qsos, CancellationToken cancellationToken)
+        {
+            UploadCount++;
+            return Task.FromResult(qsos.Count);
+        }
 
         public Task<LotwReport> FetchConfirmationsAsync(string? since, CancellationToken cancellationToken)
         {
             LastSince = since;
             return Task.FromResult(report);
         }
+    }
+
+    private sealed class BlockingLotwApi : ILotwApi
+    {
+        private int _uploadCount;
+        public int UploadCount => _uploadCount;
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<int> UploadQsosAsync(IReadOnlyList<QsoRecord> qsos, CancellationToken cancellationToken)
+        {
+            var count = Interlocked.Increment(ref _uploadCount);
+            Started.TrySetResult();
+            if (count == 1)
+            {
+                await Release.Task.WaitAsync(cancellationToken);
+            }
+            return qsos.Count;
+        }
+
+        public Task<LotwReport> FetchConfirmationsAsync(string? since, CancellationToken cancellationToken) =>
+            Task.FromResult(new LotwReport([], null));
+    }
+}
+
+public class UploadConflictProxy : DispatchProxy
+{
+    public required ILogbookStore Inner { get; set; }
+
+    [SuppressMessage("Reliability", "CA2012:Use ValueTasks correctly", Justification = "The proxy returns the result to the caller.")]
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+        ArgumentNullException.ThrowIfNull(targetMethod);
+        return targetMethod.Name == nameof(ILogbookStore.CompleteUploadClaimAsync)
+            ? ValueTask.FromException(new InvalidOperationException("Simulated storage failure."))
+            : targetMethod.Invoke(Inner, args);
     }
 }

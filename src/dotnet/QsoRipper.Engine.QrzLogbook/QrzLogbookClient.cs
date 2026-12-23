@@ -1,5 +1,6 @@
 using System.Globalization;
 using QsoRipper.Domain;
+using QsoRipper.Engine.Storage;
 
 namespace QsoRipper.Engine.QrzLogbook;
 
@@ -162,6 +163,10 @@ public sealed class QrzLogbookClient : IQrzLogbookApi, IDisposable
         {
             throw new QrzLogbookException("REPLACE requires a QRZ LOGID but the QSO has none.");
         }
+        if (!UploadClaimMetadata.IsValidQrzLogid(qso.QrzLogid))
+        {
+            throw new QrzLogbookException("The QRZ log ID is invalid.");
+        }
 
         var prepared = qso.Clone();
         AdifCodec.RewriteStationCallsignForBook(prepared, bookOwner);
@@ -225,6 +230,10 @@ public sealed class QrzLogbookClient : IQrzLogbookApi, IDisposable
     public async Task DeleteQsoAsync(string logid)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(logid);
+        if (!UploadClaimMetadata.IsValidQrzLogid(logid))
+        {
+            throw new QrzLogbookException("The QRZ log ID is invalid.");
+        }
 
         var formFields = new List<KeyValuePair<string, string>>(3)
         {
@@ -233,18 +242,45 @@ public sealed class QrzLogbookClient : IQrzLogbookApi, IDisposable
             new("LOGIDS", logid),
         };
 
-        string body;
-        try
-        {
-            body = await PostFormAsync(formFields).ConfigureAwait(false);
-        }
-        catch (QrzLogbookException ex) when (ex.Message.StartsWith("HTTP 404", StringComparison.Ordinal))
-        {
-            // Already gone server-side — treat as success.
-            return;
-        }
+        var body = await PostFormAsync(formFields).ConfigureAwait(false);
 
         var map = QrzResponseParser.ParseKeyValueResponse(body);
+        if (map.TryGetValue("RESULT", out var result) && result.Equals("OK", StringComparison.OrdinalIgnoreCase))
+        {
+            if (map.TryGetValue("COUNT", out var successCount) && successCount != "1")
+            {
+                if (successCount == "0" && await ConfirmQrzLogidAbsentAsync(logid).ConfigureAwait(false))
+                {
+                    return;
+                }
+                throw new QrzLogbookException("QRZ deletion status is unknown. Retry QRZ sync.");
+            }
+            if (map.TryGetValue("LOGIDS", out var unexpectedIds) && !string.IsNullOrEmpty(unexpectedIds))
+            {
+                throw new QrzLogbookException("QRZ deletion status is unknown. Retry QRZ sync.");
+            }
+            return;
+        }
+        if (result is not null && result.Equals("REPLACE", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new QrzLogbookException("QRZ deletion status is unknown. Retry QRZ sync.");
+        }
+        if (map.TryGetValue("RESULT", out result) && result.Equals("PARTIAL", StringComparison.OrdinalIgnoreCase) &&
+            map.TryGetValue("COUNT", out var count) && count == "0" &&
+            map.TryGetValue("LOGIDS", out var missing) &&
+            string.Equals(UploadClaimMetadata.NormalizeQrzLogid(missing), UploadClaimMetadata.NormalizeQrzLogid(logid), StringComparison.Ordinal))
+        {
+            return;
+        }
+        if (map.TryGetValue("RESULT", out result) && result.Equals("FAIL", StringComparison.OrdinalIgnoreCase) &&
+            (!map.TryGetValue("REASON", out var reason) || string.IsNullOrWhiteSpace(reason)))
+        {
+            if (await ConfirmQrzLogidAbsentAsync(logid).ConfigureAwait(false))
+            {
+                return;
+            }
+            throw new QrzLogbookException("QRZ deletion status is unknown. Retry QRZ sync.");
+        }
         try
         {
             QrzResponseParser.CheckResult(map);
@@ -260,6 +296,26 @@ public sealed class QrzLogbookClient : IQrzLogbookApi, IDisposable
             // doesn't loop forever.
             return;
         }
+    }
+
+    private async Task<bool> ConfirmQrzLogidAbsentAsync(string logid)
+    {
+        _ = await GetStatusAsync().ConfigureAwait(false);
+        var formFields = new List<KeyValuePair<string, string>>(3)
+        {
+            new("ACTION", "FETCH"),
+            new("KEY", _apiKey),
+            new("OPTION", $"LOGIDS:{logid},TYPE:LOGIDS,MAX:1"),
+        };
+        var body = await PostFormAsync(formFields).ConfigureAwait(false);
+        if (QrzResponseParser.ExtractAdifPayload(body) is not null)
+        {
+            return false;
+        }
+        var response = QrzResponseParser.ParseFetchPrefix(body);
+        return response.TryGetValue("RESULT", out var result) && result.Equals("OK", StringComparison.OrdinalIgnoreCase) &&
+            response.TryGetValue("COUNT", out var count) && count == "0" &&
+            (!response.TryGetValue("LOGIDS", out var ids) || string.IsNullOrEmpty(ids));
     }
 
     /// <inheritdoc cref="IDisposable.Dispose"/>

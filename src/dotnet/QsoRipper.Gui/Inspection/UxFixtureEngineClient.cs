@@ -303,6 +303,24 @@ internal sealed class UxFixtureEngineClient : IEngineClient
         }
     }
 
+    public Task<MergeQsoUpdateResponse> MergeQsoUpdateAsync(QsoRecord baseQso, QsoRecord qso, bool syncToQrz = false, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var index = _recentQsos.FindIndex(item => string.Equals(item.LocalId, qso.LocalId, StringComparison.Ordinal));
+            if (index < 0)
+            {
+                throw new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.NotFound, "QSO not found."));
+            }
+            if (!_recentQsos[index].Equals(baseQso))
+            {
+                throw new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Aborted, "QSO changed."));
+            }
+            _recentQsos[index] = qso.Clone();
+            return Task.FromResult(new MergeQsoUpdateResponse { Qso = qso.Clone() });
+        }
+    }
+
     public Task<SyncWithQrzResponse> SyncWithQrzAsync(CancellationToken ct = default)
     {
         lock (_gate)
@@ -433,6 +451,12 @@ internal sealed class UxFixtureEngineClient : IEngineClient
     {
         return Task.FromResult(new PurgeDeletedQsosResponse { PurgedCount = 0 });
     }
+
+    public Task<GetLogbookIdentityResponse> GetLogbookIdentityAsync(CancellationToken ct = default) =>
+        Task.FromResult(new GetLogbookIdentityResponse { LogbookId = "fixture-logbook" });
+
+    public Task<LogQsoOnceResponse> LogQsoOnceAsync(LogQsoOnceRequest request, CancellationToken ct = default) =>
+        Task.FromResult(new LogQsoOnceResponse { LocalId = Guid.NewGuid().ToString(), Disposition = LogQsoOnceDisposition.Inserted, QsoState = LogQsoOnceQsoState.Active, QrzSyncState = LogQsoOnceSyncState.NotRequested, LotwSyncState = LogQsoOnceSyncState.NotRequested });
 
     public Task<LogQsoResponse> LogQsoAsync(QsoRecord qso, bool syncToQrz = false, CancellationToken ct = default)
     {

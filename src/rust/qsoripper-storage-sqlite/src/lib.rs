@@ -7,17 +7,75 @@ use prost::Message;
 use qsoripper_core::domain::lookup::normalize_callsign;
 use qsoripper_core::proto::qsoripper::domain::{LookupResult, QsoRecord, SyncStatus};
 use qsoripper_core::storage::{
-    DeletedRecordsFilter, EngineStorage, LogbookCounts, LogbookStore, LookupSnapshot,
-    LookupSnapshotStore, QsoHistoryPage, QsoListQuery, QsoSortOrder, StorageError, SyncMetadata,
+    CreateOnceResult, CreateOperation, CreateSyncProvider, DeletedRecordsFilter, EngineStorage,
+    LogbookCounts, LogbookStore, LookupSnapshot, LookupSnapshotStore, QsoHistoryPage, QsoListQuery,
+    QsoSortOrder, StorageError, SyncMetadata, UploadClaim, UploadCompletion,
 };
 use sqlite::{ConnectionThreadSafe, ReadableWithIndex, State, Statement, Value};
 use std::sync::{Mutex, MutexGuard};
+use std::{path::PathBuf, sync::Arc};
 
 pub use builder::SqliteStorageBuilder;
+
+fn apply_claim_result(
+    connection: &ConnectionThreadSafe,
+    claim: &UploadClaim,
+    completion: &UploadCompletion,
+) -> Result<(), StorageError> {
+    if let UploadCompletion::Succeeded { qrz_logid } = completion {
+        if claim.provider == CreateSyncProvider::Qrz {
+            if let Some(logid) = qrz_logid.as_deref().filter(|id| !id.trim().is_empty()) {
+                if qrz_logid_is_linked(connection, &claim.attempted_qso.local_id, logid)? {
+                    return Err(StorageError::duplicate("QRZ logbook ID", logid));
+                }
+            }
+        }
+        let bytes = query_optional::<Vec<u8>>(
+            connection,
+            "SELECT record FROM qsos WHERE local_id=?",
+            &[Value::from(claim.attempted_qso.local_id.as_str())],
+            0,
+        )
+        .map_err(map_sqlite_error)?
+        .ok_or_else(|| StorageError::backend("Upload QSO no longer exists"))?;
+        let mut current = decode_qso(&bytes)?;
+        qsoripper_core::storage::apply_upload_success(&mut current, claim, qrz_logid.as_deref())?;
+        if !update_qso_record(connection, &current)? {
+            return Err(StorageError::backend("Upload QSO no longer exists"));
+        }
+    } else if *completion == UploadCompletion::NotSent && claim.provider == CreateSyncProvider::Qrz
+    {
+        let bytes = query_optional::<Vec<u8>>(
+            connection,
+            "SELECT record FROM qsos WHERE local_id=?",
+            &[Value::from(claim.attempted_qso.local_id.as_str())],
+            0,
+        )
+        .map_err(map_sqlite_error)?
+        .ok_or_else(|| StorageError::backend("Upload QSO no longer exists"))?;
+        let mut current = decode_qso(&bytes)?;
+        if qsoripper_core::storage::clear_unneeded_remote_delete(&mut current)
+            && !update_qso_record(connection, &current)?
+        {
+            return Err(StorageError::backend("Upload QSO no longer exists"));
+        }
+    }
+    Ok(())
+}
 
 /// SQLite-backed storage implementation for engine-owned persistence.
 pub struct SqliteStorage {
     pub(crate) connection: Mutex<ConnectionThreadSafe>,
+    pub(crate) upload_lock_dir: Option<PathBuf>,
+    pub(crate) memory_upload_locks: Vec<Arc<tokio::sync::Mutex<()>>>,
+}
+
+struct SqliteUploadLease(ConnectionThreadSafe);
+
+impl Drop for SqliteUploadLease {
+    fn drop(&mut self) {
+        let _ = self.0.execute("ROLLBACK");
+    }
 }
 
 impl SqliteStorage {
@@ -26,6 +84,237 @@ impl SqliteStorage {
             .lock()
             .map_err(|_| StorageError::backend("SQLite connection mutex was poisoned"))
     }
+
+    fn patch_qrz_metadata(
+        &self,
+        local_id: &str,
+        expected_updated_at: Option<&prost_types::Timestamp>,
+        qrz_logid: &str,
+        after_read: impl FnOnce(),
+    ) -> Result<Option<QsoRecord>, StorageError> {
+        let connection = self.connection()?;
+        let mut after_read = Some(after_read);
+        for _ in 0..16 {
+            ensure_no_qrz_delete_attempt(&connection, local_id)?;
+            let payload = query_optional::<Vec<u8>>(
+                &connection,
+                "SELECT record FROM qsos WHERE local_id = ?",
+                &[Value::from(local_id)],
+                0,
+            )
+            .map_err(map_sqlite_error)?;
+            let Some(bytes) = payload else {
+                return Ok(None);
+            };
+            let mut record = decode_qso(&bytes)?;
+            if let Some(callback) = after_read.take() {
+                callback();
+            }
+            let unchanged = record.updated_at.as_ref() == expected_updated_at;
+            record.qrz_logid = Some(qrz_logid.to_string());
+            if record.deleted_at.is_some() {
+                record.pending_remote_delete = true;
+                if record.sync_status != SyncStatus::Conflict as i32 {
+                    record.sync_status = SyncStatus::Modified as i32;
+                }
+            } else if unchanged {
+                record.sync_status = SyncStatus::Synced as i32;
+            } else if record.sync_status != SyncStatus::Conflict as i32 {
+                record.sync_status = SyncStatus::Modified as i32;
+            }
+            let changed = execute_statement(&connection,
+            "UPDATE qsos SET qrz_logid = ?, sync_status = ?, pending_remote_delete = ?, record = ? WHERE local_id = ? AND record = ? AND NOT EXISTS(SELECT 1 FROM qso_qrz_delete_attempts WHERE local_id=qsos.local_id)",
+            &[Value::from(record.qrz_logid.as_deref()), Value::Integer(i64::from(record.sync_status)), Value::Integer(i64::from(record.pending_remote_delete)), Value::Binary(encode_message(&record)), Value::from(local_id), Value::Binary(bytes)])
+            .map_err(map_sqlite_error)?;
+            if changed > 0 {
+                return Ok(Some(record));
+            }
+        }
+        Err(StorageError::backend(
+            "QSO changed repeatedly while updating QRZ metadata",
+        ))
+    }
+
+    fn patch_deletion(
+        &self,
+        local_id: &str,
+        deleted_at: Option<prost_types::Timestamp>,
+        pending_remote_delete: bool,
+        after_read: impl FnOnce(),
+    ) -> Result<bool, StorageError> {
+        let connection = self.connection()?;
+        with_immediate_transaction(&connection, || {
+            ensure_no_qrz_delete_attempt(&connection, local_id)?;
+            let payload = query_optional::<Vec<u8>>(
+                &connection,
+                "SELECT record FROM qsos WHERE local_id = ?",
+                &[Value::from(local_id)],
+                0,
+            )
+            .map_err(map_sqlite_error)?;
+            let Some(bytes) = payload else {
+                return Ok(false);
+            };
+            let mut record = decode_qso(&bytes)?;
+            after_read();
+            record.deleted_at = deleted_at;
+            record.pending_remote_delete = pending_remote_delete;
+            update_qso_record(&connection, &record)
+        })
+    }
+}
+
+fn query_create_operation(
+    connection: &ConnectionThreadSafe,
+    operation_id: &str,
+) -> Result<Option<CreateOperation>, StorageError> {
+    let mut statement = prepare_statement(connection, "SELECT request_digest, local_id, qrz_sync_state, lotw_sync_state, qrz_logid FROM qso_create_operations WHERE operation_id=?", &[Value::from(operation_id)]).map_err(map_sqlite_error)?;
+    match statement.next().map_err(map_sqlite_error)? {
+        State::Done => Ok(None),
+        State::Row => Ok(Some(CreateOperation {
+            operation_id: operation_id.to_string(),
+            request_digest: statement.read::<Vec<u8>, _>(0).map_err(map_sqlite_error)?,
+            local_id: statement.read::<String, _>(1).map_err(map_sqlite_error)?,
+            qrz_sync_state: i32::try_from(statement.read::<i64, _>(2).map_err(map_sqlite_error)?)
+                .map_err(|_| {
+                StorageError::CorruptData("invalid QRZ sync state".into())
+            })?,
+            lotw_sync_state: i32::try_from(statement.read::<i64, _>(3).map_err(map_sqlite_error)?)
+                .map_err(|_| StorageError::CorruptData("invalid LoTW sync state".into()))?,
+            qrz_logid: statement
+                .read::<Option<String>, _>(4)
+                .map_err(map_sqlite_error)?,
+        })),
+    }
+}
+
+fn ensure_no_qrz_delete_attempt(
+    connection: &ConnectionThreadSafe,
+    local_id: &str,
+) -> Result<(), StorageError> {
+    if query_optional::<String>(
+        connection,
+        "SELECT qrz_logid FROM qso_qrz_delete_attempts WHERE local_id=?",
+        &[Value::from(local_id)],
+        0,
+    )
+    .map_err(map_sqlite_error)?
+    .is_some()
+    {
+        return Err(StorageError::backend("QRZ deletion status is unknown"));
+    }
+    Ok(())
+}
+
+fn read_upload_claim(statement: &Statement<'_>) -> Result<UploadClaim, StorageError> {
+    let provider = match statement.read::<i64, _>(1).map_err(map_sqlite_error)? {
+        1 => CreateSyncProvider::Qrz,
+        2 => CreateSyncProvider::Lotw,
+        _ => return Err(StorageError::CorruptData("invalid upload provider".into())),
+    };
+    let local_id = statement.read::<String, _>(0).map_err(map_sqlite_error)?;
+    let attempted_qso = decode_qso(&statement.read::<Vec<u8>, _>(3).map_err(map_sqlite_error)?)?;
+    if attempted_qso.local_id != local_id {
+        return Err(StorageError::CorruptData(
+            "upload claim QSO ID does not match".into(),
+        ));
+    }
+    Ok(UploadClaim {
+        provider,
+        revision: statement.read::<String, _>(2).map_err(map_sqlite_error)?,
+        attempted_qso,
+        attempted_at: prost_types::Timestamp {
+            seconds: statement.read::<i64, _>(4).map_err(map_sqlite_error)?,
+            nanos: i32::try_from(statement.read::<i64, _>(5).map_err(map_sqlite_error)?)
+                .map_err(|_| StorageError::CorruptData("invalid upload timestamp".into()))?,
+        },
+        create_operation_id: statement
+            .read::<Option<String>, _>(6)
+            .map_err(map_sqlite_error)?,
+    })
+}
+
+fn query_upload_claim(
+    connection: &ConnectionThreadSafe,
+    local_id: &str,
+    provider: CreateSyncProvider,
+) -> Result<Option<UploadClaim>, StorageError> {
+    let mut statement = prepare_statement(connection, "SELECT local_id,provider,revision,attempted_qso,attempted_at_seconds,attempted_at_nanos,create_operation_id FROM qso_upload_claims WHERE local_id=? AND provider=?", &[Value::from(local_id), Value::Integer(i64::from(provider.number()))]).map_err(map_sqlite_error)?;
+    match statement.next().map_err(map_sqlite_error)? {
+        State::Done => Ok(None),
+        State::Row => read_upload_claim(&statement).map(Some),
+    }
+}
+
+fn qrz_logid_is_linked(
+    connection: &ConnectionThreadSafe,
+    local_id: &str,
+    logid: &str,
+) -> Result<bool, StorageError> {
+    let values = &[
+        Value::from(qsoripper_core::storage::normalize_qrz_logid(logid)),
+        Value::from(local_id),
+    ];
+    if query_optional::<i64>(
+        connection,
+        "SELECT EXISTS(SELECT 1 FROM qsos WHERE (CASE WHEN qrz_logid <> '' AND qrz_logid NOT GLOB '*[^0-9]*' THEN COALESCE(NULLIF(ltrim(qrz_logid,'0'),''),'0') ELSE qrz_logid END)=? AND local_id<>?)",
+        values,
+        0,
+    )
+    .map_err(map_sqlite_error)?
+    .unwrap_or(1)
+        != 0
+    {
+        return Ok(true);
+    }
+    let mut legacy = prepare_statement(connection, "SELECT record FROM qsos INDEXED BY idx_qsos_legacy_qrz_candidates WHERE (instr(record,X'4150505F51525A4C4F475F4C4F474944')>0 OR instr(record,X'4150505F51525A5F4C4F474944')>0) AND local_id<>?", &[Value::from(local_id)]).map_err(map_sqlite_error)?;
+    while legacy.next().map_err(map_sqlite_error)? == State::Row {
+        let bytes = legacy.read::<Vec<u8>, _>(0).map_err(map_sqlite_error)?;
+        if qsoripper_core::storage::qso_uses_qrz_logid(&decode_qso(&bytes)?, logid) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn insert_upload_claim(
+    connection: &ConnectionThreadSafe,
+    claim: &UploadClaim,
+) -> Result<(), StorageError> {
+    execute_statement(connection, "INSERT INTO qso_upload_claims (local_id,provider,revision,attempted_qso,attempted_at_seconds,attempted_at_nanos,create_operation_id) VALUES (?,?,?,?,?,?,?)", &[
+        Value::from(claim.attempted_qso.local_id.as_str()), Value::Integer(i64::from(claim.provider.number())),
+        Value::from(claim.revision.as_str()), Value::Binary(encode_message(&claim.attempted_qso)),
+        Value::Integer(claim.attempted_at.seconds), Value::Integer(i64::from(claim.attempted_at.nanos)),
+        Value::from(claim.create_operation_id.as_deref()),
+    ]).map_err(map_sqlite_error)?;
+    Ok(())
+}
+
+fn upload_transaction<T>(
+    connection: &ConnectionThreadSafe,
+    action: impl FnOnce() -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    execute_statement(connection, "BEGIN IMMEDIATE", &[]).map_err(map_sqlite_error)?;
+    match action() {
+        Ok(value) => {
+            if let Err(error) = execute_statement(connection, "COMMIT", &[]) {
+                let _ = execute_statement(connection, "ROLLBACK", &[]);
+                return Err(map_sqlite_error(error));
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = execute_statement(connection, "ROLLBACK", &[]);
+            Err(error)
+        }
+    }
+}
+
+fn insert_qso_row(connection: &ConnectionThreadSafe, qso: &QsoRecord) -> Result<(), StorageError> {
+    execute_statement(connection, "INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign, utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record, deleted_at_ms, pending_remote_delete) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &[
+        Value::from(qso.local_id.as_str()), Value::from(qso.qrz_logid.as_deref()), Value::from(qso.qrz_bookid.as_deref()), Value::from(qso.station_callsign.as_str()), Value::from(qso.worked_callsign.as_str()), Value::from(timestamp_to_millis(qso.utc_timestamp.as_ref())), Value::Integer(i64::from(qso.band)), Value::Integer(i64::from(qso.mode)), Value::from(qso.contest_id.as_deref()), Value::from(timestamp_to_millis(qso.created_at.as_ref())), Value::from(timestamp_to_millis(qso.updated_at.as_ref())), Value::Integer(i64::from(qso.sync_status)), Value::Binary(encode_message(qso)), Value::from(timestamp_to_millis(qso.deleted_at.as_ref())), Value::Integer(i64::from(qso.pending_remote_delete)),
+    ]).map_err(|error| map_insert_error(error, &qso.local_id))?;
+    Ok(())
 }
 
 impl EngineStorage for SqliteStorage {
@@ -44,54 +333,558 @@ impl EngineStorage for SqliteStorage {
 
 #[tonic::async_trait]
 impl LogbookStore for SqliteStorage {
+    async fn has_unresolved_qrz_delete(&self, local_id: &str) -> Result<bool, StorageError> {
+        let connection = self.connection()?;
+        Ok(query_optional::<String>(
+            &connection,
+            "SELECT qrz_logid FROM qso_qrz_delete_attempts WHERE local_id=?",
+            &[Value::from(local_id)],
+            0,
+        )
+        .map_err(map_sqlite_error)?
+        .is_some())
+    }
+
+    async fn begin_qrz_delete(&self, local_id: &str) -> Result<Option<String>, StorageError> {
+        let connection = self.connection()?;
+        upload_transaction(&connection, || {
+            let prior = query_optional::<String>(
+                &connection,
+                "SELECT qrz_logid FROM qso_qrz_delete_attempts WHERE local_id=?",
+                &[Value::from(local_id)],
+                0,
+            )
+            .map_err(map_sqlite_error)?;
+            let claims = query_optional::<i64>(
+                &connection,
+                "SELECT EXISTS(SELECT 1 FROM qso_upload_claims WHERE local_id=?)",
+                &[Value::from(local_id)],
+                0,
+            )
+            .map_err(map_sqlite_error)?
+            .unwrap_or(1);
+            if claims != 0 {
+                return Err(StorageError::backend(
+                    "Resolve the QSO upload before QRZ deletion",
+                ));
+            }
+            let Some(bytes) = query_optional::<Vec<u8>>(
+                &connection,
+                "SELECT record FROM qsos WHERE local_id=?",
+                &[Value::from(local_id)],
+                0,
+            )
+            .map_err(map_sqlite_error)?
+            else {
+                return if prior.is_some() {
+                    Err(StorageError::backend("QRZ deletion status is unknown"))
+                } else {
+                    Ok(None)
+                };
+            };
+            let qso = decode_qso(&bytes)?;
+            let logid = qsoripper_core::storage::known_qrz_logid(&qso)?;
+            if qso.deleted_at.is_none() || !qso.pending_remote_delete || logid.is_none() {
+                return if prior.is_some() {
+                    Err(StorageError::backend("QRZ deletion status is unknown"))
+                } else {
+                    Ok(None)
+                };
+            }
+            let logid = logid.unwrap_or_default();
+            if prior.as_deref().is_some_and(|previous| previous != logid) {
+                return Err(StorageError::backend("QRZ deletion status is unknown"));
+            }
+            if qrz_logid_is_linked(&connection, local_id, logid)? {
+                return Err(StorageError::duplicate("QRZ logbook ID", logid));
+            }
+            execute_statement(
+                &connection,
+                "INSERT OR IGNORE INTO qso_qrz_delete_attempts(local_id,qrz_logid) VALUES(?,?)",
+                &[Value::from(local_id), Value::from(logid)],
+            )
+            .map_err(map_sqlite_error)?;
+            Ok(Some(logid.to_string()))
+        })
+    }
+
+    async fn complete_qrz_delete(&self, local_id: &str, logid: &str) -> Result<bool, StorageError> {
+        let connection = self.connection()?;
+        upload_transaction(&connection, || {
+            let prior = query_optional::<String>(
+                &connection,
+                "SELECT qrz_logid FROM qso_qrz_delete_attempts WHERE local_id=?",
+                &[Value::from(local_id)],
+                0,
+            )
+            .map_err(map_sqlite_error)?;
+            if prior.as_deref() != Some(logid) {
+                return Ok(false);
+            }
+            let Some(bytes) = query_optional::<Vec<u8>>(
+                &connection,
+                "SELECT record FROM qsos WHERE local_id=?",
+                &[Value::from(local_id)],
+                0,
+            )
+            .map_err(map_sqlite_error)?
+            else {
+                return Ok(false);
+            };
+            let mut current = decode_qso(&bytes)?;
+            if current.deleted_at.is_none()
+                || !current.pending_remote_delete
+                || current.qrz_logid.as_deref() != Some(logid)
+            {
+                return Ok(false);
+            }
+            current.qrz_logid = None;
+            current.pending_remote_delete = false;
+            current.extra_fields.remove("APP_QRZLOG_LOGID");
+            current.extra_fields.remove("APP_QRZ_LOGID");
+            if !update_qso_record(&connection, &current)? {
+                return Ok(false);
+            }
+            execute_statement(
+                &connection,
+                "DELETE FROM qso_qrz_delete_attempts WHERE local_id=? AND qrz_logid=?",
+                &[Value::from(local_id), Value::from(logid)],
+            )
+            .map_err(map_sqlite_error)?;
+            Ok(true)
+        })
+    }
+
+    async fn try_upload_lease(
+        &self,
+        local_id: &str,
+        provider: CreateSyncProvider,
+    ) -> Result<Option<Box<dyn Send>>, StorageError> {
+        let logbook_id = self.logbook_identity().await?;
+        let stripe = qsoripper_core::storage::upload_lock_stripe(&logbook_id, provider, local_id);
+        let Some(dir) = &self.upload_lock_dir else {
+            let lease = self.memory_upload_locks[usize::from(stripe)]
+                .clone()
+                .try_lock_owned();
+            return Ok(lease.ok().map(|guard| Box::new(guard) as Box<dyn Send>));
+        };
+        std::fs::create_dir_all(dir).map_err(|error| StorageError::backend(error.to_string()))?;
+        let path = dir.join(format!("{stripe:02x}.db"));
+        let mut connection =
+            sqlite::Connection::open_thread_safe(path).map_err(map_sqlite_error)?;
+        connection.set_busy_timeout(0).map_err(map_sqlite_error)?;
+        match connection.execute("BEGIN IMMEDIATE") {
+            Ok(()) => Ok(Some(Box::new(SqliteUploadLease(connection)))),
+            Err(error) if matches!(error.code, Some(5 | 6)) => Ok(None),
+            Err(error) => Err(map_sqlite_error(error)),
+        }
+    }
+
+    async fn list_upload_claims(&self) -> Result<Vec<UploadClaim>, StorageError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT local_id,provider,revision,attempted_qso,attempted_at_seconds,attempted_at_nanos,create_operation_id FROM qso_upload_claims ORDER BY attempted_at_seconds,attempted_at_nanos,local_id,provider").map_err(map_sqlite_error)?;
+        let mut claims = Vec::new();
+        while statement.next().map_err(map_sqlite_error)? == State::Row {
+            claims.push(read_upload_claim(&statement)?);
+        }
+        Ok(claims)
+    }
+
+    async fn begin_upload_claim(
+        &self,
+        local_id: &str,
+        provider: CreateSyncProvider,
+        create_operation_id: Option<&str>,
+    ) -> Result<Option<UploadClaim>, StorageError> {
+        let connection = self.connection()?;
+        upload_transaction(&connection, || {
+            ensure_no_qrz_delete_attempt(&connection, local_id)?;
+            if let Some(mut existing) = query_upload_claim(&connection, local_id, provider)? {
+                let pending = match create_operation_id {
+                    Some(id) => query_create_operation(&connection, id)?.is_some_and(|operation| {
+                        match provider {
+                            CreateSyncProvider::Qrz => operation.qrz_sync_state == 2,
+                            CreateSyncProvider::Lotw => operation.lotw_sync_state == 2,
+                        }
+                    }),
+                    None => false,
+                };
+                if !pending || existing.create_operation_id.as_deref() != create_operation_id {
+                    return Ok(None);
+                }
+                let Some(bytes) = query_optional::<Vec<u8>>(
+                    &connection,
+                    "SELECT record FROM qsos WHERE local_id=?",
+                    &[Value::from(local_id)],
+                    0,
+                )
+                .map_err(map_sqlite_error)?
+                else {
+                    return Ok(None);
+                };
+                let current = decode_qso(&bytes)?;
+                if !qsoripper_core::storage::upload_is_eligible(&current, provider) {
+                    let update = match provider { CreateSyncProvider::Qrz => "UPDATE qso_create_operations SET qrz_sync_state=5 WHERE operation_id=?", CreateSyncProvider::Lotw => "UPDATE qso_create_operations SET lotw_sync_state=5 WHERE operation_id=?" };
+                    execute_statement(
+                        &connection,
+                        update,
+                        &[Value::from(create_operation_id.unwrap_or_default())],
+                    )
+                    .map_err(map_sqlite_error)?;
+                    return Ok(None);
+                }
+                if provider == CreateSyncProvider::Qrz {
+                    if let Some(logid) = qsoripper_core::storage::known_qrz_logid(&current)? {
+                        if qrz_logid_is_linked(&connection, local_id, logid)? {
+                            return Err(StorageError::duplicate("QRZ logbook ID", logid));
+                        }
+                    }
+                }
+                existing.attempted_qso = current;
+                execute_statement(&connection, "UPDATE qso_upload_claims SET attempted_qso=? WHERE local_id=? AND provider=? AND revision=?", &[Value::Binary(encode_message(&existing.attempted_qso)), Value::from(local_id), Value::Integer(i64::from(provider.number())), Value::from(existing.revision.as_str())]).map_err(map_sqlite_error)?;
+                return Ok(Some(existing));
+            }
+            if create_operation_id.is_some() {
+                return Ok(None);
+            }
+            let unresolved_sql = match provider {
+                CreateSyncProvider::Qrz => "SELECT EXISTS(SELECT 1 FROM qso_create_operations WHERE local_id=? AND qrz_sync_state IN (2,5))",
+                CreateSyncProvider::Lotw => "SELECT EXISTS(SELECT 1 FROM qso_create_operations WHERE local_id=? AND lotw_sync_state IN (2,5))",
+            };
+            if query_optional::<i64>(&connection, unresolved_sql, &[Value::from(local_id)], 0)
+                .map_err(map_sqlite_error)?
+                .unwrap_or(1)
+                != 0
+            {
+                return Ok(None);
+            }
+            let Some(bytes) = query_optional::<Vec<u8>>(
+                &connection,
+                "SELECT record FROM qsos WHERE local_id=?",
+                &[Value::from(local_id)],
+                0,
+            )
+            .map_err(map_sqlite_error)?
+            else {
+                return Ok(None);
+            };
+            let qso = decode_qso(&bytes)?;
+            if !qsoripper_core::storage::upload_is_eligible(&qso, provider) {
+                return Ok(None);
+            }
+            if provider == CreateSyncProvider::Qrz {
+                if let Some(logid) = qsoripper_core::storage::known_qrz_logid(&qso)? {
+                    if qrz_logid_is_linked(&connection, local_id, logid)? {
+                        return Err(StorageError::duplicate("QRZ logbook ID", logid));
+                    }
+                }
+            }
+            let claim = UploadClaim {
+                provider,
+                revision: qsoripper_core::domain::qso::new_local_id(),
+                attempted_qso: qso,
+                attempted_at: qsoripper_core::storage::upload_timestamp(),
+                create_operation_id: None,
+            };
+            insert_upload_claim(&connection, &claim)?;
+            Ok(Some(claim))
+        })
+    }
+
+    async fn complete_upload_claim(
+        &self,
+        claim: &UploadClaim,
+        completion: UploadCompletion,
+        audit_action: Option<i32>,
+    ) -> Result<bool, StorageError> {
+        let connection = self.connection()?;
+        upload_transaction(&connection, || {
+            let Some(stored) =
+                query_upload_claim(&connection, &claim.attempted_qso.local_id, claim.provider)?
+            else {
+                return Ok(false);
+            };
+            if stored.revision != claim.revision {
+                return Ok(false);
+            }
+            ensure_no_qrz_delete_attempt(&connection, &stored.attempted_qso.local_id)?;
+            if audit_action.is_some() && completion == UploadCompletion::Unknown {
+                return Err(StorageError::backend(
+                    "An unknown upload cannot be reconciled without a decision",
+                ));
+            }
+            if completion == UploadCompletion::NotSent && audit_action.is_none() {
+                if let Some(operation_id) = &stored.create_operation_id {
+                    let pending = query_create_operation(&connection, operation_id)?.is_some_and(
+                        |operation| match stored.provider {
+                            CreateSyncProvider::Qrz => operation.qrz_sync_state == 2,
+                            CreateSyncProvider::Lotw => operation.lotw_sync_state == 2,
+                        },
+                    );
+                    if !pending {
+                        return Ok(false);
+                    }
+                }
+            }
+            apply_claim_result(&connection, &stored, &completion)?;
+            let sync_state = match &completion {
+                UploadCompletion::Succeeded { .. } => 3,
+                UploadCompletion::NotSent => 4,
+                UploadCompletion::Unknown => 5,
+            };
+            if let Some(operation_id) = &stored.create_operation_id {
+                let sql = match stored.provider {
+                    CreateSyncProvider::Qrz => "UPDATE qso_create_operations SET qrz_sync_state=? WHERE operation_id=? AND local_id=?",
+                    CreateSyncProvider::Lotw => "UPDATE qso_create_operations SET lotw_sync_state=? WHERE operation_id=? AND local_id=?",
+                };
+                if execute_statement(
+                    &connection,
+                    sql,
+                    &[
+                        Value::Integer(sync_state),
+                        Value::from(operation_id.as_str()),
+                        Value::from(stored.attempted_qso.local_id.as_str()),
+                    ],
+                )
+                .map_err(map_sqlite_error)?
+                    != 1
+                {
+                    return Err(StorageError::backend(
+                        "Upload create operation no longer exists",
+                    ));
+                }
+            }
+            if let Some(action) = audit_action {
+                let now = qsoripper_core::storage::upload_timestamp();
+                let qrz_logid = match &completion {
+                    UploadCompletion::Succeeded { qrz_logid } => qrz_logid.as_deref(),
+                    _ => None,
+                };
+                execute_statement(&connection, "INSERT INTO qso_upload_reconciliations (revision,local_id,provider,action,qrz_logid,resolved_at_seconds,resolved_at_nanos) VALUES (?,?,?,?,?,?,?)", &[
+                    Value::from(stored.revision.as_str()), Value::from(stored.attempted_qso.local_id.as_str()), Value::Integer(i64::from(stored.provider.number())), Value::Integer(i64::from(action)), Value::from(qrz_logid), Value::Integer(now.seconds), Value::Integer(i64::from(now.nanos)),
+                ]).map_err(map_sqlite_error)?;
+            }
+            if completion != UploadCompletion::Unknown {
+                execute_statement(
+                    &connection,
+                    "DELETE FROM qso_upload_claims WHERE local_id=? AND provider=? AND revision=?",
+                    &[
+                        Value::from(stored.attempted_qso.local_id.as_str()),
+                        Value::Integer(i64::from(stored.provider.number())),
+                        Value::from(stored.revision.as_str()),
+                    ],
+                )
+                .map_err(map_sqlite_error)?;
+            }
+            Ok(true)
+        })
+    }
+
+    async fn logbook_identity(&self) -> Result<String, StorageError> {
+        let connection = self.connection()?;
+        query_optional::<String>(
+            &connection,
+            "SELECT logbook_id FROM qso_logbook_identity WHERE singleton=1",
+            &[],
+            0,
+        )
+        .map_err(map_sqlite_error)?
+        .ok_or_else(|| StorageError::CorruptData("missing logbook identity".into()))
+    }
+
+    async fn get_create_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<CreateOperation>, StorageError> {
+        let connection = self.connection()?;
+        query_create_operation(&connection, operation_id)
+    }
+
+    async fn has_unresolved_create_sync(
+        &self,
+        local_id: &str,
+        provider: CreateSyncProvider,
+    ) -> Result<bool, StorageError> {
+        let connection = self.connection()?;
+        let sql = match provider {
+            CreateSyncProvider::Qrz => {
+                "SELECT EXISTS(SELECT 1 FROM qso_create_operations WHERE local_id=? AND qrz_sync_state IN (2, 5))"
+            }
+            CreateSyncProvider::Lotw => {
+                "SELECT EXISTS(SELECT 1 FROM qso_create_operations WHERE local_id=? AND lotw_sync_state IN (2, 5))"
+            }
+        };
+        Ok(
+            query_optional::<i64>(&connection, sql, &[Value::from(local_id)], 0)
+                .map_err(map_sqlite_error)?
+                .ok_or_else(|| {
+                    StorageError::CorruptData("missing create sync query result".into())
+                })?
+                != 0,
+        )
+    }
+
+    async fn create_qso_once(
+        &self,
+        expected_logbook_id: &str,
+        operation: &CreateOperation,
+        qso: &QsoRecord,
+    ) -> Result<CreateOnceResult, StorageError> {
+        if operation.local_id.is_empty() || operation.local_id != qso.local_id {
+            return Err(StorageError::backend(
+                "create operation QSO ID does not match",
+            ));
+        }
+        let connection = self.connection()?;
+        execute_statement(&connection, "BEGIN IMMEDIATE", &[]).map_err(map_sqlite_error)?;
+        let result = (|| {
+            let identity = query_optional::<String>(
+                &connection,
+                "SELECT logbook_id FROM qso_logbook_identity WHERE singleton=1",
+                &[],
+                0,
+            )
+            .map_err(map_sqlite_error)?;
+            if identity.as_deref() != Some(expected_logbook_id) {
+                return Ok(CreateOnceResult::WrongLogbook);
+            }
+            if let Some(existing) = query_create_operation(&connection, &operation.operation_id)? {
+                return Ok(if existing.request_digest == operation.request_digest {
+                    CreateOnceResult::Replayed(existing)
+                } else {
+                    CreateOnceResult::DifferentRequest
+                });
+            }
+            insert_qso_row(&connection, qso)?;
+            execute_statement(&connection, "INSERT INTO qso_create_operations (operation_id, request_digest, local_id, qrz_sync_state, lotw_sync_state, qrz_logid) VALUES (?, ?, ?, ?, ?, ?)", &[
+                Value::from(operation.operation_id.as_str()), Value::Binary(operation.request_digest.clone()), Value::from(operation.local_id.as_str()), Value::Integer(i64::from(operation.qrz_sync_state)), Value::Integer(i64::from(operation.lotw_sync_state)), Value::Null,
+            ]).map_err(map_sqlite_error)?;
+            for (provider, sync_state) in [
+                (CreateSyncProvider::Qrz, operation.qrz_sync_state),
+                (CreateSyncProvider::Lotw, operation.lotw_sync_state),
+            ] {
+                if sync_state == 2 {
+                    insert_upload_claim(
+                        &connection,
+                        &UploadClaim {
+                            provider,
+                            revision: operation.operation_id.clone(),
+                            attempted_qso: qso.clone(),
+                            attempted_at: qsoripper_core::storage::upload_timestamp(),
+                            create_operation_id: Some(operation.operation_id.clone()),
+                        },
+                    )?;
+                }
+            }
+            let mut stored = operation.clone();
+            stored.qrz_logid = None;
+            Ok(CreateOnceResult::Inserted(stored))
+        })();
+        match result {
+            Ok(value) => {
+                if let Err(error) = execute_statement(&connection, "COMMIT", &[]) {
+                    let _ = execute_statement(&connection, "ROLLBACK", &[]);
+                    return Err(map_sqlite_error(error));
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = execute_statement(&connection, "ROLLBACK", &[]);
+                Err(error)
+            }
+        }
+    }
+
+    async fn reject_qso_once(
+        &self,
+        expected_logbook_id: &str,
+        operation: &CreateOperation,
+    ) -> Result<CreateOnceResult, StorageError> {
+        let connection = self.connection()?;
+        execute_statement(&connection, "BEGIN IMMEDIATE", &[]).map_err(map_sqlite_error)?;
+        let result = (|| {
+            let identity = query_optional::<String>(
+                &connection,
+                "SELECT logbook_id FROM qso_logbook_identity WHERE singleton=1",
+                &[],
+                0,
+            )
+            .map_err(map_sqlite_error)?;
+            if identity.as_deref() != Some(expected_logbook_id) {
+                return Ok(CreateOnceResult::WrongLogbook);
+            }
+            if let Some(existing) = query_create_operation(&connection, &operation.operation_id)? {
+                return Ok(if existing.request_digest == operation.request_digest {
+                    CreateOnceResult::Replayed(existing)
+                } else {
+                    CreateOnceResult::DifferentRequest
+                });
+            }
+            execute_statement(&connection, "INSERT INTO qso_create_operations (operation_id, request_digest, local_id, qrz_sync_state, lotw_sync_state, qrz_logid) VALUES (?, ?, '', 0, 0, NULL)", &[
+                Value::from(operation.operation_id.as_str()), Value::Binary(operation.request_digest.clone()),
+            ]).map_err(map_sqlite_error)?;
+            let mut rejected = operation.clone();
+            rejected.local_id.clear();
+            rejected.qrz_sync_state = 0;
+            rejected.lotw_sync_state = 0;
+            rejected.qrz_logid = None;
+            Ok(CreateOnceResult::Inserted(rejected))
+        })();
+        match result {
+            Ok(value) => {
+                if let Err(error) = execute_statement(&connection, "COMMIT", &[]) {
+                    let _ = execute_statement(&connection, "ROLLBACK", &[]);
+                    return Err(map_sqlite_error(error));
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = execute_statement(&connection, "ROLLBACK", &[]);
+                Err(error)
+            }
+        }
+    }
+
+    async fn complete_create_operation(
+        &self,
+        operation: &CreateOperation,
+    ) -> Result<(), StorageError> {
+        let connection = self.connection()?;
+        let updated = execute_statement(&connection, "UPDATE qso_create_operations SET qrz_sync_state=?, lotw_sync_state=?, qrz_logid=? WHERE operation_id=? AND request_digest=? AND local_id=?", &[
+            Value::Integer(i64::from(operation.qrz_sync_state)), Value::Integer(i64::from(operation.lotw_sync_state)), Value::Null, Value::from(operation.operation_id.as_str()), Value::Binary(operation.request_digest.clone()), Value::from(operation.local_id.as_str()),
+        ]).map_err(map_sqlite_error)?;
+        if updated == 0 {
+            return Err(StorageError::backend("create operation not found"));
+        }
+        Ok(())
+    }
+    fn supports_atomic_qso_compare_and_swap(&self) -> bool {
+        true
+    }
+
     async fn insert_qso(&self, qso: &QsoRecord) -> Result<(), StorageError> {
         let connection = self.connection()?;
-        let encoded = encode_message(qso);
-        execute_statement(
-            &connection,
-            "INSERT INTO qsos (
-                local_id,
-                qrz_logid,
-                qrz_bookid,
-                station_callsign,
-                worked_callsign,
-                utc_timestamp_ms,
-                band,
-                mode,
-                contest_id,
-                created_at_ms,
-                updated_at_ms,
-                sync_status,
-                record,
-                deleted_at_ms,
-                pending_remote_delete
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            &[
-                Value::from(qso.local_id.as_str()),
-                Value::from(qso.qrz_logid.as_deref()),
-                Value::from(qso.qrz_bookid.as_deref()),
-                Value::from(qso.station_callsign.as_str()),
-                Value::from(qso.worked_callsign.as_str()),
-                Value::from(timestamp_to_millis(qso.utc_timestamp.as_ref())),
-                Value::Integer(i64::from(qso.band)),
-                Value::Integer(i64::from(qso.mode)),
-                Value::from(qso.contest_id.as_deref()),
-                Value::from(timestamp_to_millis(qso.created_at.as_ref())),
-                Value::from(timestamp_to_millis(qso.updated_at.as_ref())),
-                Value::Integer(i64::from(qso.sync_status)),
-                Value::Binary(encoded),
-                Value::from(timestamp_to_millis(qso.deleted_at.as_ref())),
-                Value::Integer(i64::from(qso.pending_remote_delete)),
-            ],
-        )
-        .map_err(|err| map_insert_error(err, &qso.local_id))?;
-
-        Ok(())
+        insert_qso_row(&connection, qso)
     }
 
     async fn update_qso(&self, qso: &QsoRecord) -> Result<bool, StorageError> {
         let connection = self.connection()?;
-        update_qso_record(&connection, qso)
+        upload_transaction(&connection, || {
+            ensure_no_qrz_delete_attempt(&connection, &qso.local_id)?;
+            let current = query_optional::<Vec<u8>>(
+                &connection,
+                "SELECT record FROM qsos WHERE local_id=?",
+                &[Value::from(qso.local_id.as_str())],
+                0,
+            )
+            .map_err(map_sqlite_error)?;
+            if let Some(bytes) = current {
+                if decode_qso(&bytes)?.deleted_at.is_some() && qso.deleted_at.is_none() {
+                    return Err(StorageError::backend("Restore the QSO before editing it"));
+                }
+            }
+            update_qso_record(&connection, qso)
+        })
     }
 
     async fn update_qso_if_unchanged(
@@ -106,57 +899,159 @@ impl LogbookStore for SqliteStorage {
         update_qso_record_if_unchanged(&connection, expected, replacement)
     }
 
+    async fn update_qso_if_unchanged_and_no_qrz_claim(
+        &self,
+        expected: &QsoRecord,
+        replacement: &QsoRecord,
+    ) -> Result<bool, StorageError> {
+        if expected.local_id != replacement.local_id {
+            return Ok(false);
+        }
+        let connection = self.connection()?;
+        upload_transaction(&connection, || {
+            ensure_no_qrz_delete_attempt(&connection, &expected.local_id)?;
+            if query_upload_claim(&connection, &expected.local_id, CreateSyncProvider::Qrz)?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            let Some(bytes) = query_optional::<Vec<u8>>(
+                &connection,
+                "SELECT record FROM qsos WHERE local_id=?",
+                &[Value::from(expected.local_id.as_str())],
+                0,
+            )
+            .map_err(map_sqlite_error)?
+            else {
+                return Ok(false);
+            };
+            if !qsoripper_core::domain::qso::qso_semantically_equal(&decode_qso(&bytes)?, expected)
+            {
+                return Ok(false);
+            }
+            if let Some(logid) = qsoripper_core::storage::known_qrz_logid(replacement)? {
+                if qrz_logid_is_linked(&connection, &expected.local_id, logid)? {
+                    return Err(StorageError::duplicate("QRZ logbook ID", logid));
+                }
+            }
+            update_qso_record(&connection, replacement)
+        })
+    }
+
+    async fn repair_qrz_group_if_unchanged(
+        &self,
+        expected: &[QsoRecord],
+        keeper: &QsoRecord,
+    ) -> Result<bool, StorageError> {
+        let connection = self.connection()?;
+        upload_transaction(&connection, || {
+            let mut ids = std::collections::BTreeSet::new();
+            for snapshot in expected {
+                let id = snapshot.local_id.as_str();
+                if id.is_empty() || !ids.insert(id) {
+                    return Ok(false);
+                }
+                let pending = query_optional::<i64>(
+                    &connection,
+                    "SELECT EXISTS(SELECT 1 FROM qso_upload_claims WHERE local_id=?) OR EXISTS(SELECT 1 FROM qso_qrz_delete_attempts WHERE local_id=?)",
+                    &[Value::from(id), Value::from(id)],
+                    0,
+                )
+                .map_err(map_sqlite_error)?
+                .unwrap_or(1);
+                if pending != 0 {
+                    return Ok(false);
+                }
+                let Some(bytes) = query_optional::<Vec<u8>>(
+                    &connection,
+                    "SELECT record FROM qsos WHERE local_id=?",
+                    &[Value::from(id)],
+                    0,
+                )
+                .map_err(map_sqlite_error)?
+                else {
+                    return Ok(false);
+                };
+                if !qsoripper_core::domain::qso::qso_semantically_equal(
+                    &decode_qso(&bytes)?,
+                    snapshot,
+                ) {
+                    return Ok(false);
+                }
+            }
+            if !ids.contains(keeper.local_id.as_str()) {
+                return Ok(false);
+            }
+            if !update_qso_record(&connection, keeper)? {
+                return Err(StorageError::backend("QRZ repair keeper disappeared"));
+            }
+            for id in ids {
+                if id == keeper.local_id.as_str() {
+                    continue;
+                }
+                execute_statement(
+                    &connection,
+                    "UPDATE qso_upload_reconciliations SET qrz_logid=NULL WHERE local_id=?",
+                    &[Value::from(id)],
+                )
+                .map_err(map_sqlite_error)?;
+                if execute_statement(
+                    &connection,
+                    "DELETE FROM qsos WHERE local_id=?",
+                    &[Value::from(id)],
+                )
+                .map_err(map_sqlite_error)?
+                    != 1
+                {
+                    return Err(StorageError::backend("QRZ repair victim disappeared"));
+                }
+            }
+            Ok(true)
+        })
+    }
+
     async fn update_qrz_sync_metadata(
         &self,
         local_id: &str,
         expected_updated_at: Option<&prost_types::Timestamp>,
         qrz_logid: &str,
     ) -> Result<Option<QsoRecord>, StorageError> {
-        let connection = self.connection()?;
-        let payload = query_optional::<Vec<u8>>(
-            &connection,
-            "SELECT record FROM qsos WHERE local_id = ?",
-            &[Value::from(local_id)],
-            0,
-        )
-        .map_err(map_sqlite_error)?;
-
-        let Some(bytes) = payload else {
-            return Ok(None);
-        };
-        let mut record = decode_qso(&bytes)?;
-        let unchanged_since_upload_started = record.updated_at.as_ref() == expected_updated_at;
-        record.qrz_logid = Some(qrz_logid.to_string());
-        if record.deleted_at.is_some() {
-            record.pending_remote_delete = true;
-            if record.sync_status != SyncStatus::Conflict as i32 {
-                record.sync_status = SyncStatus::Modified as i32;
-            }
-            update_qso_record(&connection, &record)?;
-            return Ok(Some(record));
-        }
-        record.sync_status = if unchanged_since_upload_started {
-            SyncStatus::Synced as i32
-        } else if record.sync_status == SyncStatus::Conflict as i32 {
-            record.sync_status
-        } else {
-            SyncStatus::Modified as i32
-        };
-
-        update_qso_record(&connection, &record)?;
-        Ok(Some(record))
+        self.patch_qrz_metadata(local_id, expected_updated_at, qrz_logid, || {})
     }
 
     async fn delete_qso(&self, local_id: &str) -> Result<bool, StorageError> {
         let connection = self.connection()?;
-        let rows = execute_statement(
-            &connection,
-            "DELETE FROM qsos WHERE local_id = ?",
-            &[Value::from(local_id)],
-        )
-        .map_err(map_sqlite_error)?;
+        upload_transaction(&connection, || {
+            ensure_no_qrz_delete_attempt(&connection, local_id)?;
+            if query_optional::<i64>(
+                &connection,
+                "SELECT EXISTS(SELECT 1 FROM qso_upload_claims WHERE local_id=?)",
+                &[Value::from(local_id)],
+                0,
+            )
+            .map_err(map_sqlite_error)?
+            .unwrap_or(1)
+                != 0
+            {
+                return Err(StorageError::backend(
+                    "Resolve the QSO upload before removing it",
+                ));
+            }
+            execute_statement(
+                &connection,
+                "UPDATE qso_upload_reconciliations SET qrz_logid=NULL WHERE local_id=?",
+                &[Value::from(local_id)],
+            )
+            .map_err(map_sqlite_error)?;
+            let rows = execute_statement(
+                &connection,
+                "DELETE FROM qsos WHERE local_id = ?",
+                &[Value::from(local_id)],
+            )
+            .map_err(map_sqlite_error)?;
 
-        Ok(rows > 0)
+            Ok(rows > 0)
+        })
     }
 
     async fn soft_delete_qso(
@@ -165,39 +1060,65 @@ impl LogbookStore for SqliteStorage {
         deleted_at_ms: i64,
         pending_remote_delete: bool,
     ) -> Result<bool, StorageError> {
-        let connection = self.connection()?;
-        let payload = query_optional::<Vec<u8>>(
-            &connection,
-            "SELECT record FROM qsos WHERE local_id = ?",
-            &[Value::from(local_id)],
-            0,
+        self.patch_deletion(
+            local_id,
+            millis_to_timestamp(Some(deleted_at_ms)),
+            pending_remote_delete,
+            || {},
         )
-        .map_err(map_sqlite_error)?;
-        let Some(bytes) = payload else {
-            return Ok(false);
-        };
-        let mut record = decode_qso(&bytes)?;
-        record.deleted_at = millis_to_timestamp(Some(deleted_at_ms));
-        record.pending_remote_delete = pending_remote_delete;
-        update_qso_record(&connection, &record)
+    }
+
+    async fn soft_delete_qso_if_unchanged(
+        &self,
+        expected: &QsoRecord,
+        replacement: &QsoRecord,
+        delete_from_qrz: bool,
+    ) -> Result<Option<QsoRecord>, StorageError> {
+        if expected.local_id != replacement.local_id || replacement.deleted_at.is_none() {
+            return Ok(None);
+        }
+        let connection = self.connection()?;
+        upload_transaction(&connection, || {
+            ensure_no_qrz_delete_attempt(&connection, &expected.local_id)?;
+            let Some(bytes) = query_optional::<Vec<u8>>(
+                &connection,
+                "SELECT record FROM qsos WHERE local_id=?",
+                &[Value::from(expected.local_id.as_str())],
+                0,
+            )
+            .map_err(map_sqlite_error)?
+            else {
+                return Ok(None);
+            };
+            let current = decode_qso(&bytes)?;
+            if !qsoripper_core::domain::qso::qso_semantically_equal(&current, expected) {
+                return Ok(None);
+            }
+            let mut updated = replacement.clone();
+            updated.pending_remote_delete |= current.pending_remote_delete;
+            if delete_from_qrz
+                && (current
+                    .qrz_logid
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+                    || query_upload_claim(
+                        &connection,
+                        &expected.local_id,
+                        CreateSyncProvider::Qrz,
+                    )?
+                    .is_some())
+            {
+                updated.pending_remote_delete = true;
+            }
+            if !update_qso_record(&connection, &updated)? {
+                return Err(StorageError::backend("QSO disappeared during deletion"));
+            }
+            Ok(Some(updated))
+        })
     }
 
     async fn restore_qso(&self, local_id: &str) -> Result<bool, StorageError> {
-        let connection = self.connection()?;
-        let payload = query_optional::<Vec<u8>>(
-            &connection,
-            "SELECT record FROM qsos WHERE local_id = ?",
-            &[Value::from(local_id)],
-            0,
-        )
-        .map_err(map_sqlite_error)?;
-        let Some(bytes) = payload else {
-            return Ok(false);
-        };
-        let mut record = decode_qso(&bytes)?;
-        record.deleted_at = None;
-        record.pending_remote_delete = false;
-        update_qso_record(&connection, &record)
+        self.patch_deletion(local_id, None, false, || {})
     }
 
     async fn get_qso(&self, local_id: &str) -> Result<Option<QsoRecord>, StorageError> {
@@ -449,39 +1370,162 @@ impl LogbookStore for SqliteStorage {
         older_than_ms: Option<i64>,
     ) -> Result<u32, StorageError> {
         let connection = self.connection()?;
-        let mut total_purged: u32 = 0;
+        upload_transaction(&connection, || {
+            let mut total_purged: u32 = 0;
 
-        if local_ids.is_empty() {
-            // Purge all soft-deleted rows, optionally filtered by age.
-            let mut sql = String::from("DELETE FROM qsos WHERE deleted_at_ms IS NOT NULL");
-            let mut values: Vec<Value> = Vec::new();
-            if let Some(cutoff) = older_than_ms {
-                sql.push_str(" AND deleted_at_ms <= ?");
-                values.push(Value::Integer(cutoff));
+            let chunks = if local_ids.is_empty() {
+                vec![&[][..]]
+            } else {
+                local_ids.chunks(500).collect()
+            };
+            for chunk in chunks {
+                let mut check_sql = String::from("SELECT EXISTS(SELECT 1 FROM qsos WHERE deleted_at_ms IS NOT NULL AND EXISTS(SELECT 1 FROM qso_upload_claims c WHERE c.local_id=qsos.local_id)");
+                let mut check_values = Vec::new();
+                if let Some(cutoff) = older_than_ms {
+                    check_sql.push_str(" AND deleted_at_ms<=?");
+                    check_values.push(Value::Integer(cutoff));
+                }
+                if !chunk.is_empty() {
+                    let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                    check_sql.push_str(" AND local_id IN (");
+                    check_sql.push_str(&placeholders);
+                    check_sql.push(')');
+                    check_values.extend(chunk.iter().map(|id| Value::from(id.as_str())));
+                }
+                check_sql.push(')');
+                if query_optional::<i64>(&connection, &check_sql, &check_values, 0)
+                    .map_err(map_sqlite_error)?
+                    .unwrap_or(1)
+                    != 0
+                {
+                    return Err(StorageError::backend(
+                        "Resolve the QSO upload before removing it",
+                    ));
+                }
             }
-            let rows = execute_statement(&connection, &sql, &values).map_err(map_sqlite_error)?;
-            total_purged = u32::try_from(rows).unwrap_or(u32::MAX);
-        } else {
-            // Chunk the IN list to avoid hitting SQLite parameter limits.
-            const CHUNK_SIZE: usize = 500;
-            for chunk in local_ids.chunks(CHUNK_SIZE) {
-                let placeholders: String = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                let mut sql = format!(
-                    "DELETE FROM qsos WHERE deleted_at_ms IS NOT NULL AND local_id IN ({placeholders})"
-                );
-                let mut values: Vec<Value> =
-                    chunk.iter().map(|id| Value::from(id.as_str())).collect();
+
+            let attempt_chunks = if local_ids.is_empty() {
+                vec![&[][..]]
+            } else {
+                local_ids.chunks(500).collect()
+            };
+            for chunk in attempt_chunks {
+                let mut sql = String::from("SELECT EXISTS(SELECT 1 FROM qsos WHERE deleted_at_ms IS NOT NULL AND EXISTS(SELECT 1 FROM qso_qrz_delete_attempts a WHERE a.local_id=qsos.local_id)");
+                let mut values = Vec::new();
+                if let Some(cutoff) = older_than_ms {
+                    sql.push_str(" AND deleted_at_ms<=?");
+                    values.push(Value::Integer(cutoff));
+                }
+                if !chunk.is_empty() {
+                    let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                    sql.push_str(" AND local_id IN (");
+                    sql.push_str(&placeholders);
+                    sql.push(')');
+                    values.extend(chunk.iter().map(|id| Value::from(id.as_str())));
+                }
+                sql.push(')');
+                if query_optional::<i64>(&connection, &sql, &values, 0)
+                    .map_err(map_sqlite_error)?
+                    .unwrap_or(1)
+                    != 0
+                {
+                    return Err(StorageError::backend("QRZ deletion status is unknown"));
+                }
+            }
+
+            if local_ids.is_empty() {
+                // Purge all soft-deleted rows, optionally filtered by age.
+                let mut sql = String::from("DELETE FROM qsos WHERE deleted_at_ms IS NOT NULL");
+                let mut values: Vec<Value> = Vec::new();
                 if let Some(cutoff) = older_than_ms {
                     sql.push_str(" AND deleted_at_ms <= ?");
                     values.push(Value::Integer(cutoff));
                 }
+                let audit_sql = sql.replacen("DELETE FROM qsos", "UPDATE qso_upload_reconciliations SET qrz_logid=NULL WHERE local_id IN (SELECT local_id FROM qsos", 1) + ")";
+                execute_statement(&connection, &audit_sql, &values).map_err(map_sqlite_error)?;
                 let rows =
                     execute_statement(&connection, &sql, &values).map_err(map_sqlite_error)?;
-                total_purged = total_purged.saturating_add(u32::try_from(rows).unwrap_or(u32::MAX));
+                total_purged = u32::try_from(rows).unwrap_or(u32::MAX);
+            } else {
+                // Chunk the IN list to avoid hitting SQLite parameter limits.
+                const CHUNK_SIZE: usize = 500;
+                for chunk in local_ids.chunks(CHUNK_SIZE) {
+                    let placeholders: String =
+                        chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                    let mut sql = format!(
+                    "DELETE FROM qsos WHERE deleted_at_ms IS NOT NULL AND local_id IN ({placeholders})"
+                );
+                    let mut values: Vec<Value> =
+                        chunk.iter().map(|id| Value::from(id.as_str())).collect();
+                    if let Some(cutoff) = older_than_ms {
+                        sql.push_str(" AND deleted_at_ms <= ?");
+                        values.push(Value::Integer(cutoff));
+                    }
+                    let audit_sql = sql.replacen("DELETE FROM qsos", "UPDATE qso_upload_reconciliations SET qrz_logid=NULL WHERE local_id IN (SELECT local_id FROM qsos", 1) + ")";
+                    execute_statement(&connection, &audit_sql, &values)
+                        .map_err(map_sqlite_error)?;
+                    let rows =
+                        execute_statement(&connection, &sql, &values).map_err(map_sqlite_error)?;
+                    total_purged =
+                        total_purged.saturating_add(u32::try_from(rows).unwrap_or(u32::MAX));
+                }
             }
-        }
 
-        Ok(total_purged)
+            Ok(total_purged)
+        })
+    }
+
+    async fn purge_deleted_qso_if_unchanged(
+        &self,
+        expected: &QsoRecord,
+    ) -> Result<bool, StorageError> {
+        let connection = self.connection()?;
+        upload_transaction(&connection, || {
+            let Some(bytes) = query_optional::<Vec<u8>>(
+                &connection,
+                "SELECT record FROM qsos WHERE local_id=?",
+                &[Value::from(expected.local_id.as_str())],
+                0,
+            )
+            .map_err(map_sqlite_error)?
+            else {
+                return Ok(false);
+            };
+            let current = decode_qso(&bytes)?;
+            if current.deleted_at.is_none()
+                || !qsoripper_core::domain::qso::qso_semantically_equal(&current, expected)
+            {
+                return Ok(false);
+            }
+            ensure_no_qrz_delete_attempt(&connection, &expected.local_id)?;
+            if query_optional::<i64>(
+                &connection,
+                "SELECT EXISTS(SELECT 1 FROM qso_upload_claims WHERE local_id=?)",
+                &[Value::from(expected.local_id.as_str())],
+                0,
+            )
+            .map_err(map_sqlite_error)?
+            .unwrap_or(1)
+                != 0
+            {
+                return Err(StorageError::backend(
+                    "Resolve the QSO synchronization before removing it",
+                ));
+            }
+            execute_statement(
+                &connection,
+                "UPDATE qso_upload_reconciliations SET qrz_logid=NULL WHERE local_id=?",
+                &[Value::from(expected.local_id.as_str())],
+            )
+            .map_err(map_sqlite_error)?;
+            Ok(execute_statement(
+                &connection,
+                "DELETE FROM qsos WHERE local_id=?",
+                &[Value::from(expected.local_id.as_str())],
+            )
+            .map_err(map_sqlite_error)?
+                > 0)
+        })
     }
 }
 
@@ -611,6 +1655,26 @@ fn update_qso_record(
     Ok(rows > 0)
 }
 
+fn with_immediate_transaction<T>(
+    connection: &ConnectionThreadSafe,
+    action: impl FnOnce() -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    execute_statement(connection, "BEGIN IMMEDIATE", &[]).map_err(map_sqlite_error)?;
+    match action() {
+        Ok(value) => match execute_statement(connection, "COMMIT", &[]) {
+            Ok(_) => Ok(value),
+            Err(error) => {
+                let _ = execute_statement(connection, "ROLLBACK", &[]);
+                Err(map_sqlite_error(error))
+            }
+        },
+        Err(error) => {
+            let _ = execute_statement(connection, "ROLLBACK", &[]);
+            Err(error)
+        }
+    }
+}
+
 fn update_qso_record_if_unchanged(
     connection: &ConnectionThreadSafe,
     expected: &QsoRecord,
@@ -618,6 +1682,7 @@ fn update_qso_record_if_unchanged(
 ) -> Result<bool, StorageError> {
     execute_statement(connection, "BEGIN IMMEDIATE", &[]).map_err(map_sqlite_error)?;
     let result = (|| {
+        ensure_no_qrz_delete_attempt(connection, &expected.local_id)?;
         let payload = query_optional::<Vec<u8>>(
             connection,
             "SELECT record FROM qsos WHERE local_id = ?",
@@ -628,7 +1693,7 @@ fn update_qso_record_if_unchanged(
         let Some(payload) = payload else {
             return Ok(false);
         };
-        if decode_qso(&payload)? != *expected {
+        if !qsoripper_core::domain::qso::qso_semantically_equal(&decode_qso(&payload)?, expected) {
             return Ok(false);
         }
 
@@ -755,6 +1820,175 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the test checks both outcomes of the same storage race"
+    )]
+    async fn create_and_reject_race_uses_one_durable_winner() {
+        use qsoripper_core::storage::{CreateOnceResult, CreateOperation};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let first = SqliteStorageBuilder::new().path(&path).build().unwrap();
+        let second = SqliteStorageBuilder::new().path(&path).build().unwrap();
+        let identity = first.logbook().logbook_identity().await.unwrap();
+        for rejected_first in [true, false] {
+            let id = if rejected_first { "rejected" } else { "saved" };
+            let mut qso = QsoRecordBuilder::new("K7TST", "K1ABC").build();
+            qso.local_id = id.to_string();
+            let operation = CreateOperation {
+                operation_id: id.into(),
+                request_digest: vec![1, 2, 3],
+                local_id: id.into(),
+                qrz_sync_state: 0,
+                lotw_sync_state: 0,
+                qrz_logid: None,
+            };
+            assert!(first
+                .logbook()
+                .get_create_operation(id)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(second
+                .logbook()
+                .get_create_operation(id)
+                .await
+                .unwrap()
+                .is_none());
+            let (winner, loser) = if rejected_first {
+                (
+                    first
+                        .logbook()
+                        .reject_qso_once(&identity, &operation)
+                        .await
+                        .unwrap(),
+                    second
+                        .logbook()
+                        .create_qso_once(&identity, &operation, &qso)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                (
+                    first
+                        .logbook()
+                        .create_qso_once(&identity, &operation, &qso)
+                        .await
+                        .unwrap(),
+                    second
+                        .logbook()
+                        .reject_qso_once(&identity, &operation)
+                        .await
+                        .unwrap(),
+                )
+            };
+            let CreateOnceResult::Inserted(winner) = winner else {
+                panic!("missing winner")
+            };
+            assert_eq!(loser, CreateOnceResult::Replayed(winner.clone()));
+            assert_eq!(winner.local_id.is_empty(), rejected_first);
+            assert_eq!(
+                second.logbook().get_qso(id).await.unwrap().is_none(),
+                rejected_first
+            );
+            let mut changed = operation.clone();
+            changed.request_digest.push(4);
+            assert_eq!(
+                second
+                    .logbook()
+                    .reject_qso_once(&identity, &changed)
+                    .await
+                    .unwrap(),
+                CreateOnceResult::DifferentRequest
+            );
+            assert_eq!(
+                second
+                    .logbook()
+                    .reject_qso_once("wrong", &operation)
+                    .await
+                    .unwrap(),
+                CreateOnceResult::WrongLogbook
+            );
+        }
+        drop(first);
+        drop(second);
+        let reopened = SqliteStorageBuilder::new().path(&path).build().unwrap();
+        assert!(reopened
+            .logbook()
+            .get_create_operation("rejected")
+            .await
+            .unwrap()
+            .unwrap()
+            .local_id
+            .is_empty());
+        assert!(reopened
+            .logbook()
+            .get_qso("rejected")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn protected_update_preserves_legacy_nan_in_sqlite() {
+        use qsoripper_core::proto::qsoripper::domain::StationSnapshot;
+        let storage: Arc<dyn EngineStorage> =
+            Arc::new(SqliteStorageBuilder::new().in_memory().build().unwrap());
+        let engine = LogbookEngine::new(storage.clone());
+        let mut original = QsoRecordBuilder::new("K7TST", "K1ABC")
+            .band(Band::Band20m)
+            .mode(Mode::Cw)
+            .timestamp(Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            })
+            .build();
+        original.worked_longitude = Some(f64::NAN);
+        original.station_snapshot = Some(StationSnapshot {
+            altitude_meters: Some(f64::NAN),
+            ..Default::default()
+        });
+        storage.logbook().insert_qso(&original).await.unwrap();
+        let mut edited = original.clone();
+        edited.comment = Some("safe edit".into());
+        let updated = engine.merge_qso_update(original, edited).await.unwrap();
+        assert_eq!(updated.comment.as_deref(), Some("safe edit"));
+        assert!(updated.worked_longitude.is_some_and(f64::is_nan));
+        assert!(updated
+            .station_snapshot
+            .and_then(|s| s.altitude_meters)
+            .is_some_and(f64::is_nan));
+    }
+
+    #[tokio::test]
+    async fn protected_update_merges_disjoint_sqlite_edits() {
+        let storage: Arc<dyn EngineStorage> =
+            Arc::new(SqliteStorageBuilder::new().in_memory().build().unwrap());
+        let engine = LogbookEngine::new(storage);
+        let base = engine
+            .log_qso(
+                QsoRecordBuilder::new("K7TST", "K1ABC")
+                    .band(Band::Band20m)
+                    .mode(Mode::Cw)
+                    .timestamp(Timestamp {
+                        seconds: 1_700_000_000,
+                        nanos: 0,
+                    })
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let mut first = base.clone();
+        first.worked_grid = Some("FN31".into());
+        engine.merge_qso_update(base.clone(), first).await.unwrap();
+        let mut second = base.clone();
+        second.comment = Some("note".into());
+        let result = engine.merge_qso_update(base, second).await.unwrap();
+        assert_eq!(result.worked_grid.as_deref(), Some("FN31"));
+        assert_eq!(result.comment.as_deref(), Some("note"));
+    }
+
+    #[tokio::test]
     async fn sqlite_storage_round_trips_qsos_through_logbook_engine() {
         let storage: Arc<dyn EngineStorage> =
             Arc::new(SqliteStorageBuilder::new().in_memory().build().unwrap());
@@ -818,6 +2052,105 @@ mod tests {
         assert_eq!(reloaded.notes.as_deref(), Some("operator edit"));
         assert_eq!(reloaded.qrz_logid.as_deref(), Some("QRZ-PATCH"));
         assert_eq!(reloaded.sync_status, SyncStatus::Modified as i32);
+    }
+
+    #[tokio::test]
+    async fn qrz_patch_preserves_edit_from_another_connection_during_patch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("log.db");
+        let storage = SqliteStorageBuilder::new().path(&path).build().unwrap();
+        let other = SqliteStorageBuilder::new().path(&path).build().unwrap();
+        let mut qso = QsoRecordBuilder::new("W1AW", "K7RACE")
+            .band(Band::Band20m)
+            .mode(Mode::Ft8)
+            .timestamp(Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            })
+            .build();
+        qso.updated_at = Some(Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        });
+        storage.logbook().insert_qso(&qso).await.unwrap();
+        let mut edit = qso.clone();
+        edit.notes = Some("concurrent edit".into());
+        edit.updated_at = Some(Timestamp {
+            seconds: 1_700_000_001,
+            nanos: 0,
+        });
+        let patched = storage
+            .patch_qrz_metadata(&qso.local_id, qso.updated_at.as_ref(), "QRZ-1", || {
+                let connection = other.connection().unwrap();
+                assert!(super::update_qso_record(&connection, &edit).unwrap());
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(patched.notes.as_deref(), Some("concurrent edit"));
+        assert_eq!(patched.qrz_logid.as_deref(), Some("QRZ-1"));
+        assert_eq!(patched.sync_status, SyncStatus::Modified as i32);
+        assert_eq!(
+            storage
+                .logbook()
+                .get_qso(&qso.local_id)
+                .await
+                .unwrap()
+                .unwrap(),
+            patched
+        );
+    }
+
+    #[tokio::test]
+    async fn deletion_patch_serializes_other_connections() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("log.db");
+        let storage = SqliteStorageBuilder::new().path(&path).build().unwrap();
+        let other = SqliteStorageBuilder::new()
+            .path(&path)
+            .busy_timeout(std::time::Duration::ZERO)
+            .build()
+            .unwrap();
+        for delete in [true, false] {
+            let mut qso = QsoRecordBuilder::new("W1AW", "K7DELETE")
+                .band(Band::Band20m)
+                .mode(Mode::Ft8)
+                .timestamp(Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos: 0,
+                })
+                .build();
+            qso.deleted_at = (!delete).then_some(Timestamp {
+                seconds: 1_700_000_001,
+                nanos: 0,
+            });
+            storage.logbook().insert_qso(&qso).await.unwrap();
+            let mut edit = qso.clone();
+            edit.notes = Some("concurrent edit".into());
+            let deleted_at = delete.then_some(Timestamp {
+                seconds: 1_700_000_002,
+                nanos: 0,
+            });
+            assert!(storage
+                .patch_deletion(&qso.local_id, deleted_at, delete, || {
+                    let connection = other.connection().unwrap();
+                    assert!(super::update_qso_record(&connection, &edit).is_err());
+                })
+                .unwrap());
+            assert!(!other
+                .logbook()
+                .update_qso_if_unchanged(&qso, &edit)
+                .await
+                .unwrap());
+            let saved = storage
+                .logbook()
+                .get_qso(&qso.local_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.deleted_at, deleted_at);
+            assert_eq!(saved.pending_remote_delete, delete);
+            storage.logbook().delete_qso(&qso.local_id).await.unwrap();
+        }
     }
 
     #[tokio::test]

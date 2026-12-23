@@ -34,13 +34,42 @@ pub(crate) enum AppEvent {
     /// Current rig control snapshot; `None` if unavailable.
     RigSnapshot(Option<RigInfo>),
     /// A QSO was successfully logged; value is the assigned local ID.
+    #[cfg(test)]
     QsoLogged(String),
     /// A QSO log attempt failed; value is the human-readable error message.
+    #[cfg(test)]
     QsoLogFailed(String),
-    /// An existing QSO was successfully updated; value is the local ID.
-    QsoUpdated(String),
+    QsoCreateIdentity(Result<String, String>),
+    QsoCreateUnknown,
+    QsoCreateCompleted(qsoripper_core::proto::qsoripper::services::LogQsoOnceResponse),
+    /// A protected update committed a full QSO.
+    QsoUpdateCommitted {
+        submitted: Box<qsoripper_core::proto::qsoripper::domain::QsoRecord>,
+        stored: Box<qsoripper_core::proto::qsoripper::domain::QsoRecord>,
+    },
+    /// The protected update requires operator choices.
+    QsoUpdateConflict {
+        base: Box<qsoripper_core::proto::qsoripper::domain::QsoRecord>,
+        desired: Box<qsoripper_core::proto::qsoripper::domain::QsoRecord>,
+        conflict: Box<qsoripper_core::proto::qsoripper::services::QsoMergeConflict>,
+    },
     /// A QSO update attempt failed; value is the human-readable error message.
     QsoUpdateFailed(String),
+    QsoUpdateUnknown,
+    UploadsListed {
+        session: u64,
+        result: Result<
+            (
+                String,
+                Vec<qsoripper_core::proto::qsoripper::services::UnresolvedUpload>,
+            ),
+            String,
+        >,
+    },
+    UploadResolved {
+        session: u64,
+        result: Result<(), String>,
+    },
     /// A QSO was successfully deleted; value is the deleted local ID.
     QsoDeleted(String),
     /// A QSO deletion attempt failed; value is the human-readable error message.
@@ -53,13 +82,6 @@ pub(crate) enum AppEvent {
     RecentQsos(Vec<RecentQso>),
     /// A recent QSO list request failed.
     RecentQsosFailed(String),
-    /// Background name enrichment result for one QSO in the recent list.
-    QsoNameEnriched {
-        /// The QSO whose name was resolved.
-        local_id: String,
-        /// Operator name from the lookup cache.
-        name: String,
-    },
     /// Periodic engine reachability snapshot from the health probe task.
     EngineHealth(EngineStatus),
 }

@@ -1,3 +1,4 @@
+using System.Reflection;
 using Google.Protobuf.WellKnownTypes;
 using QsoRipper.Domain;
 using QsoRipper.Engine.QrzLogbook;
@@ -13,6 +14,185 @@ namespace QsoRipper.Engine.QrzLogbook.Tests;
 public sealed class QrzSyncEngineTests
 {
     private static readonly DateTimeOffset BaseTime = new(2024, 6, 15, 12, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task Concurrent_bulk_and_single_upload_send_the_qso_once()
+    {
+        var store = CreateStore();
+        var qso = MakeLocalQso("W1AW", BaseTime, Band._20M, Mode.Ft8, SyncStatus.LocalOnly);
+        await store.Logbook.InsertQsoAsync(qso);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+        var api = new FakeQrzLogbookApi
+        {
+            UploadFunc = async _ =>
+            {
+                Interlocked.Increment(ref count);
+                started.TrySetResult();
+                await release.Task;
+                return "remote-id";
+            },
+        };
+        var locks = new QsoUploadLocks();
+        var bulkEngine = new QrzSyncEngine(api, locks);
+        var singleEngine = new QrzSyncEngine(api, locks);
+        var bulk = bulkEngine.ExecuteSyncAsync(store.Logbook, fullSync: true);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var single = singleEngine.UploadSingleQsoAsync(store.Logbook, qso.Clone());
+        release.TrySetResult();
+        await Task.WhenAll(bulk, single).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, count);
+        Assert.Equal("remote-id", await single);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(5)]
+    public async Task Bulk_upload_skips_unresolved_qrz_create(int qrzState)
+    {
+        var store = CreateStore();
+        var qso = MakeLocalQso("W1AW", BaseTime, Band._20M, Mode.Ft8, SyncStatus.LocalOnly);
+        var identity = await store.Logbook.GetLogbookIdentityAsync();
+        await store.Logbook.InsertLogQsoOnceAsync(identity, "operation", [1], qso, qrzState, 1);
+        var api = new FakeQrzLogbookApi();
+
+        var engine = new QrzSyncEngine(api);
+        var result = await engine.ExecuteSyncAsync(store.Logbook, fullSync: true);
+
+        Assert.Equal(0u, result.UploadedCount);
+        Assert.NotNull(result.ErrorSummary);
+        Assert.Empty(api.UploadedQsos);
+        Assert.Equal(SyncStatus.LocalOnly, (await store.Logbook.GetQsoAsync(qso.LocalId))!.SyncStatus);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleQsoAsync(store.Logbook, qso));
+        Assert.Empty(api.UploadedQsos);
+        if (qrzState == 2)
+        {
+            await engine.UploadSingleQsoAsync(store.Logbook, qso, createOperationId: "operation");
+            Assert.Single(api.UploadedQsos);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleQsoAsync(store.Logbook, qso, createOperationId: "operation"));
+            Assert.Empty(api.UploadedQsos);
+        }
+    }
+
+    [Fact]
+    public async Task PendingCreateDoesNotReportSuccessWhenAnotherClientLinkedTheQso()
+    {
+        var store = CreateStore();
+        var qso = MakeLocalQso("W1AW", BaseTime, Band._20M, Mode.Ft8, SyncStatus.LocalOnly);
+        var identity = await store.Logbook.GetLogbookIdentityAsync();
+        await store.Logbook.InsertLogQsoOnceAsync(identity, "operation", [1], qso, 2, 1);
+        qso.SyncStatus = SyncStatus.Synced;
+        qso.QrzLogid = "remote";
+        await store.Logbook.UpdateQsoAsync(qso);
+        var api = new FakeQrzLogbookApi();
+        var engine = new QrzSyncEngine(api);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.UploadSingleQsoAsync(store.Logbook, qso, createOperationId: "operation"));
+        Assert.Empty(api.UploadedQsos);
+        Assert.Single(await store.Logbook.ListUploadClaimsAsync());
+    }
+
+    [Fact]
+    public async Task KnownQrzIdLinkedToAnotherQsoIsNotSent()
+    {
+        var store = CreateStore();
+        var other = MakeLocalQso("W1AAA", BaseTime, Band._20M, Mode.Ft8, SyncStatus.Synced);
+        other.QrzLogid = "remote-1";
+        await store.Logbook.InsertQsoAsync(other);
+        var qso = MakeLocalQso("W1BBB", BaseTime, Band._20M, Mode.Ft8, SyncStatus.Modified);
+        qso.QrzLogid = "remote-1";
+        await store.Logbook.InsertQsoAsync(qso);
+        var api = new FakeQrzLogbookApi();
+        var engine = new QrzSyncEngine(api);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleQsoAsync(store.Logbook, qso));
+
+        Assert.Empty(api.UploadedQsos);
+        Assert.Empty(api.UploadReplacedQsos);
+        Assert.Empty(api.UpdatedQsos);
+        Assert.Equal(0, api.StatusCallCount);
+        Assert.Empty(await store.Logbook.ListUploadClaimsAsync());
+    }
+
+    [Theory]
+    [InlineData(" ")]
+    [InlineData("\t")]
+    [InlineData("123,REPLACE")]
+    [InlineData("123:OPTION")]
+    [InlineData("12\n34")]
+    [InlineData("é")]
+    public async Task InvalidQrzIdIsNotSent(string logid)
+    {
+        var store = CreateStore();
+        var qso = MakeLocalQso("W1AW", BaseTime, Band._20M, Mode.Ft8, SyncStatus.Modified);
+        qso.QrzLogid = logid;
+        await store.Logbook.InsertQsoAsync(qso);
+        var api = new FakeQrzLogbookApi();
+        var engine = new QrzSyncEngine(api);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleQsoAsync(store.Logbook, qso));
+
+        Assert.Empty(api.UploadedQsos);
+        Assert.Empty(api.UploadReplacedQsos);
+        Assert.Empty(api.UpdatedQsos);
+        Assert.Equal(0, api.StatusCallCount);
+        Assert.Empty(await store.Logbook.ListUploadClaimsAsync());
+    }
+
+    [Fact]
+    public async Task OversizedQrzIdIsNotSent()
+    {
+        var store = CreateStore();
+        var qso = MakeLocalQso("W1AW", BaseTime, Band._20M, Mode.Ft8, SyncStatus.Modified);
+        qso.QrzLogid = new string('1', 257);
+        await store.Logbook.InsertQsoAsync(qso);
+        var api = new FakeQrzLogbookApi();
+        var engine = new QrzSyncEngine(api);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleQsoAsync(store.Logbook, qso));
+        Assert.Equal(0, api.StatusCallCount);
+        Assert.Empty(api.UpdatedQsos);
+    }
+
+    [Theory]
+    [InlineData("123,REPLACE")]
+    [InlineData("123:OPTION")]
+    [InlineData(" ")]
+    public async Task InvalidReturnedQrzIdKeepsUploadUnresolved(string logid)
+    {
+        var store = CreateStore();
+        var qso = MakeLocalQso("W1AW", BaseTime, Band._20M, Mode.Ft8, SyncStatus.LocalOnly);
+        await store.Logbook.InsertQsoAsync(qso);
+        var api = new FakeQrzLogbookApi { UploadLogid = logid };
+        var engine = new QrzSyncEngine(api);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleQsoAsync(store.Logbook, qso));
+        Assert.Single(api.UploadedQsos);
+        Assert.Single(await store.Logbook.ListUploadClaimsAsync());
+        Assert.False((await store.Logbook.GetQsoAsync(qso.LocalId))!.HasQrzLogid);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleQsoAsync(store.Logbook, qso));
+        Assert.Single(api.UploadedQsos);
+    }
+
+    [Fact]
+    public async Task EmptyQrzIdIsTreatedAsAbsent()
+    {
+        var store = CreateStore();
+        var qso = MakeLocalQso("W1AW", BaseTime, Band._20M, Mode.Ft8, SyncStatus.Modified);
+        qso.QrzLogid = string.Empty;
+        await store.Logbook.InsertQsoAsync(qso);
+        var api = new FakeQrzLogbookApi();
+        var engine = new QrzSyncEngine(api);
+
+        await engine.UploadSingleQsoAsync(store.Logbook, qso);
+
+        Assert.Single(api.UploadedQsos);
+        Assert.Empty(await store.Logbook.ListUploadClaimsAsync());
+    }
 
     // -- Ghost filtering ----------------------------------------------------
 
@@ -166,6 +346,7 @@ public sealed class QrzSyncEngineTests
 
         var remote = MakeRemoteQso("W1AW", BaseTime.AddSeconds(30), Band._20M, Mode.Ft8, "QRZ-ENRICHED");
         remote.WorkedGrid = "FN31";
+        remote.WorkedGridUnverified = true;
         remote.WorkedCountry = "United States";
         remote.WorkedDxcc = 291;
         remote.WorkedState = "CT";
@@ -193,6 +374,7 @@ public sealed class QrzSyncEngineTests
         Assert.Equal(SyncStatus.Synced, saved.SyncStatus);
         Assert.Equal("QRZ-ENRICHED", saved.QrzLogid);
         Assert.Equal("FN31", saved.WorkedGrid);
+        Assert.True(saved.WorkedGridUnverified);
         Assert.Equal("Existing Country", saved.WorkedCountry);
         Assert.Equal(291u, saved.WorkedDxcc);
         Assert.Equal("CT", saved.WorkedState);
@@ -601,6 +783,29 @@ public sealed class QrzSyncEngineTests
 
     // -- ConflictPolicy -----------------------------------------------------
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Merge_last_write_wins_copies_remote_grid_provenance(bool remoteUnverified)
+    {
+        var store = CreateStore();
+        var local = MakeLocalQso("W1AW/8", BaseTime, Band._20M, Mode.Ft8, SyncStatus.Modified);
+        local.QrzLogid = "GRID-1";
+        local.WorkedGrid = "CN87";
+        local.WorkedGridUnverified = !remoteUnverified;
+        await store.Logbook.InsertQsoAsync(local);
+        var remote = MakeRemoteQso("W1AW/8", BaseTime, Band._20M, Mode.Ft8, "GRID-1");
+        remote.WorkedGrid = "FN31";
+        remote.WorkedGridUnverified = remoteUnverified;
+        var engine = new QrzSyncEngine(new FakeQrzLogbookApi { FetchResult = [remote], UpdateFunc = qso => qso.QrzLogid });
+
+        await engine.ExecuteSyncAsync(store.Logbook, fullSync: true, ConflictPolicy.LastWriteWins);
+
+        var saved = Assert.Single(await store.Logbook.ListQsosAsync(new QsoListQuery()));
+        Assert.Equal("FN31", saved.WorkedGrid);
+        Assert.Equal(remoteUnverified, saved.WorkedGridUnverified);
+    }
+
     [Fact]
     public async Task Merge_last_write_wins_overwrites_local_modifications()
     {
@@ -965,10 +1170,21 @@ public sealed class QrzSyncEngineTests
         Assert.NotNull(all[0].DeletedAt);
         Assert.True(all[0].PendingRemoteDelete);
         Assert.Equal("LOG-FAIL", all[0].QrzLogid);
+        var blocked = await Assert.ThrowsAsync<InvalidOperationException>(async () => await store.Logbook.RestoreQsoAsync(local.LocalId));
+        Assert.Contains("unknown", blocked.Message, StringComparison.OrdinalIgnoreCase);
+
+        var retry = new QrzSyncEngine(new FakeQrzLogbookApi());
+        var retryResult = await retry.ExecuteSyncAsync(store.Logbook, fullSync: true);
+        Assert.Equal(1u, retryResult.RemoteDeletesPushed);
+        Assert.True(await store.Logbook.RestoreQsoAsync(local.LocalId));
+        var restored = (await store.Logbook.GetQsoAsync(local.LocalId))!;
+        Assert.False(restored.PendingRemoteDelete);
+        Assert.False(restored.HasQrzLogid);
+        Assert.Equal(SyncStatus.LocalOnly, restored.SyncStatus);
     }
 
     [Fact]
-    public async Task PushPendingRemoteDeletes_preserves_restore_made_while_request_is_in_flight()
+    public async Task PushPendingRemoteDeletes_blocks_restore_while_request_is_in_flight()
     {
         var store = CreateStore();
         var local = MakeLocalQso("JA1ZZZ", BaseTime, Band._40M, Mode.Cw, SyncStatus.Synced);
@@ -980,18 +1196,43 @@ public sealed class QrzSyncEngineTests
         {
             DeleteFunc = async _ =>
             {
-                Assert.True(await store.Logbook.RestoreQsoAsync(local.LocalId));
+                var blocked = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await store.Logbook.RestoreQsoAsync(local.LocalId));
+                Assert.Contains("progress", blocked.Message, StringComparison.OrdinalIgnoreCase);
             },
         };
         var engine = new QrzSyncEngine(api);
 
         await engine.ExecuteSyncAsync(store.Logbook, fullSync: true);
 
-        var saved = Assert.Single(await store.Logbook.ListQsosAsync(new QsoListQuery()));
-        Assert.Null(saved.DeletedAt);
+        var saved = (await store.Logbook.GetQsoAsync(local.LocalId))!;
+        Assert.NotNull(saved.DeletedAt);
         Assert.False(saved.PendingRemoteDelete);
         Assert.True(string.IsNullOrEmpty(saved.QrzLogid));
-        Assert.Equal(SyncStatus.LocalOnly, saved.SyncStatus);
+        Assert.True(await store.Logbook.RestoreQsoAsync(local.LocalId));
+        Assert.Equal(SyncStatus.LocalOnly, (await store.Logbook.GetQsoAsync(local.LocalId))!.SyncStatus);
+    }
+
+    [Fact]
+    public async Task PushPendingRemoteDeletesDoesNotSendStaleDeleteAfterRestore()
+    {
+        var store = CreateStore();
+        var local = MakeLocalQso("JA1ZZZ", BaseTime, Band._40M, Mode.Cw, SyncStatus.Synced);
+        local.QrzLogid = "LOG-RESTORE-RACE";
+        await store.Logbook.InsertQsoAsync(local);
+        await store.Logbook.SoftDeleteQsoAsync(local.LocalId, BaseTime, pendingRemoteDelete: true);
+        var proxy = DispatchProxy.Create<ILogbookStore, RestoreBeforeDeleteLeaseProxy>();
+        ((RestoreBeforeDeleteLeaseProxy)proxy).Inner = store.Logbook;
+        var api = new FakeQrzLogbookApi();
+
+        var result = await new QrzSyncEngine(api).ExecuteSyncAsync(proxy, fullSync: true);
+
+        Assert.Empty(api.DeletedLogids);
+        Assert.Contains("skipped", result.ErrorSummary, StringComparison.OrdinalIgnoreCase);
+        var saved = (await store.Logbook.GetQsoAsync(local.LocalId))!;
+        Assert.Null(saved.DeletedAt);
+        Assert.False(saved.PendingRemoteDelete);
+        Assert.Equal(local.QrzLogid, saved.QrzLogid);
     }
 
     // -- Issue #337: previous-callsign rewrite ------------------------------
@@ -1094,40 +1335,57 @@ public sealed class QrzSyncEngineTests
 
     // -- Helpers ------------------------------------------------------------
 
-    // -- Duplicate retry tests -----------------------------------------------
+    // -- Duplicate review tests ----------------------------------------------
 
     [Fact]
-    public async Task Upload_duplicate_retries_with_replace_and_adopts_logid()
+    public async Task UnlinkedDuplicateIsRetainedForReviewAndDownloadDoesNotAutoLink()
     {
-        // A local QSO exists on QRZ but has no qrz_logid locally. The plain
-        // INSERT fails with "duplicate". Sync should retry with REPLACE, adopt
-        // the returned LOGID, and mark the QSO as Synced.
         var store = CreateStore();
         var local = MakeLocalQso("AK7S", BaseTime, Band._20M, Mode.Ft8, SyncStatus.LocalOnly);
         await store.Logbook.InsertQsoAsync(local);
 
         var api = new FakeQrzLogbookApi
         {
-            UploadFunc = _ => throw new QrzLogbookException("QRZ Logbook API error: Unable to add QSO to database: duplicate"),
-            UploadReplaceLogid = "QRZ_ADOPTED_456",
+            UploadFunc = _ => throw new QrzLogbookException("duplicate; provider-secret-must-not-appear"),
         };
 
         var engine = new QrzSyncEngine(api);
         var result = await engine.ExecuteSyncAsync(store.Logbook, fullSync: false);
 
-        // No errors — duplicate was handled.
-        Assert.Null(result.ErrorSummary);
-        Assert.Equal(1u, result.UploadedCount);
+        Assert.Contains(QrzSyncEngine.DuplicateReviewMessage, result.ErrorSummary, StringComparison.Ordinal);
+        Assert.DoesNotContain("provider-secret-must-not-appear", result.ErrorSummary, StringComparison.Ordinal);
+        Assert.Equal(0u, result.UploadedCount);
+        Assert.Empty(api.UploadReplacedQsos);
+        Assert.Single(await store.Logbook.ListUploadClaimsAsync());
 
-        // REPLACE retry was called.
-        Assert.Single(api.UploadReplacedQsos);
-        Assert.Equal("AK7S", api.UploadReplacedQsos[0].WorkedCallsign);
+        api.FetchResult = [MakeRemoteQso("AK7S", BaseTime, Band._20M, Mode.Ft8, "REMOTE-1")];
+        var second = await engine.ExecuteSyncAsync(store.Logbook, fullSync: false);
+        Assert.Contains("unresolved upload", second.ErrorSummary, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(api.UploadedQsos);
+        Assert.Empty(api.UploadReplacedQsos);
+        var saved = (await store.Logbook.GetQsoAsync(local.LocalId))!;
+        Assert.Equal(SyncStatus.LocalOnly, saved.SyncStatus);
+        Assert.False(saved.HasQrzLogid);
+        Assert.Single(await store.Logbook.ListUploadClaimsAsync());
+    }
 
-        // Local QSO is now Synced with the adopted LOGID.
-        var qsos = await store.Logbook.ListQsosAsync(new QsoListQuery());
-        Assert.Single(qsos);
-        Assert.Equal(SyncStatus.Synced, qsos[0].SyncStatus);
-        Assert.Equal("QRZ_ADOPTED_456", qsos[0].QrzLogid);
+    [Fact]
+    public async Task SingleUnlinkedDuplicateReturnsSanitizedReviewErrorAndDoesNotReplace()
+    {
+        var store = CreateStore();
+        var local = MakeLocalQso("AK7S", BaseTime, Band._20M, Mode.Ft8, SyncStatus.LocalOnly);
+        await store.Logbook.InsertQsoAsync(local);
+        var api = new FakeQrzLogbookApi
+        {
+            UploadFunc = _ => throw new QrzLogbookException("DUPLICATE; provider-secret-must-not-appear"),
+        };
+        var engine = new QrzSyncEngine(api);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleQsoAsync(store.Logbook, local));
+        Assert.Equal(QrzSyncEngine.DuplicateReviewMessage, error.Message);
+        Assert.Empty(api.UploadReplacedQsos);
+        Assert.Single(await store.Logbook.ListUploadClaimsAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleQsoAsync(store.Logbook, local));
+        Assert.Single(api.UploadedQsos);
     }
 
     [Fact]
@@ -1349,5 +1607,23 @@ public sealed class QrzSyncEngineTests
 
             return Task.CompletedTask;
         }
+    }
+}
+public class RestoreBeforeDeleteLeaseProxy : DispatchProxy
+{
+    private bool _restored;
+    public required ILogbookStore Inner { get; set; }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2012:Use ValueTasks correctly", Justification = "The proxy returns the result to the caller.")]
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+        ArgumentNullException.ThrowIfNull(targetMethod);
+        if (!_restored && targetMethod.Name == nameof(ILogbookStore.TryAcquireUploadGuardAsync))
+        {
+            ArgumentNullException.ThrowIfNull(args);
+            _restored = true;
+            Inner.RestoreQsoAsync((string)args[0]!).GetAwaiter().GetResult();
+        }
+        return targetMethod.Invoke(Inner, args);
     }
 }

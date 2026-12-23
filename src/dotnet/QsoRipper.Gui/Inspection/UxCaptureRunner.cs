@@ -8,8 +8,11 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
+using QsoRipper.Domain;
+using QsoRipper.Gui.Services;
 using QsoRipper.Gui.ViewModels;
 using QsoRipper.Gui.Views;
+using QsoRipper.Services;
 
 namespace QsoRipper.Gui.Inspection;
 
@@ -36,6 +39,64 @@ internal static class UxCaptureRunner
             try
             {
                 await viewModel.CheckFirstRunAsync(focusSearch: false);
+
+                if (string.Equals(options.Scenario, "pending-qso", StringComparison.Ordinal)
+                    || string.Equals(options.Scenario, "rejected-qso", StringComparison.Ordinal))
+                {
+                    viewModel.Logger.PendingOperations.Pending.Add(new PendingQsoOperation(new LogQsoOnceRequest
+                    {
+                        OperationId = "af632a2a-b6d8-4e3b-8dd3-3449f76ec4cb",
+                        ExpectedLogbookId = "fixture-logbook",
+                        Qso = new QsoRecord { WorkedCallsign = "K1TEST" },
+                    }, isRejected: string.Equals(options.Scenario, "rejected-qso", StringComparison.Ordinal)));
+                }
+
+                if (string.Equals(options.Scenario, "upload-review", StringComparison.Ordinal))
+                {
+                    var review = new UploadReconciliationViewModel(new UxFixtureEngineClient(fixture));
+                    var upload = new UploadReconciliationItem(new UnresolvedUpload
+                    {
+                        LocalId = "fixture-qso",
+                        Provider = RemoteUploadProvider.Qrz,
+                        Revision = "fixture-attempt",
+                        State = UnresolvedUploadState.Unknown,
+                        AttemptedAt = Google.Protobuf.WellKnownTypes.Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 12, 3, 2, 5, 0, TimeSpan.Zero)),
+                        AttemptedQso = new QsoRecord
+                        {
+                            WorkedCallsign = "K1TEST",
+                            Band = Band._20M,
+                            Mode = Mode.Cw,
+                            FrequencyHz = 14225100,
+                            UtcTimestamp = Google.Protobuf.WellKnownTypes.Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 12, 3, 2, 0, 0, TimeSpan.Zero)),
+                            Comment = "Example contact",
+                        },
+                    });
+                    review.Uploads.Add(upload);
+                    review.SelectedUpload = upload;
+                    review.DecisionIndex = 0;
+                    review.StatusText = "Check the remote log before you choose a result.";
+                    viewModel.UploadReview = review;
+                }
+
+                if (string.Equals(options.Scenario, "unverified-grid", StringComparison.Ordinal))
+                {
+                    var qso = new QsoRecord
+                    {
+                        LocalId = "fixture-qso",
+                        StationCallsign = "K7TST",
+                        WorkedCallsign = "W1AW/8",
+                        WorkedGrid = "FN31",
+                        WorkedGridUnverified = true,
+                        Band = Band._20M,
+                        Mode = Mode.Cw,
+                        UtcTimestamp = Google.Protobuf.WellKnownTypes.Timestamp.FromDateTimeOffset(
+                            new DateTimeOffset(2026, 12, 3, 2, 0, 0, TimeSpan.Zero)),
+                    };
+                    viewModel.FullQsoCard = FullQsoCardViewModel.ForEdit(new UxFixtureEngineClient(fixture), qso);
+                    viewModel.IsFullQsoCardOpen = true;
+                    await WaitForRenderAsync();
+                    viewModel.FullQsoCard.SelectedTabIndex = 1;
+                }
 
                 if (!string.IsNullOrWhiteSpace(fixture.SearchText))
                 {

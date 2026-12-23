@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/qso_record.proto";
+
+message LogQsoOnceRequest {
+  // Client-generated UUID for this operation. Reuse it only for the exact
+  // same frozen request, including the QSO and requested sync operations.
+  string operation_id = 1;
+  // Identity from GetLogbookIdentity. The engine rejects a different logbook.
+  string expected_logbook_id = 2;
+  qsoripper.domain.QsoRecord qso = 3;
+  bool sync_to_qrz = 4;
+  bool sync_to_lotw = 5;
+}

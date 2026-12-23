@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -10,6 +11,7 @@ using CommunityToolkit.Mvvm.Input;
 using Google.Protobuf.WellKnownTypes;
 using QsoRipper.Domain;
 using QsoRipper.Gui.Services;
+using QsoRipper.Services;
 using QsoRipper.Shared.Formatting;
 
 namespace QsoRipper.Gui.ViewModels;
@@ -39,14 +41,17 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     private CallsignRecord? _lastLookupRecord;
     private ulong _draftGeneration;
     private DraftSnapshot? _pendingLogDraft;
+    private PendingQsoOperation? _rejectedLogDraft;
+    private readonly Dictionary<PendingQsoOperation, (DraftSnapshot Draft, DateTimeOffset Start, DateTimeOffset End)> _pendingDrafts = [];
+    private readonly Dictionary<PendingQsoOperation, ulong> _pendingCardDrafts = [];
 
-    private readonly record struct DraftSnapshot(
+    internal readonly record struct DraftSnapshot(
         string Callsign, int Band, int Mode, string Sent, string Received,
         string Frequency, string Comment, string Notes, string Contest,
         string Exchange, bool TimerRunning, DateTimeOffset StartTime,
         ulong? ReceiveFrequency, Band ReceiveBand, double? Power, ulong Generation);
 
-    private DraftSnapshot CaptureDraft() => new(
+    internal DraftSnapshot CaptureDraft() => new(
         Callsign, SelectedBandIndex, SelectedModeIndex, RstSent, RstRcvd,
         FrequencyMhz, Comment, Notes, ContestId, ExchangeSent, _timerRunning,
         _qsoStartTime, _rigFrequencyRxHz, _rigBandRx, _rigTxPowerWatts, _draftGeneration);
@@ -107,13 +112,47 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     // ── Constructor ──────────────────────────────────────────────────────
 
     public QsoLoggerViewModel(IEngineClient engine)
-        : this(engine, cwWpmAggregator: null)
+        : this(engine, cwWpmAggregator: null, pendingOperations: null)
     {
     }
 
-    internal QsoLoggerViewModel(IEngineClient engine, CwQsoWpmAggregator? cwWpmAggregator)
+    internal QsoLoggerViewModel(IEngineClient engine, CwQsoWpmAggregator? cwWpmAggregator, PendingQsoOperations? pendingOperations = null)
     {
         _engine = engine;
+        PendingOperations = pendingOperations ?? new PendingQsoOperations(engine);
+        PendingOperations.Resolved += (operation, _) =>
+        {
+            _pendingCardDrafts.Remove(operation);
+            OnPropertyChanged(nameof(PendingQsoText));
+            OnPropertyChanged(nameof(IsSelectedRejected));
+        };
+        foreach (var operation in PendingOperations.Pending)
+        {
+            operation.PropertyChanged += OnPendingOperationChanged;
+        }
+        PendingOperations.Pending.CollectionChanged += (_, args) =>
+        {
+            if (args.OldItems is not null)
+            {
+                foreach (PendingQsoOperation operation in args.OldItems)
+                {
+                    operation.PropertyChanged -= OnPendingOperationChanged;
+                }
+            }
+            if (args.NewItems is not null)
+            {
+                foreach (PendingQsoOperation operation in args.NewItems)
+                {
+                    operation.PropertyChanged += OnPendingOperationChanged;
+                }
+            }
+            if (SelectedPendingQso is null || !PendingOperations.Pending.Contains(SelectedPendingQso))
+            {
+                SelectedPendingQso = PendingOperations.Pending.FirstOrDefault();
+            }
+            OnPropertyChanged(nameof(PendingQsoText));
+        };
+        SelectedPendingQso = PendingOperations.Pending.FirstOrDefault();
         _cwWpmAggregator = cwWpmAggregator;
         _selectedBandIndex = 5;  // 20 m
         _selectedModeIndex = 0;  // SSB
@@ -123,6 +162,56 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         _elapsedTimer.Tick += OnElapsedTimerTick;
 
         UpdateLogEnabled();
+    }
+
+    internal PendingQsoOperations PendingOperations { get; }
+
+    private void OnPendingOperationChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
+    {
+        if (args.PropertyName == nameof(PendingQsoOperation.IsRejected))
+        {
+            OnPropertyChanged(nameof(PendingQsoText));
+            OnPropertyChanged(nameof(IsSelectedRejected));
+        }
+    }
+    internal bool HasPendingForCurrentDraft => _pendingDrafts.Values.Any(item => item.Draft.Generation == _draftGeneration)
+        || _pendingCardDrafts.ContainsValue(_draftGeneration);
+    internal PendingQsoOperation? RejectedCurrentDraft => _rejectedLogDraft;
+    internal void TrackCardPending(PendingQsoOperation operation, DraftSnapshot snapshot) =>
+        _pendingCardDrafts[operation] = snapshot.Generation;
+    public ObservableCollection<PendingQsoOperation> PendingQsos => PendingOperations.Pending;
+
+    [ObservableProperty]
+    private PendingQsoOperation? _selectedPendingQso;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DiscardRejectedButtonText))]
+    private bool _confirmDiscardRejected;
+
+    internal Func<PendingQsoOperation, bool>? RestoreRejectedDraft { get; set; }
+    public bool IsSelectedRejected => SelectedPendingQso?.IsRejected == true;
+    public string DiscardRejectedButtonText => ConfirmDiscardRejected ? "Confirm discard" : "Discard rejected draft";
+
+    partial void OnSelectedPendingQsoChanged(PendingQsoOperation? value)
+    {
+        ConfirmDiscardRejected = false;
+        OnPropertyChanged(nameof(IsSelectedRejected));
+    }
+
+    public string PendingQsoText => PendingOperations.LoadError
+        ? "A pending QSO file could not be read. Check the pending QSO directory."
+        : PendingOperations.Pending.Count == 0
+            ? string.Empty
+            : PendingOperations.Pending.Any(operation => !operation.IsRejected)
+                ? $"UNKNOWN: {PendingOperations.Pending.Count} QSO draft{(PendingOperations.Pending.Count == 1 ? string.Empty : "s")}."
+                : $"REJECTED: {PendingOperations.Pending.Count} QSO draft{(PendingOperations.Pending.Count == 1 ? string.Empty : "s")}.";
+
+    internal void ClearIfUnchanged(DraftSnapshot snapshot)
+    {
+        if (snapshot == CaptureDraft())
+        {
+            Clear();
+        }
     }
 
     // ── Computed / read-only ─────────────────────────────────────────────
@@ -199,6 +288,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     partial void OnCallsignChanged(string value)
     {
         _draftGeneration++;
+        _rejectedLogDraft = null;
         var normalized = NormalizeCallsignInput(value);
         if (!string.Equals(value, normalized, StringComparison.Ordinal))
         {
@@ -316,6 +406,11 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     [RelayCommand]
     private async Task LogQsoAsync()
     {
+        if (HasPendingForCurrentDraft || PendingOperations.HasPendingCallsign(Callsign))
+        {
+            LogStatusText = "This QSO is pending. Retry its original save.";
+            return;
+        }
         var callsign = Callsign.Trim().ToUpperInvariant();
         if (string.IsNullOrWhiteSpace(callsign))
         {
@@ -412,10 +507,37 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         LogStatusText = "Logging\u2026";
         IsLogEnabled = false;
 
+        PendingQsoOperation? staged = null;
         try
         {
-            var response = await _engine.LogQsoAsync(qso);
-            LogStatusText = $"Logged {callsign}";
+            var (_, response) = await PendingOperations.SubmitAsync(qso, operation =>
+            {
+                staged = operation;
+                _pendingDrafts[operation] = (_pendingLogDraft!.Value, utcStart, utcEnd);
+                if (_rejectedLogDraft is { } rejected && string.Equals(rejected.Request.Qso.WorkedCallsign, qso.WorkedCallsign, StringComparison.OrdinalIgnoreCase))
+                {
+                    PendingOperations.RetireRejectedAfterStaging(rejected);
+                    _rejectedLogDraft = null;
+                }
+            });
+            if (response.Disposition == LogQsoOnceDisposition.Rejected)
+            {
+                if (_pendingDrafts.TryGetValue(staged!, out var rejectedDraft) && rejectedDraft.Draft == CaptureDraft())
+                {
+                    _rejectedLogDraft = staged;
+                }
+                _pendingDrafts.Remove(staged!);
+                LogStatusText = "QSO validation failed. Correct the draft and save again.";
+                UpdateLogEnabled();
+                return;
+            }
+            _pendingDrafts.Remove(staged!);
+            if (response.QsoState != LogQsoOnceQsoState.Active)
+            {
+                LogStatusText = $"QSO {callsign} was {response.QsoState.ToString().ToLowerInvariant()}.";
+                UpdateLogEnabled();
+                return;
+            }
             // Snapshot the window before Clear() resets _qsoStartTime, then
             // raise the boundary event so a host-side diagnostics recorder
             // (if attached) can finalize the episode against the actual QSO.
@@ -430,6 +552,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             {
                 UpdateLogEnabled();
             }
+            LogStatusText = $"Logged {callsign}.{PendingQsoOperations.SyncNotice(response)}";
             QsoLogged?.Invoke(this, EventArgs.Empty);
             CwEpisodeBoundary?.Invoke(this, new CwEpisodeBoundaryEventArgs(
                 Reason: "logged",
@@ -437,14 +560,99 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
                 UtcStart: boundaryStart,
                 UtcEnd: boundaryEnd));
         }
-        catch (Grpc.Core.RpcException ex)
+        catch (Exception ex) when (ex is Grpc.Core.RpcException or IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException)
         {
-            LogStatusText = $"Error: {ex.Status.Detail}";
+            LogStatusText = staged is null
+                ? "Could not prepare a safe QSO save. No QSO was sent."
+                : "UNKNOWN: The save may have completed. Retry the pending QSO.";
             UpdateLogEnabled();
         }
         finally
         {
             _pendingLogDraft = null;
+        }
+    }
+
+    [RelayCommand]
+    private async Task RetryPendingQsoAsync()
+    {
+        if (SelectedPendingQso is not { } operation)
+        {
+            return;
+        }
+        try
+        {
+            var response = await PendingOperations.RetryAsync(operation);
+            var qso = operation.Request.Qso;
+            if (response.Disposition == LogQsoOnceDisposition.Rejected)
+            {
+                if (_pendingDrafts.TryGetValue(operation, out var rejectedDraft) && rejectedDraft.Draft == CaptureDraft())
+                {
+                    _rejectedLogDraft = operation;
+                }
+                _pendingDrafts.Remove(operation);
+                LogStatusText = "QSO validation failed. Correct the draft and save again.";
+                return;
+            }
+            if (response.QsoState == LogQsoOnceQsoState.Active)
+            {
+                if (_pendingDrafts.TryGetValue(operation, out var draft))
+                {
+                    if (draft.Draft == CaptureDraft())
+                    {
+                        Clear();
+                        FocusLogger();
+                    }
+                    CwEpisodeBoundary?.Invoke(this, new CwEpisodeBoundaryEventArgs(
+                        Reason: "logged", Qso: qso, UtcStart: draft.Start, UtcEnd: draft.End));
+                }
+                LogStatusText = $"Logged {qso.WorkedCallsign}.{PendingQsoOperations.SyncNotice(response)}";
+                QsoLogged?.Invoke(this, EventArgs.Empty);
+            }
+            else
+            {
+                LogStatusText = $"QSO {qso.WorkedCallsign} was {response.QsoState.ToString().ToLowerInvariant()}.";
+            }
+            _pendingDrafts.Remove(operation);
+        }
+        catch (Exception ex) when (ex is Grpc.Core.RpcException or IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            LogStatusText = ex is InvalidOperationException
+                ? "The current logbook does not match the pending QSO."
+                : "UNKNOWN: The QSO is still pending.";
+        }
+    }
+
+    [RelayCommand]
+    private void RestoreRejectedQso()
+    {
+        if (SelectedPendingQso is not { IsRejected: true } operation || RestoreRejectedDraft is null)
+        {
+            return;
+        }
+        _ = RestoreRejectedDraft(operation);
+    }
+
+    [RelayCommand]
+    private void DiscardRejectedQso()
+    {
+        if (SelectedPendingQso is not { IsRejected: true } operation)
+        {
+            return;
+        }
+        if (!ConfirmDiscardRejected)
+        {
+            ConfirmDiscardRejected = true;
+            return;
+        }
+        try
+        {
+            PendingOperations.DiscardRejected(operation);
+            ConfirmDiscardRejected = false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            LogStatusText = "The rejected draft could not be discarded.";
         }
     }
 
@@ -594,6 +802,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     private void Clear()
     {
         _draftGeneration++;
+        _rejectedLogDraft = null;
         // Snapshot the window before we reset state. We only fire the
         // episode boundary if the timer was running (i.e. there was an
         // operator-driven QSO attempt with a meaningful start time);
@@ -815,7 +1024,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             else
             {
                 ClearLookupFields();
-                LookupStatusText = "Not found";
+                LookupStatusText = result?.State == LookupState.NotFound ? "Not found" : "Lookup error";
             }
         }
         catch (TaskCanceledException)

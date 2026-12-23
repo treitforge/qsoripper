@@ -4,24 +4,184 @@ use qsoripper_core::application::logbook::is_pending_sync_status;
 use qsoripper_core::domain::lookup::normalize_callsign;
 use qsoripper_core::proto::qsoripper::domain::{QsoRecord, SyncStatus};
 use qsoripper_core::storage::{
-    DeletedRecordsFilter, EngineStorage, LogbookCounts, LogbookStore, LookupSnapshot,
-    LookupSnapshotStore, QsoHistoryPage, QsoListQuery, QsoSortOrder, StorageError, SyncMetadata,
+    CreateOnceResult, CreateOperation, CreateSyncProvider, DeletedRecordsFilter, EngineStorage,
+    LogbookCounts, LogbookStore, LookupSnapshot, LookupSnapshotStore, QsoHistoryPage, QsoListQuery,
+    QsoSortOrder, StorageError, SyncMetadata, UploadClaim, UploadCompletion,
 };
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
 /// In-memory storage implementation used for tests and backend-swapping validation.
-#[derive(Default)]
 pub struct MemoryStorage {
     state: RwLock<MemoryState>,
+    upload_locks: [Arc<tokio::sync::Mutex<()>>; 64],
 }
 
-#[derive(Debug, Default)]
+impl Default for MemoryStorage {
+    fn default() -> Self {
+        Self {
+            state: RwLock::new(MemoryState::default()),
+            upload_locks: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct MemoryState {
+    logbook_id: String,
+    create_operations: BTreeMap<String, CreateOperation>,
+    create_operations_by_local_id: BTreeMap<String, Vec<String>>,
+    upload_claims: BTreeMap<(String, CreateSyncProvider), UploadClaim>,
+    upload_reconciliations: Vec<UploadReconciliationAudit>,
+    qrz_delete_attempts: BTreeMap<String, String>,
     qsos: BTreeMap<String, QsoRecord>,
+    qrz_logid_owners: BTreeMap<String, BTreeSet<String>>,
     sync_metadata: SyncMetadata,
     lookup_snapshots: BTreeMap<String, LookupSnapshot>,
+}
+
+#[derive(Debug)]
+struct UploadReconciliationAudit {
+    local_id: String,
+    _revision: String,
+    _provider: CreateSyncProvider,
+    _action: i32,
+    _resolved_at: prost_types::Timestamp,
+    qrz_logid: Option<String>,
+}
+
+impl Default for MemoryState {
+    fn default() -> Self {
+        Self {
+            logbook_id: qsoripper_core::domain::qso::new_local_id(),
+            create_operations: BTreeMap::new(),
+            create_operations_by_local_id: BTreeMap::new(),
+            upload_claims: BTreeMap::new(),
+            upload_reconciliations: Vec::new(),
+            qrz_delete_attempts: BTreeMap::new(),
+            qsos: BTreeMap::new(),
+            qrz_logid_owners: BTreeMap::new(),
+            sync_metadata: SyncMetadata::default(),
+            lookup_snapshots: BTreeMap::new(),
+        }
+    }
+}
+
+impl MemoryState {
+    fn apply_claim_result(
+        &mut self,
+        claim: &UploadClaim,
+        completion: &UploadCompletion,
+    ) -> Result<(), StorageError> {
+        if let UploadCompletion::Succeeded { qrz_logid } = completion {
+            if claim.provider == CreateSyncProvider::Qrz {
+                if let Some(logid) = qrz_logid.as_deref().filter(|id| !id.trim().is_empty()) {
+                    if self
+                        .qrz_logid_owners
+                        .get(qsoripper_core::storage::normalize_qrz_logid(logid))
+                        .is_some_and(|owners| {
+                            owners
+                                .iter()
+                                .any(|owner| owner != &claim.attempted_qso.local_id)
+                        })
+                    {
+                        return Err(StorageError::duplicate("QRZ logbook ID", logid));
+                    }
+                }
+            }
+            let mut current = self
+                .qsos
+                .get(&claim.attempted_qso.local_id)
+                .cloned()
+                .ok_or_else(|| StorageError::backend("Upload QSO no longer exists"))?;
+            qsoripper_core::storage::apply_upload_success(
+                &mut current,
+                claim,
+                qrz_logid.as_deref(),
+            )?;
+            self.put_qso(current);
+        } else if *completion == UploadCompletion::NotSent
+            && claim.provider == CreateSyncProvider::Qrz
+        {
+            let mut current = self
+                .qsos
+                .get(&claim.attempted_qso.local_id)
+                .cloned()
+                .ok_or_else(|| StorageError::backend("Upload QSO no longer exists"))?;
+            if qsoripper_core::storage::clear_unneeded_remote_delete(&mut current) {
+                self.put_qso(current);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_qrz_id_is_unambiguous(
+        &self,
+        qso: &QsoRecord,
+        provider: CreateSyncProvider,
+    ) -> Result<(), StorageError> {
+        if provider == CreateSyncProvider::Qrz {
+            if let Some(logid) = qsoripper_core::storage::known_qrz_logid(qso)? {
+                if self
+                    .qrz_logid_owners
+                    .get(qsoripper_core::storage::normalize_qrz_logid(logid))
+                    .is_some_and(|owners| owners.iter().any(|owner| owner != &qso.local_id))
+                {
+                    return Err(StorageError::duplicate("QRZ logbook ID", logid));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_qso(&mut self, local_id: &str) -> Option<QsoRecord> {
+        let removed = self.qsos.remove(local_id)?;
+        for key in qrz_logid_keys(&removed) {
+            if let Some(owners) = self.qrz_logid_owners.get_mut(&key) {
+                owners.remove(local_id);
+                if owners.is_empty() {
+                    self.qrz_logid_owners.remove(&key);
+                }
+            }
+        }
+        Some(removed)
+    }
+
+    fn put_qso(&mut self, qso: QsoRecord) {
+        self.remove_qso(&qso.local_id);
+        for key in qrz_logid_keys(&qso) {
+            self.qrz_logid_owners
+                .entry(key)
+                .or_default()
+                .insert(qso.local_id.clone());
+        }
+        self.qsos.insert(qso.local_id.clone(), qso);
+    }
+}
+
+fn qrz_logid_keys(qso: &QsoRecord) -> BTreeSet<String> {
+    if let Some(id) = qso
+        .qrz_logid
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        return BTreeSet::from([qsoripper_core::storage::normalize_qrz_logid(id).to_string()]);
+    }
+    let mut keys = BTreeSet::new();
+    for value in ["APP_QRZLOG_LOGID", "APP_QRZ_LOGID"]
+        .iter()
+        .filter_map(|key| qso.extra_fields.get(*key))
+    {
+        if !value.is_empty() {
+            keys.insert(qsoripper_core::storage::normalize_qrz_logid(value).to_string());
+        }
+        if !value.trim().is_empty() {
+            keys.insert(qsoripper_core::storage::normalize_qrz_logid(value.trim()).to_string());
+        }
+    }
+    keys
 }
 
 impl MemoryStorage {
@@ -48,23 +208,449 @@ impl EngineStorage for MemoryStorage {
 
 #[tonic::async_trait]
 impl LogbookStore for MemoryStorage {
+    async fn has_unresolved_qrz_delete(&self, local_id: &str) -> Result<bool, StorageError> {
+        Ok(self
+            .state
+            .read()
+            .await
+            .qrz_delete_attempts
+            .contains_key(local_id))
+    }
+
+    async fn begin_qrz_delete(&self, local_id: &str) -> Result<Option<String>, StorageError> {
+        let mut state = self.state.write().await;
+        if state.upload_claims.keys().any(|(id, _)| id == local_id) {
+            return Err(StorageError::backend(
+                "Resolve the QSO upload before QRZ deletion",
+            ));
+        }
+        let prior = state.qrz_delete_attempts.get(local_id).cloned();
+        let qso = state.qsos.get(local_id).cloned();
+        let Some(qso) = qso else {
+            return if prior.is_some() {
+                Err(StorageError::backend("QRZ deletion status is unknown"))
+            } else {
+                Ok(None)
+            };
+        };
+        let logid = qsoripper_core::storage::known_qrz_logid(&qso)?;
+        if qso.deleted_at.is_none() || !qso.pending_remote_delete || logid.is_none() {
+            return if prior.is_some() {
+                Err(StorageError::backend("QRZ deletion status is unknown"))
+            } else {
+                Ok(None)
+            };
+        }
+        state.ensure_qrz_id_is_unambiguous(&qso, CreateSyncProvider::Qrz)?;
+        let logid = logid.unwrap_or_default();
+        if prior.as_deref().is_some_and(|previous| previous != logid) {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
+        state
+            .qrz_delete_attempts
+            .insert(local_id.to_string(), logid.to_string());
+        Ok(Some(logid.to_string()))
+    }
+
+    async fn complete_qrz_delete(&self, local_id: &str, logid: &str) -> Result<bool, StorageError> {
+        let mut state = self.state.write().await;
+        if state
+            .qrz_delete_attempts
+            .get(local_id)
+            .is_none_or(|prior| prior != logid)
+        {
+            return Ok(false);
+        }
+        let Some(mut current) = state.qsos.get(local_id).cloned() else {
+            return Ok(false);
+        };
+        if current.deleted_at.is_none()
+            || !current.pending_remote_delete
+            || current.qrz_logid.as_deref() != Some(logid)
+        {
+            return Ok(false);
+        }
+        current.qrz_logid = None;
+        current.pending_remote_delete = false;
+        current.extra_fields.remove("APP_QRZLOG_LOGID");
+        current.extra_fields.remove("APP_QRZ_LOGID");
+        state.put_qso(current);
+        state.qrz_delete_attempts.remove(local_id);
+        Ok(true)
+    }
+    async fn try_upload_lease(
+        &self,
+        local_id: &str,
+        provider: CreateSyncProvider,
+    ) -> Result<Option<Box<dyn Send>>, StorageError> {
+        let state = self.state.read().await;
+        let stripe =
+            qsoripper_core::storage::upload_lock_stripe(&state.logbook_id, provider, local_id);
+        let lease = self.upload_locks[usize::from(stripe)]
+            .clone()
+            .try_lock_owned();
+        Ok(lease.ok().map(|guard| Box::new(guard) as Box<dyn Send>))
+    }
+
+    async fn list_upload_claims(&self) -> Result<Vec<UploadClaim>, StorageError> {
+        Ok(self
+            .state
+            .read()
+            .await
+            .upload_claims
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    async fn begin_upload_claim(
+        &self,
+        local_id: &str,
+        provider: CreateSyncProvider,
+        create_operation_id: Option<&str>,
+    ) -> Result<Option<UploadClaim>, StorageError> {
+        let mut state = self.state.write().await;
+        if state.qrz_delete_attempts.contains_key(local_id) {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
+        let key = (local_id.to_string(), provider);
+        if let Some(existing) = state.upload_claims.get(&key).cloned() {
+            let pending = create_operation_id
+                .and_then(|id| state.create_operations.get(id))
+                .is_some_and(|operation| match provider {
+                    CreateSyncProvider::Qrz => operation.qrz_sync_state == 2,
+                    CreateSyncProvider::Lotw => operation.lotw_sync_state == 2,
+                });
+            if create_operation_id.is_none()
+                || existing.create_operation_id.as_deref() != create_operation_id
+                || !pending
+            {
+                return Ok(None);
+            }
+            let Some(current) = state.qsos.get(local_id).cloned() else {
+                return Ok(None);
+            };
+            if !qsoripper_core::storage::upload_is_eligible(&current, provider) {
+                if let Some(operation) = state
+                    .create_operations
+                    .get_mut(create_operation_id.unwrap_or_default())
+                {
+                    match provider {
+                        CreateSyncProvider::Qrz => operation.qrz_sync_state = 5,
+                        CreateSyncProvider::Lotw => operation.lotw_sync_state = 5,
+                    }
+                }
+                return Ok(None);
+            }
+            state.ensure_qrz_id_is_unambiguous(&current, provider)?;
+            let mut refreshed = existing;
+            refreshed.attempted_qso = current;
+            state.upload_claims.insert(key, refreshed.clone());
+            return Ok(Some(refreshed));
+        }
+        if create_operation_id.is_some() {
+            return Ok(None);
+        }
+        if state
+            .create_operations_by_local_id
+            .get(local_id)
+            .is_some_and(|ids| {
+                ids.iter().any(|id| {
+                    state.create_operations.get(id).is_none_or(|operation| {
+                        matches!(
+                            match provider {
+                                CreateSyncProvider::Qrz => operation.qrz_sync_state,
+                                CreateSyncProvider::Lotw => operation.lotw_sync_state,
+                            },
+                            2 | 5
+                        )
+                    })
+                })
+            })
+        {
+            return Ok(None);
+        }
+        let Some(qso) = state
+            .qsos
+            .get(local_id)
+            .filter(|qso| qsoripper_core::storage::upload_is_eligible(qso, provider))
+        else {
+            return Ok(None);
+        };
+        state.ensure_qrz_id_is_unambiguous(qso, provider)?;
+        let claim = UploadClaim {
+            provider,
+            revision: qsoripper_core::domain::qso::new_local_id(),
+            attempted_qso: qso.clone(),
+            attempted_at: qsoripper_core::storage::upload_timestamp(),
+            create_operation_id: None,
+        };
+        state.upload_claims.insert(key, claim.clone());
+        Ok(Some(claim))
+    }
+
+    async fn complete_upload_claim(
+        &self,
+        claim: &UploadClaim,
+        completion: UploadCompletion,
+        audit_action: Option<i32>,
+    ) -> Result<bool, StorageError> {
+        let mut state = self.state.write().await;
+        let key = (claim.attempted_qso.local_id.clone(), claim.provider);
+        let Some(stored) = state
+            .upload_claims
+            .get(&key)
+            .filter(|stored| stored.revision == claim.revision)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let claim = &stored;
+        if state
+            .qrz_delete_attempts
+            .contains_key(&claim.attempted_qso.local_id)
+        {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
+        if claim
+            .create_operation_id
+            .as_ref()
+            .is_some_and(|id| !state.create_operations.contains_key(id))
+        {
+            return Err(StorageError::backend(
+                "Upload create operation no longer exists",
+            ));
+        }
+        if completion == UploadCompletion::NotSent && audit_action.is_none() {
+            if let Some(operation_id) = &claim.create_operation_id {
+                let pending = state
+                    .create_operations
+                    .get(operation_id)
+                    .is_some_and(|operation| match claim.provider {
+                        CreateSyncProvider::Qrz => operation.qrz_sync_state == 2,
+                        CreateSyncProvider::Lotw => operation.lotw_sync_state == 2,
+                    });
+                if !pending {
+                    return Ok(false);
+                }
+            }
+        }
+        if audit_action.is_some() && completion == UploadCompletion::Unknown {
+            return Err(StorageError::backend(
+                "An unknown upload cannot be reconciled without a decision",
+            ));
+        }
+        state.apply_claim_result(claim, &completion)?;
+        let sync_state = match &completion {
+            UploadCompletion::Succeeded { .. } => 3,
+            UploadCompletion::NotSent => 4,
+            UploadCompletion::Unknown => 5,
+        };
+        if let Some(operation_id) = &claim.create_operation_id {
+            let operation = state
+                .create_operations
+                .get_mut(operation_id)
+                .ok_or_else(|| StorageError::backend("Upload create operation no longer exists"))?;
+            match claim.provider {
+                CreateSyncProvider::Qrz => operation.qrz_sync_state = sync_state,
+                CreateSyncProvider::Lotw => operation.lotw_sync_state = sync_state,
+            }
+        }
+        if let Some(action) = audit_action {
+            let qrz_logid = match &completion {
+                UploadCompletion::Succeeded { qrz_logid } => qrz_logid.clone(),
+                _ => None,
+            };
+            state
+                .upload_reconciliations
+                .push(UploadReconciliationAudit {
+                    local_id: claim.attempted_qso.local_id.clone(),
+                    _revision: claim.revision.clone(),
+                    _provider: claim.provider,
+                    _action: action,
+                    _resolved_at: qsoripper_core::storage::upload_timestamp(),
+                    qrz_logid,
+                });
+        }
+        if completion != UploadCompletion::Unknown {
+            state.upload_claims.remove(&key);
+        }
+        Ok(true)
+    }
+
+    async fn logbook_identity(&self) -> Result<String, StorageError> {
+        Ok(self.state.read().await.logbook_id.clone())
+    }
+
+    async fn get_create_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<CreateOperation>, StorageError> {
+        Ok(self
+            .state
+            .read()
+            .await
+            .create_operations
+            .get(operation_id)
+            .cloned())
+    }
+
+    async fn has_unresolved_create_sync(
+        &self,
+        local_id: &str,
+        provider: CreateSyncProvider,
+    ) -> Result<bool, StorageError> {
+        let state = self.state.read().await;
+        Ok(state
+            .create_operations_by_local_id
+            .get(local_id)
+            .is_some_and(|ids| {
+                ids.iter().any(|id| {
+                    state.create_operations.get(id).is_none_or(|operation| {
+                        matches!(
+                            match provider {
+                                CreateSyncProvider::Qrz => operation.qrz_sync_state,
+                                CreateSyncProvider::Lotw => operation.lotw_sync_state,
+                            },
+                            2 | 5
+                        )
+                    })
+                })
+            }))
+    }
+
+    async fn create_qso_once(
+        &self,
+        expected_logbook_id: &str,
+        operation: &CreateOperation,
+        qso: &QsoRecord,
+    ) -> Result<CreateOnceResult, StorageError> {
+        if operation.local_id.is_empty() || operation.local_id != qso.local_id {
+            return Err(StorageError::backend(
+                "create operation QSO ID does not match",
+            ));
+        }
+        let mut state = self.state.write().await;
+        if state.logbook_id != expected_logbook_id {
+            return Ok(CreateOnceResult::WrongLogbook);
+        }
+        if let Some(existing) = state.create_operations.get(&operation.operation_id) {
+            return Ok(if existing.request_digest == operation.request_digest {
+                CreateOnceResult::Replayed(existing.clone())
+            } else {
+                CreateOnceResult::DifferentRequest
+            });
+        }
+        if state.qsos.contains_key(&qso.local_id) {
+            return Err(StorageError::duplicate("qso", &qso.local_id));
+        }
+        state.put_qso(qso.clone());
+        for (provider, sync_state) in [
+            (CreateSyncProvider::Qrz, operation.qrz_sync_state),
+            (CreateSyncProvider::Lotw, operation.lotw_sync_state),
+        ] {
+            if sync_state == 2 {
+                state.upload_claims.insert(
+                    (qso.local_id.clone(), provider),
+                    UploadClaim {
+                        provider,
+                        revision: operation.operation_id.clone(),
+                        attempted_qso: qso.clone(),
+                        attempted_at: qsoripper_core::storage::upload_timestamp(),
+                        create_operation_id: Some(operation.operation_id.clone()),
+                    },
+                );
+            }
+        }
+        let mut stored = operation.clone();
+        stored.qrz_logid = None;
+        state
+            .create_operations
+            .insert(operation.operation_id.clone(), stored.clone());
+        state
+            .create_operations_by_local_id
+            .entry(stored.local_id.clone())
+            .or_default()
+            .push(stored.operation_id.clone());
+        Ok(CreateOnceResult::Inserted(stored))
+    }
+
+    async fn reject_qso_once(
+        &self,
+        expected_logbook_id: &str,
+        operation: &CreateOperation,
+    ) -> Result<CreateOnceResult, StorageError> {
+        let mut state = self.state.write().await;
+        if state.logbook_id != expected_logbook_id {
+            return Ok(CreateOnceResult::WrongLogbook);
+        }
+        if let Some(existing) = state.create_operations.get(&operation.operation_id) {
+            return Ok(if existing.request_digest == operation.request_digest {
+                CreateOnceResult::Replayed(existing.clone())
+            } else {
+                CreateOnceResult::DifferentRequest
+            });
+        }
+        let mut rejected = operation.clone();
+        rejected.local_id.clear();
+        rejected.qrz_sync_state = 0;
+        rejected.lotw_sync_state = 0;
+        rejected.qrz_logid = None;
+        state
+            .create_operations
+            .insert(rejected.operation_id.clone(), rejected.clone());
+        state
+            .create_operations_by_local_id
+            .entry(rejected.local_id.clone())
+            .or_default()
+            .push(rejected.operation_id.clone());
+        Ok(CreateOnceResult::Inserted(rejected))
+    }
+
+    async fn complete_create_operation(
+        &self,
+        operation: &CreateOperation,
+    ) -> Result<(), StorageError> {
+        let mut state = self.state.write().await;
+        let Some(existing) = state.create_operations.get_mut(&operation.operation_id) else {
+            return Err(StorageError::backend("create operation not found"));
+        };
+        if existing.local_id != operation.local_id
+            || existing.request_digest != operation.request_digest
+        {
+            return Err(StorageError::backend("create operation does not match"));
+        }
+        *existing = operation.clone();
+        existing.qrz_logid = None;
+        Ok(())
+    }
+    fn supports_atomic_qso_compare_and_swap(&self) -> bool {
+        true
+    }
+
     async fn insert_qso(&self, qso: &QsoRecord) -> Result<(), StorageError> {
         let mut state = self.state.write().await;
         if state.qsos.contains_key(&qso.local_id) {
             return Err(StorageError::duplicate("qso", &qso.local_id));
         }
 
-        state.qsos.insert(qso.local_id.clone(), qso.clone());
+        state.put_qso(qso.clone());
         Ok(())
     }
 
     async fn update_qso(&self, qso: &QsoRecord) -> Result<bool, StorageError> {
         let mut state = self.state.write().await;
-        if !state.qsos.contains_key(&qso.local_id) {
+        if state.qrz_delete_attempts.contains_key(&qso.local_id) {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
+        let Some(current) = state.qsos.get(&qso.local_id) else {
             return Ok(false);
+        };
+        if current.deleted_at.is_some() && qso.deleted_at.is_none() {
+            return Err(StorageError::backend("Restore the QSO before editing it"));
         }
 
-        state.qsos.insert(qso.local_id.clone(), qso.clone());
+        state.put_qso(qso.clone());
         Ok(true)
     }
 
@@ -78,16 +664,89 @@ impl LogbookStore for MemoryStorage {
         }
 
         let mut state = self.state.write().await;
+        if state.qrz_delete_attempts.contains_key(&expected.local_id) {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
         let Some(current) = state.qsos.get(&expected.local_id) else {
             return Ok(false);
         };
-        if current != expected {
+        if !qsoripper_core::domain::qso::qso_semantically_equal(current, expected) {
             return Ok(false);
         }
 
-        state
-            .qsos
-            .insert(expected.local_id.clone(), replacement.clone());
+        state.put_qso(replacement.clone());
+        Ok(true)
+    }
+
+    async fn update_qso_if_unchanged_and_no_qrz_claim(
+        &self,
+        expected: &QsoRecord,
+        replacement: &QsoRecord,
+    ) -> Result<bool, StorageError> {
+        if expected.local_id != replacement.local_id {
+            return Ok(false);
+        }
+        let mut state = self.state.write().await;
+        if state.qrz_delete_attempts.contains_key(&expected.local_id) {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
+        if state
+            .upload_claims
+            .contains_key(&(expected.local_id.clone(), CreateSyncProvider::Qrz))
+        {
+            return Ok(false);
+        }
+        let Some(current) = state.qsos.get(&expected.local_id) else {
+            return Ok(false);
+        };
+        if !qsoripper_core::domain::qso::qso_semantically_equal(current, expected) {
+            return Ok(false);
+        }
+        state.ensure_qrz_id_is_unambiguous(replacement, CreateSyncProvider::Qrz)?;
+        state.put_qso(replacement.clone());
+        Ok(true)
+    }
+
+    async fn repair_qrz_group_if_unchanged(
+        &self,
+        expected: &[QsoRecord],
+        keeper: &QsoRecord,
+    ) -> Result<bool, StorageError> {
+        let mut state = self.state.write().await;
+        let mut ids = BTreeSet::new();
+        for snapshot in expected {
+            if snapshot.local_id.is_empty() || !ids.insert(snapshot.local_id.as_str()) {
+                return Ok(false);
+            }
+            if state.qrz_delete_attempts.contains_key(&snapshot.local_id)
+                || state
+                    .upload_claims
+                    .keys()
+                    .any(|(id, _)| id == &snapshot.local_id)
+            {
+                return Ok(false);
+            }
+            let Some(current) = state.qsos.get(&snapshot.local_id) else {
+                return Ok(false);
+            };
+            if !qsoripper_core::domain::qso::qso_semantically_equal(current, snapshot) {
+                return Ok(false);
+            }
+        }
+        if !ids.contains(keeper.local_id.as_str()) {
+            return Ok(false);
+        }
+        for id in ids {
+            if id != keeper.local_id.as_str() {
+                for audit in &mut state.upload_reconciliations {
+                    if audit.local_id == id {
+                        audit.qrz_logid = None;
+                    }
+                }
+                state.remove_qso(id);
+            }
+        }
+        state.put_qso(keeper.clone());
         Ok(true)
     }
 
@@ -98,7 +757,10 @@ impl LogbookStore for MemoryStorage {
         qrz_logid: &str,
     ) -> Result<Option<QsoRecord>, StorageError> {
         let mut state = self.state.write().await;
-        let Some(record) = state.qsos.get_mut(local_id) else {
+        if state.qrz_delete_attempts.contains_key(local_id) {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
+        let Some(mut record) = state.qsos.get(local_id).cloned() else {
             return Ok(None);
         };
 
@@ -109,7 +771,8 @@ impl LogbookStore for MemoryStorage {
             if record.sync_status != SyncStatus::Conflict as i32 {
                 record.sync_status = SyncStatus::Modified as i32;
             }
-            return Ok(Some(record.clone()));
+            state.put_qso(record.clone());
+            return Ok(Some(record));
         }
         record.sync_status = if unchanged_since_upload_started {
             SyncStatus::Synced as i32
@@ -119,12 +782,26 @@ impl LogbookStore for MemoryStorage {
             SyncStatus::Modified as i32
         };
 
-        Ok(Some(record.clone()))
+        state.put_qso(record.clone());
+        Ok(Some(record))
     }
 
     async fn delete_qso(&self, local_id: &str) -> Result<bool, StorageError> {
         let mut state = self.state.write().await;
-        Ok(state.qsos.remove(local_id).is_some())
+        if state.qrz_delete_attempts.contains_key(local_id) {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
+        if state.upload_claims.keys().any(|(id, _)| id == local_id) {
+            return Err(StorageError::backend(
+                "Resolve the QSO upload before removing it",
+            ));
+        }
+        for audit in &mut state.upload_reconciliations {
+            if audit.local_id == local_id {
+                audit.qrz_logid = None;
+            }
+        }
+        Ok(state.remove_qso(local_id).is_some())
     }
 
     async fn soft_delete_qso(
@@ -134,6 +811,9 @@ impl LogbookStore for MemoryStorage {
         pending_remote_delete: bool,
     ) -> Result<bool, StorageError> {
         let mut state = self.state.write().await;
+        if state.qrz_delete_attempts.contains_key(local_id) {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
         let Some(record) = state.qsos.get_mut(local_id) else {
             return Ok(false);
         };
@@ -142,8 +822,47 @@ impl LogbookStore for MemoryStorage {
         Ok(true)
     }
 
+    async fn soft_delete_qso_if_unchanged(
+        &self,
+        expected: &QsoRecord,
+        replacement: &QsoRecord,
+        delete_from_qrz: bool,
+    ) -> Result<Option<QsoRecord>, StorageError> {
+        if expected.local_id != replacement.local_id || replacement.deleted_at.is_none() {
+            return Ok(None);
+        }
+        let mut state = self.state.write().await;
+        if state.qrz_delete_attempts.contains_key(&expected.local_id) {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
+        let Some(current) = state.qsos.get(&expected.local_id) else {
+            return Ok(None);
+        };
+        if !qsoripper_core::domain::qso::qso_semantically_equal(current, expected) {
+            return Ok(None);
+        }
+        let mut updated = replacement.clone();
+        updated.pending_remote_delete |= current.pending_remote_delete;
+        if delete_from_qrz
+            && (current
+                .qrz_logid
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+                || state
+                    .upload_claims
+                    .contains_key(&(expected.local_id.clone(), CreateSyncProvider::Qrz)))
+        {
+            updated.pending_remote_delete = true;
+        }
+        state.put_qso(updated.clone());
+        Ok(Some(updated))
+    }
+
     async fn restore_qso(&self, local_id: &str) -> Result<bool, StorageError> {
         let mut state = self.state.write().await;
+        if state.qrz_delete_attempts.contains_key(local_id) {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
         let Some(record) = state.qsos.get_mut(local_id) else {
             return Ok(false);
         };
@@ -301,11 +1020,65 @@ impl LogbookStore for MemoryStorage {
             .map(|(id, _)| id.clone())
             .collect();
 
+        if ids_to_purge.iter().any(|id| {
+            state
+                .upload_claims
+                .keys()
+                .any(|(claimed_id, _)| claimed_id == id)
+        }) {
+            return Err(StorageError::backend(
+                "Resolve the QSO upload before removing it",
+            ));
+        }
+        if ids_to_purge
+            .iter()
+            .any(|id| state.qrz_delete_attempts.contains_key(id))
+        {
+            return Err(StorageError::backend("QRZ deletion status is unknown"));
+        }
+
+        for audit in &mut state.upload_reconciliations {
+            if ids_to_purge.contains(&audit.local_id) {
+                audit.qrz_logid = None;
+            }
+        }
+
         let count = u32::try_from(ids_to_purge.len()).unwrap_or(u32::MAX);
         for id in &ids_to_purge {
-            state.qsos.remove(id);
+            state.remove_qso(id);
         }
         Ok(count)
+    }
+
+    async fn purge_deleted_qso_if_unchanged(
+        &self,
+        expected: &QsoRecord,
+    ) -> Result<bool, StorageError> {
+        let mut state = self.state.write().await;
+        let Some(current) = state.qsos.get(&expected.local_id) else {
+            return Ok(false);
+        };
+        if current.deleted_at.is_none()
+            || !qsoripper_core::domain::qso::qso_semantically_equal(current, expected)
+        {
+            return Ok(false);
+        }
+        if state.qrz_delete_attempts.contains_key(&expected.local_id)
+            || state
+                .upload_claims
+                .keys()
+                .any(|(id, _)| id == &expected.local_id)
+        {
+            return Err(StorageError::backend(
+                "Resolve the QSO synchronization before removing it",
+            ));
+        }
+        for audit in &mut state.upload_reconciliations {
+            if audit.local_id == expected.local_id {
+                audit.qrz_logid = None;
+            }
+        }
+        Ok(state.remove_qso(&expected.local_id).is_some())
     }
 }
 
@@ -429,13 +1202,233 @@ mod tests {
     use qsoripper_core::application::logbook::LogbookEngine;
     use qsoripper_core::domain::qso::QsoRecordBuilder;
     use qsoripper_core::proto::qsoripper::domain::{
-        Band, LookupResult, LookupState, Mode, SyncStatus,
+        Band, LookupResult, LookupState, Mode, RstReport, StationProfile, SyncStatus,
     };
     use qsoripper_core::storage::{
         DeletedRecordsFilter, EngineStorage, LogbookStore, LookupSnapshot, LookupSnapshotStore,
         QsoListQuery, QsoSortOrder,
     };
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn rejection_and_create_share_the_same_operation_lock() {
+        use qsoripper_core::storage::{CreateOnceResult, CreateOperation};
+        let storage = MemoryStorage::new();
+        let store = storage.logbook();
+        let identity = store.logbook_identity().await.unwrap();
+        for rejected_first in [true, false] {
+            let id = if rejected_first { "rejected" } else { "saved" };
+            let mut qso = QsoRecordBuilder::new("K7TST", "K1ABC").build();
+            qso.local_id = id.into();
+            let operation = CreateOperation {
+                operation_id: id.into(),
+                request_digest: vec![1],
+                local_id: id.into(),
+                qrz_sync_state: 0,
+                lotw_sync_state: 0,
+                qrz_logid: None,
+            };
+            let (winner, loser) = if rejected_first {
+                (
+                    store.reject_qso_once(&identity, &operation).await.unwrap(),
+                    store
+                        .create_qso_once(&identity, &operation, &qso)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                (
+                    store
+                        .create_qso_once(&identity, &operation, &qso)
+                        .await
+                        .unwrap(),
+                    store.reject_qso_once(&identity, &operation).await.unwrap(),
+                )
+            };
+            let CreateOnceResult::Inserted(winner) = winner else {
+                panic!("missing winner")
+            };
+            assert_eq!(loser, CreateOnceResult::Replayed(winner));
+            assert_eq!(store.get_qso(id).await.unwrap().is_none(), rejected_first);
+            let mut changed = operation.clone();
+            changed.request_digest.push(2);
+            assert_eq!(
+                store.reject_qso_once(&identity, &changed).await.unwrap(),
+                CreateOnceResult::DifferentRequest
+            );
+            assert_eq!(
+                store.reject_qso_once("wrong", &operation).await.unwrap(),
+                CreateOnceResult::WrongLogbook
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn competing_create_and_reject_replay_the_winner() {
+        use qsoripper_core::storage::{CreateOnceResult, CreateOperation};
+        use tokio::sync::{oneshot, Barrier};
+        for rejected_first in [true, false] {
+            let storage = Arc::new(MemoryStorage::new());
+            let identity = storage.logbook().logbook_identity().await.unwrap();
+            let operation = CreateOperation {
+                operation_id: "racing".into(),
+                request_digest: vec![1],
+                local_id: "saved".into(),
+                qrz_sync_state: 0,
+                lotw_sync_state: 0,
+                qrz_logid: None,
+            };
+            let mut qso = QsoRecordBuilder::new("K7TST", "K1ABC").build();
+            qso.local_id = "saved".into();
+            let boundary = Arc::new(Barrier::new(2));
+            let (release, wait) = oneshot::channel();
+            let first_storage = storage.clone();
+            let first_boundary = boundary.clone();
+            let first_identity = identity.clone();
+            let first_operation = operation.clone();
+            let first_qso = qso.clone();
+            let winner = tokio::spawn(async move {
+                assert!(first_storage
+                    .logbook()
+                    .get_create_operation("racing")
+                    .await
+                    .unwrap()
+                    .is_none());
+                first_boundary.wait().await;
+                let result = if rejected_first {
+                    first_storage
+                        .logbook()
+                        .reject_qso_once(&first_identity, &first_operation)
+                        .await
+                        .unwrap()
+                } else {
+                    first_storage
+                        .logbook()
+                        .create_qso_once(&first_identity, &first_operation, &first_qso)
+                        .await
+                        .unwrap()
+                };
+                release.send(()).unwrap();
+                result
+            });
+            let loser_storage = storage.clone();
+            let loser = tokio::spawn(async move {
+                assert!(loser_storage
+                    .logbook()
+                    .get_create_operation("racing")
+                    .await
+                    .unwrap()
+                    .is_none());
+                boundary.wait().await;
+                wait.await.unwrap();
+                if rejected_first {
+                    loser_storage
+                        .logbook()
+                        .create_qso_once(&identity, &operation, &qso)
+                        .await
+                        .unwrap()
+                } else {
+                    loser_storage
+                        .logbook()
+                        .reject_qso_once(&identity, &operation)
+                        .await
+                        .unwrap()
+                }
+            });
+            let CreateOnceResult::Inserted(winner) = winner.await.unwrap() else {
+                panic!("missing winner")
+            };
+            assert_eq!(loser.await.unwrap(), CreateOnceResult::Replayed(winner));
+            assert_eq!(
+                storage.logbook().get_qso("saved").await.unwrap().is_none(),
+                rejected_first
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn client_writes_validate_structured_reports_without_breaking_legacy_edits() {
+        let storage: Arc<dyn EngineStorage> = Arc::new(MemoryStorage::new());
+        let engine = LogbookEngine::new(storage.clone());
+        let profile = StationProfile {
+            station_callsign: "W1AW".into(),
+            ..Default::default()
+        };
+        let base = QsoRecordBuilder::new("W1AW", "K7ABC")
+            .band(Band::Band20m)
+            .mode(Mode::Ft8)
+            .timestamp(Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            })
+            .build();
+        for report in [
+            RstReport {
+                readability: Some(0),
+                ..Default::default()
+            },
+            RstReport {
+                readability: Some(6),
+                ..Default::default()
+            },
+            RstReport {
+                strength: Some(0),
+                ..Default::default()
+            },
+            RstReport {
+                strength: Some(10),
+                ..Default::default()
+            },
+            RstReport {
+                tone: Some(0),
+                ..Default::default()
+            },
+            RstReport {
+                tone: Some(10),
+                ..Default::default()
+            },
+        ] {
+            let mut qso = base.clone();
+            qso.rst_sent = Some(report);
+            assert!(engine
+                .log_qso_with_station_profile(qso, Some(&profile))
+                .await
+                .is_err());
+        }
+        let mut valid = base.clone();
+        valid.rst_sent = Some(RstReport {
+            raw: "-10".into(),
+            ..Default::default()
+        });
+        valid.rst_received = Some(RstReport {
+            readability: Some(5),
+            strength: Some(9),
+            tone: Some(9),
+            ..Default::default()
+        });
+        let stored = engine
+            .log_qso_with_station_profile(valid, Some(&profile))
+            .await
+            .unwrap();
+        let mut invalid_edit = stored.clone();
+        invalid_edit.rst_received = Some(RstReport {
+            readability: Some(9),
+            ..Default::default()
+        });
+        assert!(engine.update_qso(invalid_edit).await.is_err());
+
+        let mut legacy = stored;
+        legacy.rst_received = Some(RstReport {
+            readability: Some(9),
+            ..Default::default()
+        });
+        storage.logbook().update_qso(&legacy).await.unwrap();
+        legacy.comment = Some("corrected note".into());
+        legacy.rst_received.as_mut().unwrap().strength = Some(7);
+        assert!(engine.update_qso(legacy.clone()).await.is_ok());
+        legacy.rst_received.as_mut().unwrap().readability = Some(10);
+        assert!(engine.update_qso(legacy).await.is_err());
+    }
 
     #[tokio::test]
     async fn memory_storage_round_trips_qsos_through_logbook_engine() {

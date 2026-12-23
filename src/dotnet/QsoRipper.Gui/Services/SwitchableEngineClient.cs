@@ -189,11 +189,33 @@ internal sealed class SwitchableEngineClient : IEngineClient, IDisposable
         CancellationToken ct = default) =>
         SnapshotClient().UpdateQsoAsync(qso, syncToQrz, ct);
 
+    public Task<MergeQsoUpdateResponse> MergeQsoUpdateAsync(
+        QsoRecord baseQso,
+        QsoRecord qso,
+        bool syncToQrz = false,
+        CancellationToken ct = default) =>
+        SnapshotClient().MergeQsoUpdateAsync(baseQso, qso, syncToQrz, ct);
+
+    public Task<MergeQsoUpdateResponse> ResolveQsoUpdateAsync(
+        QsoRecord baseQso,
+        QsoRecord qso,
+        QsoRecord currentQso,
+        IReadOnlyList<QsoMergeResolution> resolutions,
+        bool syncToQrz = false,
+        CancellationToken ct = default) =>
+        SnapshotClient().ResolveQsoUpdateAsync(baseQso, qso, currentQso, resolutions, syncToQrz, ct);
+
     public Task<SyncWithQrzResponse> SyncWithQrzAsync(CancellationToken ct = default) =>
         SnapshotClient().SyncWithQrzAsync(ct);
 
     public Task<GetSyncStatusResponse> GetSyncStatusAsync(CancellationToken ct = default) =>
         SnapshotClient().GetSyncStatusAsync(ct);
+
+    public Task<ListUnresolvedUploadsResponse> ListUnresolvedUploadsAsync(ListUnresolvedUploadsRequest request, CancellationToken ct = default) =>
+        SnapshotClient().ListUnresolvedUploadsAsync(request, ct);
+
+    public Task<ResolveUnresolvedUploadResponse> ResolveUnresolvedUploadAsync(ResolveUnresolvedUploadRequest request, CancellationToken ct = default) =>
+        SnapshotClient().ResolveUnresolvedUploadAsync(request, ct);
 
     public Task<LookupResponse> LookupCallsignAsync(string callsign, CancellationToken ct = default) =>
         SnapshotClient().LookupCallsignAsync(callsign, ct);
@@ -210,6 +232,12 @@ internal sealed class SwitchableEngineClient : IEngineClient, IDisposable
         bool includePendingRemoteDeletes = false,
         CancellationToken ct = default) =>
         SnapshotClient().PurgeDeletedQsosAsync(localIds, olderThan, includePendingRemoteDeletes, ct);
+
+    public Task<GetLogbookIdentityResponse> GetLogbookIdentityAsync(CancellationToken ct = default) =>
+        SnapshotClient().GetLogbookIdentityAsync(ct);
+
+    public Task<LogQsoOnceResponse> LogQsoOnceAsync(LogQsoOnceRequest request, CancellationToken ct = default) =>
+        SnapshotClient().LogQsoOnceAsync(request, ct);
 
     public Task<LogQsoResponse> LogQsoAsync(
         QsoRecord qso,

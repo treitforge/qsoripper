@@ -90,9 +90,49 @@ impl SqliteStorageBuilder {
         connection
             .execute(HISTORY_INDEX_MIGRATION)
             .map_err(map_sqlite_error)?;
+        connection.execute("CREATE TABLE IF NOT EXISTS qso_logbook_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), logbook_id TEXT NOT NULL); CREATE TABLE IF NOT EXISTS qso_create_operations (operation_id TEXT PRIMARY KEY, request_digest BLOB NOT NULL, local_id TEXT NOT NULL, qrz_sync_state INTEGER NOT NULL, lotw_sync_state INTEGER NOT NULL, qrz_logid TEXT); CREATE INDEX IF NOT EXISTS idx_qso_create_operations_local_id ON qso_create_operations (local_id)").map_err(map_sqlite_error)?;
+        connection.execute("CREATE TABLE IF NOT EXISTS qso_upload_claims (local_id TEXT NOT NULL, provider INTEGER NOT NULL, revision TEXT NOT NULL, attempted_qso BLOB NOT NULL, attempted_at_seconds INTEGER NOT NULL, attempted_at_nanos INTEGER NOT NULL, create_operation_id TEXT NULL, PRIMARY KEY(local_id,provider)); CREATE TABLE IF NOT EXISTS qso_upload_reconciliations (revision TEXT NOT NULL, local_id TEXT NOT NULL, provider INTEGER NOT NULL, action INTEGER NOT NULL, qrz_logid TEXT NULL, resolved_at_seconds INTEGER NOT NULL, resolved_at_nanos INTEGER NOT NULL, PRIMARY KEY(revision,provider))").map_err(map_sqlite_error)?;
+        connection.execute("CREATE TABLE IF NOT EXISTS qso_qrz_delete_attempts (local_id TEXT PRIMARY KEY NOT NULL, qrz_logid TEXT NOT NULL)").map_err(map_sqlite_error)?;
+        connection
+            .execute("CREATE INDEX IF NOT EXISTS idx_qsos_qrz_logid ON qsos(qrz_logid)")
+            .map_err(map_sqlite_error)?;
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_qsos_legacy_qrz_candidates ON qsos(local_id) WHERE (instr(record,X'4150505F51525A4C4F475F4C4F474944')>0 OR instr(record,X'4150505F51525A5F4C4F474944')>0)").map_err(map_sqlite_error)?;
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_qsos_qrz_logid_normalized ON qsos (CASE WHEN qrz_logid <> '' AND qrz_logid NOT GLOB '*[^0-9]*' THEN COALESCE(NULLIF(ltrim(qrz_logid,'0'),''),'0') ELSE qrz_logid END)").map_err(map_sqlite_error)?;
+        connection
+            .execute(
+                "UPDATE qso_create_operations SET qrz_logid = NULL WHERE qrz_logid IS NOT NULL",
+            )
+            .map_err(map_sqlite_error)?;
+        let identity = qsoripper_core::domain::qso::new_local_id();
+        let mut statement = connection
+            .prepare(
+                "INSERT OR IGNORE INTO qso_logbook_identity (singleton, logbook_id) VALUES (1, ?)",
+            )
+            .map_err(map_sqlite_error)?;
+        statement
+            .bind((1, identity.as_str()))
+            .map_err(map_sqlite_error)?;
+        statement.next().map_err(map_sqlite_error)?;
+        drop(statement);
+
+        let upload_lock_dir = self
+            .path
+            .as_ref()
+            .map(|path| {
+                let canonical = std::fs::canonicalize(path)
+                    .map_err(|error| StorageError::backend(error.to_string()))?;
+                let mut lock_dir = canonical.into_os_string();
+                lock_dir.push(".qsoripper-upload-locks");
+                Ok::<_, StorageError>(std::path::PathBuf::from(lock_dir))
+            })
+            .transpose()?;
 
         Ok(SqliteStorage {
             connection: Mutex::new(connection),
+            upload_lock_dir,
+            memory_upload_locks: (0..64)
+                .map(|_| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .collect(),
         })
     }
 }

@@ -5,6 +5,20 @@
 
 #![allow(clippy::doc_markdown, clippy::indexing_slicing)]
 
+/// Borrowed UTF-8 key and value bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct QsrExtraField {
+    /// Key bytes.
+    pub key: *const u8,
+    /// Key byte count.
+    pub key_len: usize,
+    /// Value bytes.
+    pub value: *const u8,
+    /// Value byte count.
+    pub value_len: usize,
+}
+
 /// RST signal report (readability, strength, optional tone).
 #[repr(C)]
 pub struct QsrRstReport {

@@ -416,18 +416,9 @@ internal sealed class RecentQsoItemViewModel : ObservableObject, IEditableObject
     internal void AcceptSavedChanges(QsoRecord qso)
     {
         ArgumentNullException.ThrowIfNull(qso);
-
-        _sourceQso = qso.Clone();
-        _editSnapshot = null;
-        Qth = BuildQth(_sourceQso);
-        SyncStatus = BuildSyncStatus(_sourceQso.SyncStatus);
-        State = NoteOrNull(_sourceQso.WorkedState) ?? string.Empty;
-        County = ParseCountyName(_sourceQso.WorkedCounty);
-        Comment = NoteOrNull(_sourceQso.Comment) ?? string.Empty;
-        OnPropertyChanged(nameof(RxWpmDisplay));
-        OnPropertyChanged(nameof(RxWpmSortKey));
-        OnPropertyChanged(nameof(DurationDisplay));
-        RecomputeDirty();
+        LoadSourceQso(qso);
+        OnPropertyChanged(string.Empty);
+        OnPropertyChanged(nameof(IsDirty));
     }
 
     internal void SetUxRefreshDiagnostic(string? diagnostic)

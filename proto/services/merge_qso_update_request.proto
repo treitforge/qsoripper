@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/qso_record.proto";
+import "services/qso_merge_resolution.proto";
+
+message MergeQsoUpdateRequest {
+  // The complete QSO the client read before editing.
+  qsoripper.domain.QsoRecord base_qso = 1;
+  // The complete QSO with the client's changes.
+  qsoripper.domain.QsoRecord qso = 2;
+  bool sync_to_qrz = 3;
+  bool sync_to_lotw = 4;
+  // The current QSO shown to the operator when choosing conflict resolutions.
+  qsoripper.domain.QsoRecord resolution_current = 5;
+  // Choices apply only to the conflict groups from that exact snapshot.
+  repeated QsoMergeResolution resolutions = 6;
+}

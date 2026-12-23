@@ -1766,6 +1766,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial2",
+ "sha2",
  "tempfile",
  "thiserror",
  "time",
@@ -1779,11 +1780,17 @@ dependencies = [
 name = "qsoripper-ffi"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "libc",
+ "prost",
  "prost-types",
  "qsoripper-core",
+ "tempfile",
+ "time",
  "tokio",
  "tokio-stream",
  "tonic",
+ "uuid",
 ]
 
 [[package]]
@@ -1825,6 +1832,7 @@ dependencies = [
  "toml",
  "toml_edit 0.22.27",
  "tonic",
+ "uuid",
  "windows-native-keyring-store",
 ]
 
@@ -1845,7 +1853,9 @@ dependencies = [
  "prost",
  "prost-types",
  "qsoripper-core",
+ "qsoripper-storage-memory",
  "sqlite",
+ "tempfile",
  "tokio",
  "tonic",
 ]
@@ -1883,12 +1893,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "crossterm",
+ "prost",
  "prost-types",
  "qsoripper-core",
  "ratatui",
+ "tempfile",
  "time",
  "tokio",
  "tonic",
+ "unicode-width 0.2.0",
+ "uuid",
 ]
 
 [[package]]

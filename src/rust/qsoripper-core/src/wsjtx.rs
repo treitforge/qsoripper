@@ -280,7 +280,12 @@ fn wsjtx_import_note(source: &str, qso: &QsoRecord, imported_at: OffsetDateTime)
 
 fn format_wsjtx_error(error: LogbookError) -> String {
     match error {
-        LogbookError::NoActiveStationProfile => error.to_string(),
+        LogbookError::NoActiveStationProfile
+        | LogbookError::EditConflict { .. }
+        | LogbookError::ConcurrentUpdate
+        | LogbookError::AtomicUpdateUnsupported
+        | LogbookError::RemoteDeleteInProgress
+        | LogbookError::RemoteDeleteUnknown => error.to_string(),
         LogbookError::Validation(message) => format!("WSJT-X import validation failed: {message}"),
         LogbookError::NotFound(message) => format!("WSJT-X import failed to find QSO: {message}"),
         LogbookError::AlreadyDeleted(message) => {
@@ -416,6 +421,10 @@ mod tests {
 
     #[tonic::async_trait]
     impl LogbookStore for TestStorage {
+        fn supports_atomic_qso_compare_and_swap(&self) -> bool {
+            true
+        }
+
         async fn insert_qso(&self, qso: &QsoRecord) -> Result<(), StorageError> {
             let mut qsos = self.qsos.write().await;
             if qsos.contains_key(&qso.local_id) {
@@ -428,6 +437,23 @@ mod tests {
         async fn update_qso(&self, qso: &QsoRecord) -> Result<bool, StorageError> {
             let mut qsos = self.qsos.write().await;
             Ok(qsos.insert(qso.local_id.clone(), qso.clone()).is_some())
+        }
+
+        async fn update_qso_if_unchanged(
+            &self,
+            expected: &QsoRecord,
+            replacement: &QsoRecord,
+        ) -> Result<bool, StorageError> {
+            let mut qsos = self.qsos.write().await;
+            if expected.local_id != replacement.local_id
+                || !qsos.get(&expected.local_id).is_some_and(|current| {
+                    crate::domain::qso::qso_semantically_equal(current, expected)
+                })
+            {
+                return Ok(false);
+            }
+            qsos.insert(replacement.local_id.clone(), replacement.clone());
+            Ok(true)
         }
 
         async fn update_qrz_sync_metadata(

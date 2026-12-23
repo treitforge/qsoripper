@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+// The state of one requested remote synchronization operation.
+enum LogQsoOnceSyncState {
+  LOG_QSO_ONCE_SYNC_STATE_UNSPECIFIED = 0;
+  LOG_QSO_ONCE_SYNC_STATE_NOT_REQUESTED = 1;
+  LOG_QSO_ONCE_SYNC_STATE_PENDING = 2;
+  LOG_QSO_ONCE_SYNC_STATE_SUCCEEDED = 3;
+  LOG_QSO_ONCE_SYNC_STATE_FAILED = 4;
+  // The engine cannot determine whether the remote service applied the request.
+  LOG_QSO_ONCE_SYNC_STATE_UNKNOWN = 5;
+}

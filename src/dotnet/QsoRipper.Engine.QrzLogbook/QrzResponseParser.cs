@@ -153,10 +153,19 @@ internal static class QrzResponseParser
     /// </summary>
     internal static bool IsNotFoundError(string reason)
     {
-        return reason.Contains("not found", StringComparison.OrdinalIgnoreCase)
+        if (reason.Contains("logbook not found", StringComparison.OrdinalIgnoreCase) ||
+            reason.Contains("logbook does not exist", StringComparison.OrdinalIgnoreCase) ||
+            reason.Contains("no such logbook", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        var hasRecordContext = reason.Contains("record", StringComparison.OrdinalIgnoreCase) ||
+            reason.Contains("qso", StringComparison.OrdinalIgnoreCase) ||
+            reason.Contains("logid", StringComparison.OrdinalIgnoreCase);
+        return hasRecordContext && (reason.Contains("not found", StringComparison.OrdinalIgnoreCase)
             || reason.Contains("no such", StringComparison.OrdinalIgnoreCase)
             || reason.Contains("does not exist", StringComparison.OrdinalIgnoreCase)
-            || reason.Contains("no record", StringComparison.OrdinalIgnoreCase);
+            || reason.Contains("no record", StringComparison.OrdinalIgnoreCase));
     }
 }
 

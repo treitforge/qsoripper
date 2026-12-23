@@ -59,6 +59,9 @@ message QsoRecord {
   optional string worked_operator_callsign = 38;
   optional string worked_operator_name = 40;
   optional string worked_grid = 41;
+  // True when an imported slash-call grid has no verified location source.
+  // This marker applies to the current worked_grid value only.
+  bool worked_grid_unverified = 132;
   optional string worked_country = 42;
   optional uint32 worked_dxcc = 43;
   optional string worked_state = 44;

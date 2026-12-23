@@ -28,6 +28,44 @@ public sealed class ManagedEngineStateTests : IDisposable
     }
 
     [Fact]
+    public async Task Client_writes_validate_structured_reports_without_breaking_legacy_edits()
+    {
+        var storage = new MemoryStorage();
+        var state = new ManagedEngineState(Path.Combine(_tempDirectory, "config.toml"), storage);
+        EnsureStationConfigured(state);
+        var qso = new QsoRecord
+        {
+            WorkedCallsign = "W1AW",
+            Band = Band._20M,
+            Mode = Mode.Ft8,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+        };
+        foreach (var report in new[]
+        {
+            new RstReport { Readability = 0 }, new RstReport { Readability = 6 },
+            new RstReport { Strength = 0 }, new RstReport { Strength = 10 },
+            new RstReport { Tone = 0 }, new RstReport { Tone = 10 },
+        })
+        {
+            qso.RstSent = report;
+            Assert.Throws<InvalidOperationException>(() => state.LogQso(new LogQsoRequest { Qso = qso }));
+        }
+        qso.RstSent = new RstReport { Raw = "-10" };
+        qso.RstReceived = new RstReport { Readability = 5, Strength = 9, Tone = 9 };
+        var stored = state.GetQso(state.LogQso(new LogQsoRequest { Qso = qso }).LocalId)!;
+        var edit = stored.Clone();
+        edit.RstReceived = new RstReport { Readability = 9 };
+        Assert.Throws<InvalidOperationException>(() => state.UpdateQso(new UpdateQsoRequest { Qso = edit }));
+        stored.RstReceived = new RstReport { Readability = 9 };
+        await storage.Logbook.UpdateQsoAsync(stored);
+        stored.Comment = "corrected note";
+        stored.RstReceived.Strength = 7;
+        Assert.True(state.UpdateQso(new UpdateQsoRequest { Qso = stored }).Success);
+        stored.RstReceived.Readability = 10;
+        Assert.Throws<InvalidOperationException>(() => state.UpdateQso(new UpdateQsoRequest { Qso = stored }));
+    }
+
+    [Fact]
     public void Build_engine_info_reports_managed_engine_identity()
     {
         var info = ManagedEngineState.BuildEngineInfo();
@@ -1007,6 +1045,49 @@ public sealed class ManagedEngineStateTests : IDisposable
     }
 
     [Fact]
+    public void Import_adif_warns_for_accepted_portable_grids()
+    {
+        var state = CreateState();
+        const string record = "<CALL:6>W1AW/8<STATION_CALLSIGN:5>K7TST<QSO_DATE:8>20260115<TIME_ON:4>1523<BAND:3>20M<MODE:2>CW<GRIDSQUARE:4>FN31";
+        const string warning = "Imported or refreshed QSOs with slash callsigns and unverified grid sources: 1.";
+
+        var first = state.ImportAdif(Utf8(record + "<EOR>" + record + "<EOR>"), refresh: false);
+        Assert.Equal(1u, first.RecordsImported);
+        Assert.Equal(1u, first.RecordsSkipped);
+        Assert.Contains(warning, first.Warnings);
+        var stored = state.ListQsos(new ListQsosRequest()).Single();
+        Assert.Equal("FN31", stored.WorkedGrid);
+        Assert.True(stored.WorkedGridUnverified);
+        stored.Comment = "manual note";
+        stored.WorkedGridUnverified = false; // Legacy clients do not send the marker.
+        state.UpdateQso(new UpdateQsoRequest { Qso = stored });
+        stored = state.ListQsos(new ListQsosRequest()).Single();
+        Assert.True(stored.WorkedGridUnverified);
+        stored.WorkedGrid = "EN80";
+        state.UpdateQso(new UpdateQsoRequest { Qso = stored });
+        Assert.False(state.ListQsos(new ListQsosRequest()).Single().WorkedGridUnverified);
+
+        var skipped = state.ImportAdif(Utf8(record + "<EOR>"), refresh: false);
+        Assert.DoesNotContain(warning, skipped.Warnings);
+
+        var refreshed = state.ImportAdif(Utf8(record + "<COMMENT:7>updated<EOR>"), refresh: true);
+        Assert.Equal(1u, refreshed.RecordsUpdated);
+        Assert.Contains(warning, refreshed.Warnings);
+        Assert.Equal("FN31", state.ListQsos(new ListQsosRequest()).Single().WorkedGrid);
+        Assert.True(state.ListQsos(new ListQsosRequest()).Single().WorkedGridUnverified);
+        var mergeBase = state.ListQsos(new ListQsosRequest()).Single();
+        var mergeDraft = mergeBase.Clone();
+        mergeDraft.Comment = "protected edit";
+        mergeDraft.WorkedGridUnverified = false;
+        var merged = state.MergeQsoUpdate(new MergeQsoUpdateRequest { BaseQso = mergeBase, Qso = mergeDraft }).Qso;
+        Assert.True(merged.WorkedGridUnverified);
+        mergeDraft = merged.Clone();
+        mergeDraft.WorkedGrid = "EN80";
+        merged = state.MergeQsoUpdate(new MergeQsoUpdateRequest { BaseQso = merged, Qso = mergeDraft }).Qso;
+        Assert.False(merged.WorkedGridUnverified);
+    }
+
+    [Fact]
     public void Import_adif_treats_empty_rst_fields_as_absent()
     {
         var state = CreateState();
@@ -1488,6 +1569,12 @@ public sealed class ManagedEngineStateTests : IDisposable
         var fetched = state.GetQso(logged.LocalId);
         Assert.NotNull(fetched!.DeletedAt);
         Assert.True(fetched.PendingRemoteDelete);
+        var firstDeletedAt = fetched.DeletedAt.Clone();
+        var repeated = state.DeleteQso(logged.LocalId, queueRemoteDelete: false);
+        Assert.True(repeated.RemoteDeleteQueued);
+        var afterRepeat = state.GetQso(logged.LocalId)!;
+        Assert.True(afterRepeat.PendingRemoteDelete);
+        Assert.Equal(firstDeletedAt, afterRepeat.DeletedAt);
     }
 
     [Fact]

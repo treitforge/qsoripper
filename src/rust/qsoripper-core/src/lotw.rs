@@ -12,7 +12,8 @@ use tokio::process::Command;
 use crate::adif::{parse_adi_qsos, serialize_adi_qsos};
 use crate::proto::qsoripper::domain::{LotwSyncStatus, QslStatus, QsoRecord};
 use crate::storage::{
-    DeletedRecordsFilter, LogbookStore, QsoListQuery, QsoSortOrder, StorageError,
+    CreateSyncProvider, DeletedRecordsFilter, LogbookStore, QsoListQuery, QsoSortOrder,
+    StorageError,
 };
 
 const DEFAULT_REPORT_URL: &str = "https://lotw.arrl.org/lotwuser/lotwreport.adi";
@@ -344,34 +345,7 @@ pub async fn execute_sync(
     let mut errors = Vec::new();
 
     if upload {
-        let pending: Vec<QsoRecord> = local_qsos
-            .iter()
-            .filter(|qso| lotw_upload_is_pending(qso))
-            .cloned()
-            .collect();
-        if !pending.is_empty() {
-            match api.upload_qsos(&pending).await {
-                Ok(upload_result) => {
-                    result.uploaded_records = upload_result.submitted;
-                    result.processed_records = result
-                        .processed_records
-                        .saturating_add(upload_result.submitted);
-                    let now = timestamp_now();
-                    for snapshot in &pending {
-                        patch_upload_result(store, snapshot, &now, true).await?;
-                    }
-                }
-                Err(error) => {
-                    result.error_records = result
-                        .error_records
-                        .saturating_add(saturating_u32(pending.len()));
-                    for snapshot in &pending {
-                        patch_upload_result(store, snapshot, &timestamp_now(), false).await?;
-                    }
-                    errors.push(error.to_string());
-                }
-            }
-        }
+        upload_pending_qsos(api, store, &local_qsos, &mut result, &mut errors).await?;
     }
 
     if download {
@@ -430,6 +404,116 @@ pub async fn execute_sync(
     Ok(result)
 }
 
+async fn upload_pending_qsos(
+    api: &dyn LotwApi,
+    store: &dyn LogbookStore,
+    local_qsos: &[QsoRecord],
+    result: &mut LotwSyncResult,
+    errors: &mut Vec<String>,
+) -> Result<(), LotwError> {
+    let (claims, _leases) = pending_uploads(store, local_qsos, result, errors).await?;
+    if claims.is_empty() {
+        return Ok(());
+    }
+    let pending = claims
+        .iter()
+        .map(|claim| claim.attempted_qso.clone())
+        .collect::<Vec<_>>();
+    match api.upload_qsos(&pending).await {
+        Ok(upload_result) if upload_result.submitted == saturating_u32(pending.len()) => {
+            result.uploaded_records = upload_result.submitted;
+            result.processed_records = result
+                .processed_records
+                .saturating_add(upload_result.submitted);
+            for claim in &claims {
+                if !store
+                    .complete_upload_claim(
+                        claim,
+                        crate::storage::UploadCompletion::Succeeded { qrz_logid: None },
+                        None,
+                    )
+                    .await?
+                {
+                    errors.push("A LoTW upload result could not be recorded.".to_string());
+                    result.error_records = result.error_records.saturating_add(1);
+                }
+            }
+        }
+        outcome => {
+            result.error_records = result
+                .error_records
+                .saturating_add(saturating_u32(pending.len()));
+            for claim in &claims {
+                store
+                    .complete_upload_claim(claim, crate::storage::UploadCompletion::Unknown, None)
+                    .await?;
+            }
+            errors.push(match outcome {
+                Ok(_) => "LoTW did not confirm every submitted QSO.".to_string(),
+                Err(error) => error.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn pending_uploads(
+    store: &dyn LogbookStore,
+    local_qsos: &[QsoRecord],
+    result: &mut LotwSyncResult,
+    errors: &mut Vec<String>,
+) -> Result<(Vec<crate::storage::UploadClaim>, Vec<Box<dyn Send>>), LotwError> {
+    let identity = store.logbook_identity().await?;
+    let mut candidates = local_qsos
+        .iter()
+        .filter(|qso| lotw_upload_is_pending(qso))
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|qso| {
+        crate::storage::upload_lock_stripe(&identity, CreateSyncProvider::Lotw, &qso.local_id)
+    });
+    let mut pending = Vec::new();
+    let mut leases: Vec<Box<dyn Send>> = Vec::new();
+    let mut last_stripe = None;
+    let mut stripe_available = false;
+    for qso in candidates {
+        let stripe =
+            crate::storage::upload_lock_stripe(&identity, CreateSyncProvider::Lotw, &qso.local_id);
+        if last_stripe != Some(stripe) {
+            last_stripe = Some(stripe);
+            if let Some(lease) = store
+                .try_upload_lease(&qso.local_id, CreateSyncProvider::Lotw)
+                .await?
+            {
+                leases.push(lease);
+                stripe_available = true;
+            } else {
+                stripe_available = false;
+            }
+        }
+        if !stripe_available {
+            result.error_records = result.error_records.saturating_add(1);
+            errors.push(format!(
+                "LoTW upload for {} is in progress.",
+                qso.worked_callsign
+            ));
+            continue;
+        }
+        if let Some(claim) = store
+            .begin_upload_claim(&qso.local_id, CreateSyncProvider::Lotw, None)
+            .await?
+        {
+            pending.push(claim);
+        } else {
+            result.error_records = result.error_records.saturating_add(1);
+            errors.push(format!(
+                "LoTW upload for {} has an unresolved prior attempt.",
+                qso.worked_callsign
+            ));
+        }
+    }
+    Ok((pending, leases))
+}
+
 /// Upload one QSO and persist its `LoTW` state for a per-operation sync request.
 ///
 /// # Errors
@@ -440,14 +524,79 @@ pub async fn upload_single_qso(
     store: &dyn LogbookStore,
     snapshot: &QsoRecord,
 ) -> Result<QsoRecord, LotwError> {
-    match api.upload_qsos(std::slice::from_ref(snapshot)).await {
-        Ok(_) => patch_upload_result(store, snapshot, &timestamp_now(), true).await?,
-        Err(error) => {
-            patch_upload_result(store, snapshot, &timestamp_now(), false).await?;
-            return Err(error);
+    upload_claimed_qso(api, store, snapshot, None).await
+}
+
+/// Upload the original request for an idempotent create operation.
+///
+/// # Errors
+///
+/// Returns an error when coordination or the provider operation fails.
+pub async fn upload_created_qso(
+    api: &dyn LotwApi,
+    store: &dyn LogbookStore,
+    snapshot: &QsoRecord,
+    operation_id: &str,
+) -> Result<QsoRecord, LotwError> {
+    upload_claimed_qso(api, store, snapshot, Some(operation_id)).await
+}
+
+async fn upload_claimed_qso(
+    api: &dyn LotwApi,
+    store: &dyn LogbookStore,
+    snapshot: &QsoRecord,
+    operation_id: Option<&str>,
+) -> Result<QsoRecord, LotwError> {
+    use crate::storage::UploadCompletion;
+    let _lease = store
+        .try_upload_lease(&snapshot.local_id, CreateSyncProvider::Lotw)
+        .await?
+        .ok_or_else(|| LotwError::Storage(StorageError::backend("LoTW upload is in progress")))?;
+    let Some(claim) = store
+        .begin_upload_claim(&snapshot.local_id, CreateSyncProvider::Lotw, operation_id)
+        .await?
+    else {
+        let blocked = store.list_upload_claims().await?.iter().any(|claim| {
+            claim.provider == CreateSyncProvider::Lotw
+                && claim.attempted_qso.local_id == snapshot.local_id
+        });
+        let current = store.get_qso(&snapshot.local_id).await?.ok_or_else(|| {
+            LotwError::Storage(StorageError::backend("QSO disappeared before LoTW upload"))
+        })?;
+        if !blocked && !crate::storage::upload_is_eligible(&current, CreateSyncProvider::Lotw) {
+            return Ok(current);
+        }
+        return Err(LotwError::Storage(StorageError::backend(
+            "LoTW upload is ineligible or needs reconciliation",
+        )));
+    };
+    match api
+        .upload_qsos(std::slice::from_ref(&claim.attempted_qso))
+        .await
+    {
+        Ok(result) if result.submitted == 1 => {
+            if !store
+                .complete_upload_claim(
+                    &claim,
+                    UploadCompletion::Succeeded { qrz_logid: None },
+                    None,
+                )
+                .await?
+            {
+                return Err(LotwError::Storage(StorageError::backend(
+                    "LoTW result could not be recorded",
+                )));
+            }
+        }
+        outcome => {
+            store
+                .complete_upload_claim(&claim, UploadCompletion::Unknown, None)
+                .await?;
+            return Err(outcome.err().unwrap_or_else(|| {
+                LotwError::Storage(StorageError::backend("LoTW did not confirm the upload"))
+            }));
         }
     }
-
     store.get_qso(&snapshot.local_id).await?.ok_or_else(|| {
         LotwError::Storage(StorageError::backend(format!(
             "QSO '{}' disappeared after LoTW upload.",
@@ -464,42 +613,6 @@ fn lotw_upload_is_pending(qso: &QsoRecord) -> bool {
             | LotwSyncStatus::Modified
             | LotwSyncStatus::Failed
     )
-}
-
-async fn patch_upload_result(
-    store: &dyn LogbookStore,
-    upload_snapshot: &QsoRecord,
-    now: &Timestamp,
-    success: bool,
-) -> Result<(), LotwError> {
-    for _ in 0..3 {
-        let Some(current) = store.get_qso(&upload_snapshot.local_id).await? else {
-            return Ok(());
-        };
-        if current.deleted_at.is_some() {
-            return Ok(());
-        }
-        let mut replacement = current.clone();
-        if success {
-            replacement.lotw_sent = Some(true);
-            replacement.lotw_sent_status = QslStatus::Yes.into();
-            replacement.lotw_sent_date = Some(*now);
-            replacement.lotw_sync_status = if current.updated_at == upload_snapshot.updated_at {
-                LotwSyncStatus::Uploaded.into()
-            } else {
-                LotwSyncStatus::Modified.into()
-            };
-        } else {
-            replacement.lotw_sync_status = LotwSyncStatus::Failed.into();
-        }
-        if store
-            .update_qso_if_unchanged(&current, &replacement)
-            .await?
-        {
-            return Ok(());
-        }
-    }
-    Ok(())
 }
 
 async fn patch_lotw_status(

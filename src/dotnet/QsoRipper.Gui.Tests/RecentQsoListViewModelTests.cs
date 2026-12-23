@@ -9,6 +9,319 @@ namespace QsoRipper.Gui.Tests;
 
 public class RecentQsoListViewModelTests
 {
+    [Theory]
+    [InlineData("")]
+    [InlineData("different-qso")]
+    public async Task InvalidSavedRecordIdentityKeepsGridDraft(string returnedId)
+    {
+        var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var returned = original.Clone();
+        returned.LocalId = returnedId;
+        var engine = new FakeEngineClient { RecentQsos = [original], MergeResult = returned };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var item = Assert.Single(viewModel.VisibleItems);
+        item.BeginEdit();
+        item.Note = "My edit";
+        item.EndEdit();
+
+        await viewModel.SaveEditsCommand.ExecuteAsync(null);
+
+        Assert.True(item.IsDirty);
+        Assert.Equal("qso-1", item.LocalId);
+        Assert.Equal("My edit", item.Note);
+        Assert.NotNull(viewModel.ErrorMessage);
+    }
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("original", "other")]
+    public async Task InvalidRequestedIdentityDoesNotSendUpdate(string originalId, string draftId)
+    {
+        var engine = new FakeEngineClient();
+        var original = new QsoRecord { LocalId = originalId };
+        var draft = new QsoRecord { LocalId = draftId };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => QsoProtectedUpdate.SaveAsync(engine, original, draft, null));
+        Assert.Empty(engine.MergeBases);
+    }
+    [Fact]
+    public async Task SaveUsesOriginalRecordAndAdoptsMergedRecord()
+    {
+        var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var merged = original.Clone();
+        merged.WorkedGrid = "FN31";
+        merged.Notes = "My edit";
+        var engine = new FakeEngineClient { RecentQsos = [original], MergeResult = merged };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var item = Assert.Single(viewModel.VisibleItems);
+        item.BeginEdit();
+        item.Note = "My edit";
+        item.EndEdit();
+
+        await viewModel.SaveEditsCommand.ExecuteAsync(null);
+
+        Assert.Equal(original, Assert.Single(engine.MergeBases));
+        Assert.Equal("My edit", Assert.Single(engine.UpdatedQsos).Notes);
+        Assert.Equal("FN31", item.Grid);
+        Assert.False(item.IsDirty);
+    }
+
+    [Theory]
+    [InlineData(StatusCode.Aborted, "conflict")]
+    [InlineData(StatusCode.Unimplemented, "does not support")]
+    public async Task FailedProtectedSaveRetainsDraftWithoutLegacyFallback(StatusCode status, string errorText)
+    {
+        var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var engine = new FakeEngineClient { RecentQsos = [original], MergeException = new RpcException(new Status(status, "failure")) };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var item = Assert.Single(viewModel.VisibleItems);
+        item.BeginEdit();
+        item.Note = "My edit";
+        item.EndEdit();
+
+        await viewModel.SaveEditsCommand.ExecuteAsync(null);
+
+        Assert.True(item.IsDirty);
+        Assert.Equal("My edit", item.Note);
+        Assert.Contains(errorText, viewModel.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, engine.LegacyUpdateCalls);
+    }
+
+    [Fact]
+    public async Task InputEnteredDuringProtectedSaveIsNotDiscarded()
+    {
+        var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var engine = new FakeEngineClient { RecentQsos = [original], PendingMerge = new TaskCompletionSource<MergeQsoUpdateResponse>() };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var item = Assert.Single(viewModel.VisibleItems);
+        item.BeginEdit();
+        item.Note = "First edit";
+        item.EndEdit();
+        var save = viewModel.SaveEditsCommand.ExecuteAsync(null);
+        var submitted = Assert.Single(engine.UpdatedQsos);
+        item.BeginEdit();
+        item.Note = "Later edit";
+        item.EndEdit();
+        engine.PendingMerge.SetResult(new MergeQsoUpdateResponse { Qso = submitted.Clone() });
+
+        await save;
+
+        Assert.Equal("Later edit", item.Note);
+        Assert.True(item.IsDirty);
+    }
+
+    [Fact]
+    public async Task InlineConflictPresentsChoiceAndUsesProtectedResolution()
+    {
+        var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var current = original.Clone();
+        current.Notes = "Remote";
+        var group = new QsoMergeConflictGroup { FieldPaths = { "notes" } };
+        var conflict = new QsoMergeConflict { CurrentQso = current, Groups = { group } };
+        var engine = new FakeEngineClient { RecentQsos = [original], Conflict = conflict };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var item = Assert.Single(viewModel.VisibleItems);
+        item.BeginEdit();
+        item.Note = "Local";
+        item.EndEdit();
+        viewModel.ConflictPresenter = (seenBase, seenDraft, seenConflict) =>
+        {
+            Assert.Equal(original, seenBase);
+            Assert.Equal("Local", seenDraft.Notes);
+            Assert.Equal(current, seenConflict.CurrentQso);
+            return Task.FromResult<QsoConflictResolutionResult?>(new QsoConflictResolutionResult(
+                current.Clone(), [new QsoMergeResolution { Group = group.Clone(), Choice = QsoMergeChoice.Draft }]));
+        };
+
+        await viewModel.SaveEditsCommand.ExecuteAsync(null);
+
+        Assert.Equal(original, engine.LastResolveBase);
+        Assert.Equal("Local", engine.LastResolveDraft?.Notes);
+        Assert.Equal(current, engine.LastResolveCurrent);
+        Assert.Equal(QsoMergeChoice.Draft, Assert.Single(engine.LastResolutions).Choice);
+        Assert.Equal(0, engine.LegacyUpdateCalls);
+    }
+
+    [Fact]
+    public async Task RefreshKeepsUnsavedEditAndAddsNewQso()
+    {
+        var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var engine = new FakeEngineClient { RecentQsos = [original] };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var edited = Assert.Single(viewModel.VisibleItems);
+        edited.BeginEdit();
+        edited.Note = "Unsaved";
+        edited.EndEdit();
+        engine.RecentQsos = [original, CreateQso("qso-2", "K1NEW", Band._20M, Mode.Cw, 14_025_000, "CN87", "New")];
+
+        Assert.True(viewModel.RefreshCommand.CanExecute(null));
+        await viewModel.RefreshCommand.ExecuteAsync(null);
+
+        Assert.Equal(2, viewModel.VisibleItems.Count);
+        Assert.Same(edited, viewModel.VisibleItems.Single(item => item.LocalId == "qso-1"));
+        Assert.Equal("Unsaved", edited.Note);
+        Assert.True(edited.IsDirty);
+        Assert.Equal(1, viewModel.PendingEditCount);
+    }
+
+    [Fact]
+    public async Task RefreshKeepsUnsavedRowMissingFromServer()
+    {
+        var engine = new FakeEngineClient { RecentQsos = [CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original")] };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var edited = Assert.Single(viewModel.VisibleItems);
+        edited.BeginEdit();
+        edited.Note = "Unsaved";
+        edited.EndEdit();
+        engine.RecentQsos = [];
+
+        await viewModel.RefreshAsync();
+
+        Assert.Same(edited, Assert.Single(viewModel.VisibleItems));
+        Assert.Equal("Unsaved", edited.Note);
+        Assert.True(viewModel.HasPendingEdits);
+    }
+
+    [Fact]
+    public async Task RefreshDoesNotReplaceAnActiveGridEditor()
+    {
+        var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var engine = new FakeEngineClient { RecentQsos = [original] };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var view = viewModel.View;
+        var edited = Assert.Single(viewModel.VisibleItems);
+        view.EditItem(edited);
+        engine.RecentQsos = [original, CreateQso("qso-2", "K1NEW", Band._20M, Mode.Cw, 14_025_000, "CN87", "New")];
+
+        await viewModel.RefreshAsync();
+
+        Assert.Same(view, viewModel.View);
+        Assert.True(view.IsEditingItem);
+        Assert.Same(edited, Assert.Single(viewModel.VisibleItems));
+    }
+
+    [Fact]
+    public async Task DeferredRefreshRunsAfterGridEditEnds()
+    {
+        var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var engine = new FakeEngineClient { RecentQsos = [original] };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var edited = Assert.Single(viewModel.VisibleItems);
+        viewModel.View.EditItem(edited);
+        engine.RecentQsos = [original, CreateQso("qso-2", "K1NEW", Band._20M, Mode.Cw, 14_025_000, "CN87", "New")];
+        await viewModel.RefreshAsync();
+
+        viewModel.View.CommitEdit();
+        await WaitForConditionAsync(() => viewModel.VisibleItemCount == 2);
+
+        Assert.Equal(2, viewModel.VisibleItems.Count);
+    }
+
+    private static async Task WaitForConditionAsync(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        while (!condition())
+        {
+            await Task.Delay(10, timeout.Token);
+        }
+    }
+
+    [Fact]
+    public async Task RefreshKeepsEditStartedWhileRequestIsPending()
+    {
+        var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var engine = new FakeEngineClient { RecentQsos = [original] };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var edited = Assert.Single(viewModel.VisibleItems);
+        engine.PendingList = new TaskCompletionSource<IReadOnlyList<QsoRecord>>();
+        var refresh = viewModel.RefreshAsync();
+        edited.BeginEdit();
+        edited.Note = "Unsaved";
+        edited.EndEdit();
+        engine.PendingList.SetResult([original, CreateQso("qso-2", "K1NEW", Band._20M, Mode.Cw, 14_025_000, "CN87", "New")]);
+
+        await refresh;
+
+        Assert.Same(edited, viewModel.VisibleItems.Single(item => item.LocalId == "qso-1"));
+        Assert.Equal("Unsaved", edited.Note);
+        Assert.True(viewModel.HasPendingEdits);
+        Assert.Equal(2, viewModel.VisibleItems.Count);
+    }
+
+    [Fact]
+    public async Task RefreshCompletingDuringGridEditDefersUntilCommit()
+    {
+        var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var engine = new FakeEngineClient { RecentQsos = [original] };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        var view = viewModel.View;
+        var edited = Assert.Single(viewModel.VisibleItems);
+        engine.PendingList = new TaskCompletionSource<IReadOnlyList<QsoRecord>>();
+        var refresh = viewModel.RefreshAsync();
+        view.EditItem(edited);
+        edited.Note = "Unsaved";
+        engine.PendingList.SetResult([original, CreateQso("qso-2", "K1NEW", Band._20M, Mode.Cw, 14_025_000, "CN87", "New")]);
+
+        await refresh;
+        Assert.Same(view, viewModel.View);
+        Assert.True(view.IsEditingItem);
+        view.CommitEdit();
+        await WaitForConditionAsync(() => viewModel.VisibleItemCount == 2);
+
+        Assert.Same(edited, viewModel.VisibleItems.Single(item => item.LocalId == "qso-1"));
+        Assert.Equal("Unsaved", edited.Note);
+        Assert.True(viewModel.HasPendingEdits);
+    }
+
+    [Fact]
+    public async Task OlderRefreshCannotReplaceANewerResult()
+    {
+        var engine = new FakeEngineClient();
+        var viewModel = new RecentQsoListViewModel(engine);
+        var first = new TaskCompletionSource<IReadOnlyList<QsoRecord>>();
+        var second = new TaskCompletionSource<IReadOnlyList<QsoRecord>>();
+        engine.PendingList = first;
+        var oldRefresh = viewModel.RefreshAsync();
+        engine.PendingList = second;
+        var newRefresh = viewModel.RefreshAsync();
+        second.SetResult([CreateQso("new", "K1NEW", Band._20M, Mode.Cw, 14_025_000, "CN87", "New")]);
+        await newRefresh;
+        first.SetResult([CreateQso("old", "K1OLD", Band._20M, Mode.Cw, 14_025_000, "CN87", "Old")]);
+
+        await oldRefresh;
+
+        Assert.Equal("new", Assert.Single(viewModel.VisibleItems).LocalId);
+    }
+
+    [Fact]
+    public async Task RefreshKeepsSelectionChangedWhileRequestIsPending()
+    {
+        var first = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "First");
+        var second = CreateQso("qso-2", "K1NEW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Second");
+        var engine = new FakeEngineClient { RecentQsos = [first, second] };
+        var viewModel = new RecentQsoListViewModel(engine);
+        await viewModel.RefreshAsync();
+        viewModel.SelectedQso = viewModel.VisibleItems.Single(item => item.LocalId == "qso-1");
+        engine.PendingList = new TaskCompletionSource<IReadOnlyList<QsoRecord>>();
+        var refresh = viewModel.RefreshAsync();
+        viewModel.SelectedQso = viewModel.VisibleItems.Single(item => item.LocalId == "qso-2");
+        engine.PendingList.SetResult([first, second]);
+
+        await refresh;
+
+        Assert.Equal("qso-2", viewModel.SelectedQso?.LocalId);
+    }
+
     [Fact]
     public async Task SortingDuringGridEditPreservesPendingChanges()
     {
@@ -243,7 +556,7 @@ public class RecentQsoListViewModelTests
         viewModel.SelectedQso.EndEdit();
 
         Assert.Equal(1, viewModel.PendingEditCount);
-        Assert.False(viewModel.RefreshCommand.CanExecute(null));
+        Assert.True(viewModel.RefreshCommand.CanExecute(null));
 
         engine.RecentQsos = [updated];
         await viewModel.SaveEditsCommand.ExecuteAsync(null);
@@ -489,8 +802,55 @@ public class RecentQsoListViewModelTests
         public RpcException? RefreshException { get; set; }
 
         public List<QsoRecord> UpdatedQsos { get; } = [];
+        public int LegacyUpdateCalls { get; private set; }
+
+        public List<QsoRecord> MergeBases { get; } = [];
+        public QsoRecord? MergeResult { get; init; }
+        public RpcException? MergeException { get; init; }
+        public TaskCompletionSource<MergeQsoUpdateResponse>? PendingMerge { get; init; }
+        public QsoMergeConflict? Conflict { get; init; }
+        public QsoRecord? LastResolveBase { get; private set; }
+        public QsoRecord? LastResolveDraft { get; private set; }
+        public QsoRecord? LastResolveCurrent { get; private set; }
+        public List<QsoMergeResolution> LastResolutions { get; } = [];
+
+        public Task<MergeQsoUpdateResponse> MergeQsoUpdateAsync(QsoRecord baseQso, QsoRecord qso, bool syncToQrz = false, CancellationToken ct = default)
+        {
+            MergeBases.Add(baseQso.Clone());
+            UpdatedQsos.Add(qso.Clone());
+            if (MergeException is not null)
+            {
+                throw MergeException;
+            }
+            if (PendingMerge is not null)
+            {
+                return PendingMerge.Task;
+            }
+            if (Conflict is not null)
+            {
+                return Task.FromResult(new MergeQsoUpdateResponse { Conflict = Conflict.Clone() });
+            }
+            var stored = (MergeResult ?? qso).Clone();
+            if (MergeResult is not null)
+            {
+                RecentQsos = [stored];
+            }
+            return Task.FromResult(new MergeQsoUpdateResponse { Qso = stored });
+        }
+
+        public Task<MergeQsoUpdateResponse> ResolveQsoUpdateAsync(QsoRecord baseQso, QsoRecord qso, QsoRecord currentQso, IReadOnlyList<QsoMergeResolution> resolutions, bool syncToQrz = false, CancellationToken ct = default)
+        {
+            LastResolveBase = baseQso.Clone();
+            LastResolveDraft = qso.Clone();
+            LastResolveCurrent = currentQso.Clone();
+            LastResolutions.AddRange(resolutions.Select(static resolution => resolution.Clone()));
+            RecentQsos = [qso.Clone()];
+            return Task.FromResult(new MergeQsoUpdateResponse { Qso = qso.Clone() });
+        }
 
         public int ListQsosCallCount { get; private set; }
+
+        public TaskCompletionSource<IReadOnlyList<QsoRecord>>? PendingList { get; set; }
 
         public Task<GetSetupWizardStateResponse> GetWizardStateAsync(CancellationToken ct = default) =>
             throw new NotImplementedException();
@@ -518,11 +878,12 @@ public class RecentQsoListViewModelTests
                 throw RefreshException;
             }
 
-            return Task.FromResult(RecentQsos);
+            return PendingList?.Task ?? Task.FromResult(RecentQsos);
         }
 
         public Task<UpdateQsoResponse> UpdateQsoAsync(QsoRecord qso, bool syncToQrz = false, CancellationToken ct = default)
         {
+            LegacyUpdateCalls++;
             UpdatedQsos.Add(qso.Clone());
             return Task.FromResult(new UpdateQsoResponse { Success = true });
         }

@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+// The service that received an upload attempt.
+enum RemoteUploadProvider {
+  REMOTE_UPLOAD_PROVIDER_UNSPECIFIED = 0;
+  REMOTE_UPLOAD_PROVIDER_QRZ = 1;
+  REMOTE_UPLOAD_PROVIDER_LOTW = 2;
+}

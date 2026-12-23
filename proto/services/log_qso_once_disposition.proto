@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+enum LogQsoOnceDisposition {
+  LOG_QSO_ONCE_DISPOSITION_UNSPECIFIED = 0;
+  LOG_QSO_ONCE_DISPOSITION_INSERTED = 1;
+  LOG_QSO_ONCE_DISPOSITION_REPLAYED = 2;
+  // The engine permanently rejected this operation without saving a QSO.
+  LOG_QSO_ONCE_DISPOSITION_REJECTED = 3;
+}

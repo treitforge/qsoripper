@@ -12,11 +12,13 @@
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$EnforceOffline
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($EnforceOffline) { & (Join-Path $PSScriptRoot 'OfflineContainerEntry.ps1') -VerifyOnly }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $startScript = Join-Path $repoRoot 'start-qsoripper.ps1'
@@ -24,6 +26,8 @@ $stopScript = Join-Path $repoRoot 'stop-qsoripper.ps1'
 $dotnetRoot = Join-Path (Join-Path $repoRoot 'src') 'dotnet'
 $cliRoot = Join-Path $dotnetRoot 'QsoRipper.Cli'
 $cliProject = Join-Path $cliRoot 'QsoRipper.Cli.csproj'
+$guiTestProject = Join-Path $dotnetRoot 'QsoRipper.Gui.Tests/QsoRipper.Gui.Tests.csproj'
+$guiTestDll = Join-Path $dotnetRoot 'QsoRipper.Gui.Tests/bin/Release/net10.0/QsoRipper.Gui.Tests.dll'
 $cliDll = Join-Path (Join-Path (Join-Path $cliRoot 'bin') 'Release') 'net10.0'
 $cliDll = Join-Path $cliDll 'QsoRipper.Cli.dll'
 
@@ -35,6 +39,7 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
 $runId = [Guid]::NewGuid().ToString('N')
 $runDirectory = Join-Path ([IO.Path]::GetFullPath($OutputDirectory)) $runId
 $null = New-Item -ItemType Directory -Path $runDirectory -Force
+$null = New-Item -ItemType File -Path (Join-Path $runDirectory '.merge-conformance-fixture')
 $engineRuntimeDirectory = Join-Path $runDirectory 'engine'
 $engineStatePath = Join-Path $engineRuntimeDirectory 'qsoripper-engine.json'
 $null = New-Item -ItemType Directory -Path $engineRuntimeDirectory
@@ -102,6 +107,52 @@ function Invoke-Cli {
         ExitCode = $process.ExitCode
         StdOut = $stdout
         StdErr = $stderr
+    }
+}
+
+function Assert-ProtectedMergeConformance {
+    param(
+        [string]$ConfigPath,
+        [string]$Storage,
+        [ValidateSet('merge', 'once', 'reconciliation')][string]$TestKind = 'merge',
+        [string]$Phase = '',
+        [string]$StatePath = ''
+    )
+
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = 'dotnet'
+    $startInfo.WorkingDirectory = $repoRoot
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.UseShellExecute = $false
+    $testFilter = switch ($TestKind) {
+        'once' { 'FullyQualifiedName~IsolatedIdempotencyConformanceTests' }
+        'reconciliation' { 'FullyQualifiedName~IsolatedReconciliationConformanceTests' }
+        default { 'FullyQualifiedName~IsolatedMergeConformanceTests' }
+    }
+    foreach ($argument in @('vstest', $guiTestDll, "--TestCaseFilter:$testFilter")) {
+        $startInfo.ArgumentList.Add($argument)
+    }
+    foreach ($name in @($startInfo.Environment.Keys | Where-Object { $_ -like 'QSORIPPER_*' })) {
+        $null = $startInfo.Environment.Remove($name)
+    }
+    $startInfo.Environment['QSORIPPER_MERGE_TEST_ENDPOINT'] = $script:engineEndpoint
+    $startInfo.Environment['QSORIPPER_MERGE_TEST_ROOT'] = $runDirectory
+    $startInfo.Environment['QSORIPPER_MERGE_TEST_CONFIG'] = $ConfigPath
+    $startInfo.Environment['QSORIPPER_MERGE_TEST_STORAGE'] = $Storage
+    if (-not [string]::IsNullOrEmpty($Phase)) {
+        $startInfo.Environment['QSORIPPER_ONCE_TEST_PHASE'] = $Phase
+        $startInfo.Environment['QSORIPPER_ONCE_TEST_STATE'] = $StatePath
+    }
+    $process = [Diagnostics.Process]::Start($startInfo)
+    if ($null -eq $process) { throw 'Failed to start merge conformance test.' }
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    $process.WaitForExit()
+    $stdout = $stdoutTask.GetAwaiter().GetResult()
+    $stderr = $stderrTask.GetAwaiter().GetResult()
+    if ($process.ExitCode -ne 0 -or $stdout -notmatch 'Passed!\s+-\s+Failed:\s+0,\s+Passed:\s+1,\s+Skipped:\s+0') {
+        throw "$TestKind conformance failed or did not run.`nSTDOUT:`n$stdout`nSTDERR:`n$stderr"
     }
 }
 
@@ -579,6 +630,11 @@ function Invoke-ConformanceScenario {
         throw "$EngineProfile expected exactly one active QSO after ADIF import but saw $($listAfterImportJson.Count)."
     }
 
+    Write-Step "Checking protected merge against $EngineProfile ($Storage)"
+    Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage
+    Write-Step "Checking idempotent saves against $EngineProfile ($Storage)"
+    Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'once'
+
     return [pscustomobject]@{
         EngineProfile = $EngineProfile
         Storage = $Storage
@@ -616,6 +672,11 @@ function Assert-SharedSetupRoundTrip {
     $null = Start-TestEngine -EngineProfile $FirstEngineProfile -ConfigPath $configPath -Storage 'sqlite' -SqlitePath $persistencePath
     $seedSetup = Invoke-Cli -Arguments @('--engine', $FirstEngineProfile, 'setup', '--from-env') -Environment $environment
     Assert-CommandSucceeded -Result $seedSetup -Description "$FirstEngineProfile setup round-trip seed"
+    $operationState = Join-Path $scenarioDirectory 'idempotent-operation.pb'
+    Write-Step "Seeding idempotent save with $FirstEngineProfile"
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'once' -Phase 'seed' -StatePath $operationState
+    Write-Step "Seeding upload reconciliation and portable grid with $FirstEngineProfile"
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'reconciliation' -Phase 'seed' -StatePath $operationState
     Stop-TestEngine
 
     Write-Step "Verifying shared setup on $SecondEngineProfile"
@@ -650,6 +711,11 @@ function Assert-SharedSetupRoundTrip {
     if ([System.IO.Path]::GetFullPath($runtimeJson.persistenceLocation) -ne [System.IO.Path]::GetFullPath($persistencePath)) {
         throw "$ScenarioId did not preserve the shared persistence path when switching from $FirstEngineProfile to $SecondEngineProfile."
     }
+
+    Write-Step "Replaying idempotent save with $SecondEngineProfile"
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'once' -Phase 'replay' -StatePath $operationState
+    Write-Step "Checking upload reconciliation and portable grid with $SecondEngineProfile"
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'reconciliation' -Phase 'replay' -StatePath $operationState
 
     Stop-TestEngine
 }
@@ -708,6 +774,11 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to build QsoRipper CLI."
         }
+    }
+    if (-not $SkipBuild -or -not (Test-Path -LiteralPath $guiTestDll)) {
+        Write-Step 'Building protected merge conformance test (Release)'
+        dotnet build $guiTestProject -c Release
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to build protected merge conformance test.' }
     }
 
     $scenarioResults = @{}

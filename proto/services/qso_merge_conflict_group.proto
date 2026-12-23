@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+// A group of fields that must be resolved together.
+message QsoMergeConflictGroup {
+  // Paths in QsoRecord for the conflicting fields.
+  repeated string field_paths = 1;
+  // Exact extra_fields keys when the conflict affects individual map entries.
+  repeated string extra_field_keys = 2;
+}

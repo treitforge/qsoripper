@@ -298,10 +298,14 @@ fn is_auth_error(reason: &str) -> bool {
 /// for delete operations to keep the queued-remote-delete loop idempotent.
 fn is_not_found_error(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
-    lower.contains("not found")
-        || lower.contains("no such")
-        || lower.contains("does not exist")
-        || lower.contains("no record")
+    !lower.contains("logbook not found")
+        && !lower.contains("logbook does not exist")
+        && !lower.contains("no such logbook")
+        && (lower.contains("record") || lower.contains("qso") || lower.contains("logid"))
+        && (lower.contains("not found")
+            || lower.contains("no such")
+            || lower.contains("does not exist")
+            || lower.contains("no record"))
 }
 
 fn find_adif_marker_index(body: &str) -> Option<usize> {
@@ -743,9 +747,9 @@ impl QrzLogbookClient {
         qso: &QsoRecord,
         book_owner: Option<&str>,
     ) -> Result<QrzUploadResult, QrzLogbookError> {
-        if logid.is_empty() {
+        if !crate::storage::is_valid_qrz_logid(logid) {
             return Err(QrzLogbookError::ParseError(
-                "replace_qso called with empty logid".to_string(),
+                "replace_qso called with invalid logid".to_string(),
             ));
         }
         let adif_record = qso_to_qrz_adif(qso, book_owner);
@@ -787,10 +791,62 @@ impl QrzLogbookClient {
     /// got far enough to delete but not far enough to clear local flags), the
     /// next sync just clears the local pending flag instead of looping forever.
     pub async fn delete_qso(&self, logid: &str) -> Result<(), QrzLogbookError> {
+        if !crate::storage::is_valid_qrz_logid(logid) {
+            return Err(QrzLogbookError::ParseError(
+                "delete_qso called with invalid logid".into(),
+            ));
+        }
         let body = self
             .post_form(&[("ACTION", "DELETE"), ("LOGIDS", logid)])
             .await?;
         let map = parse_kv_response(&body);
+        if map.get("RESULT").is_some_and(|result| result == "PARTIAL")
+            && map.get("COUNT").is_some_and(|count| count == "0")
+            && map.get("LOGIDS").is_some_and(|ids| {
+                crate::storage::normalize_qrz_logid(ids)
+                    == crate::storage::normalize_qrz_logid(logid)
+            })
+        {
+            return Ok(());
+        }
+        let is_ok = map.get("RESULT").is_some_and(|result| result == "OK");
+        let has_ids = map.get("LOGIDS").is_some_and(|ids| !ids.trim().is_empty());
+        if map.get("RESULT").is_some_and(|result| result == "REPLACE")
+            || (is_ok
+                && (has_ids
+                    || map
+                        .get("COUNT")
+                        .is_some_and(|count| count != "0" && count != "1")))
+        {
+            return Err(QrzLogbookError::ParseError(
+                "QRZ deletion outcome could not be confirmed".into(),
+            ));
+        }
+        if (map.get("RESULT").is_some_and(|result| result == "FAIL")
+            && map
+                .get("REASON")
+                .is_none_or(|reason| reason.trim().is_empty()))
+            || (is_ok && map.get("COUNT").is_some_and(|count| count == "0"))
+        {
+            self.test_connection().await?;
+            let option = format!("LOGIDS:{logid},TYPE:LOGIDS,MAX:1");
+            let response = self
+                .post_form(&[("ACTION", "FETCH"), ("OPTION", &option)])
+                .await?;
+            let fetched = parse_kv_response(&response);
+            if fetched.get("RESULT").is_some_and(|result| result == "OK")
+                && fetched.get("COUNT").is_some_and(|count| count == "0")
+                && find_adif_marker_index(&response).is_none()
+                && fetched
+                    .get("LOGIDS")
+                    .is_none_or(|ids| ids.trim().is_empty())
+            {
+                return Ok(());
+            }
+            return Err(QrzLogbookError::ParseError(
+                "QRZ deletion outcome could not be confirmed".into(),
+            ));
+        }
         match check_result(map) {
             Ok(_) => Ok(()),
             Err(QrzLogbookError::ApiError(reason)) if is_not_found_error(&reason) => Ok(()),
@@ -1755,14 +1811,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replace_qso_rejects_empty_logid() {
+    async fn replace_qso_rejects_invalid_logid_before_network() {
         let client =
             QrzLogbookClient::new(test_config("http://127.0.0.1:1".to_string())).expect("client");
-        let err = client
-            .replace_qso("", &QsoRecord::default(), None)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, QrzLogbookError::ParseError(_)));
+        for logid in [
+            String::new(),
+            " ".into(),
+            "1,REPLACE".into(),
+            "1:2".into(),
+            "é".into(),
+            "x".repeat(257),
+        ] {
+            let err = client
+                .replace_qso(&logid, &QsoRecord::default(), None)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, QrzLogbookError::ParseError(_)));
+        }
     }
 
     #[tokio::test]
@@ -1791,6 +1856,94 @@ mod tests {
             .delete_qso("000000")
             .await
             .expect("not-found is success");
+    }
+
+    #[tokio::test]
+    async fn delete_qso_only_accepts_confirmed_single_missing_id() {
+        for (body, success) in [
+            ("RESULT=PARTIAL&COUNT=0&LOGIDS=123", true),
+            ("RESULT=PARTIAL&COUNT=0&LOGIDS=000123", true),
+            ("RESULT=PARTIAL&COUNT=0&LOGIDS=456", false),
+            ("RESULT=PARTIAL&COUNT=1&LOGIDS=123", false),
+            ("RESULT=PARTIAL&LOGIDS=123", false),
+        ] {
+            let (base_url, _) = spawn_logbook_server(&[("text/plain", body)]).await;
+            let client = QrzLogbookClient::new(test_config(base_url)).expect("client");
+            assert_eq!(client.delete_qso("123").await.is_ok(), success);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_qso_requires_authenticated_proof_after_ambiguous_failure() {
+        for (fetch, succeeds) in [
+            ("RESULT=OK&COUNT=0", true),
+            ("RESULT=OK&COUNT=0&ADIF=<CALL:3>ABC<EOR>", false),
+            ("RESULT=FAIL&COUNT=0", false),
+            ("RESULT=OK&COUNT=1&LOGIDS=123", false),
+            ("RESULT=OK", false),
+        ] {
+            let (base_url, requests) = spawn_logbook_server(&[
+                ("text/plain", "RESULT=FAIL"),
+                ("text/plain", "RESULT=OK"),
+                ("text/plain", fetch),
+            ])
+            .await;
+            let client = QrzLogbookClient::new(test_config(base_url)).expect("client");
+            assert_eq!(client.delete_qso("123").await.is_ok(), succeeds);
+            let requests = requests.lock().expect("requests");
+            assert_eq!(requests.len(), 3);
+            assert!(requests[1].contains("ACTION=STATUS"));
+            assert!(requests[2].contains("ACTION=FETCH"));
+            assert!(requests[2].contains("LOGIDS%3A123%2CTYPE%3ALOGIDS%2CMAX%3A1"));
+        }
+        let (base_url, _) =
+            spawn_logbook_server(&[("text/plain", "RESULT=FAIL&REASON=logbook not found")]).await;
+        let client = QrzLogbookClient::new(test_config(base_url)).expect("client");
+        assert!(client.delete_qso("123").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn delete_qso_rejects_ambiguous_success_and_logbook_errors() {
+        for body in [
+            "RESULT=REPLACE",
+            "RESULT=OK&COUNT=2",
+            "RESULT=OK&COUNT=1&LOGIDS=123",
+            "RESULT=FAIL&REASON=record logbook not found",
+        ] {
+            let (base_url, _) = spawn_logbook_server(&[("text/plain", body)]).await;
+            let client = QrzLogbookClient::new(test_config(base_url)).expect("client");
+            assert!(client.delete_qso("123").await.is_err());
+        }
+        let (base_url, _) = spawn_logbook_server(&[
+            ("text/plain", "RESULT=OK&COUNT=0"),
+            ("text/plain", "RESULT=OK"),
+            ("text/plain", "RESULT=OK&COUNT=0"),
+        ])
+        .await;
+        let client = QrzLogbookClient::new(test_config(base_url)).expect("client");
+        assert!(client.delete_qso("123").await.is_ok());
+        let (base_url, _) = spawn_logbook_server(&[("text/plain", "RESULT=OK&COUNT=1")]).await;
+        let client = QrzLogbookClient::new(test_config(base_url)).expect("client");
+        assert!(client.delete_qso("123").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn delete_qso_rejects_invalid_ids_before_network() {
+        let client =
+            QrzLogbookClient::new(test_config("http://127.0.0.1:1".to_string())).expect("client");
+        for logid in [
+            String::new(),
+            " ".into(),
+            "1,2".into(),
+            "1:2".into(),
+            "é".into(),
+            "x".repeat(257),
+        ] {
+            assert!(matches!(
+                client.delete_qso(&logid).await,
+                Err(QrzLogbookError::ParseError(_))
+            ));
+        }
     }
 
     #[tokio::test]

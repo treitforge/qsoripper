@@ -509,8 +509,10 @@ pub(crate) struct LogForm {
     pub(crate) created_at: String,
     /// Engine updated timestamp display.
     pub(crate) updated_at: String,
-    /// Extra ADIF fields as `KEY=value` lines.
+    /// A short summary shown in the metadata tab.
     pub(crate) extra_fields: String,
+    /// Structured extra fields, kept separately from their display text.
+    pub(crate) extra_field_rows: Option<Vec<crate::extra_fields::ExtraFieldRow>>,
 }
 
 impl Default for LogForm {
@@ -608,7 +610,8 @@ impl LogForm {
             sync_status: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            extra_fields: String::new(),
+            extra_fields: "0 field(s) - Enter to edit".into(),
+            extra_field_rows: Some(Vec::new()),
         };
         form.on_band_change();
         form.on_mode_change();

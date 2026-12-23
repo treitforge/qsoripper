@@ -38,8 +38,8 @@ public sealed class SqliteStorageBuilder
         string connectionString;
         if (_path is null)
         {
-            // In-memory database: use a shared cache so the connection stays alive.
-            connectionString = "Data Source=InMemoryStorage;Mode=Memory;Cache=Shared";
+            // Separate builds must not share data, including when tests run in parallel.
+            connectionString = $"Data Source=InMemoryStorage-{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
         }
         else
         {

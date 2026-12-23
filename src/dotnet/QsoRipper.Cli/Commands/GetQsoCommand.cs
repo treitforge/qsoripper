@@ -8,7 +8,7 @@ namespace QsoRipper.Cli.Commands;
 
 internal static class GetQsoCommand
 {
-    public static async Task<int> RunAsync(GrpcChannel channel, string localId, bool jsonOutput = false)
+    public static async Task<int> RunAsync(GrpcChannel channel, string localId, bool jsonOutput = false, bool editSnapshot = false)
     {
         var client = new LogbookService.LogbookServiceClient(channel);
         var response = await client.GetQsoAsync(new GetQsoRequest { LocalId = localId });
@@ -17,6 +17,21 @@ internal static class GetQsoCommand
         {
             Console.Error.WriteLine($"QSO not found: {localId}");
             return 1;
+        }
+
+        if (editSnapshot)
+        {
+            try
+            {
+                using var stdout = Console.OpenStandardOutput();
+                await StructuredQsoInput.WriteSnapshotAsync(stdout, qso);
+                return 0;
+            }
+            catch (FormatException ex)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 1;
+            }
         }
 
         if (jsonOutput)

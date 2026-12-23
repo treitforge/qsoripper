@@ -129,6 +129,22 @@ public sealed class QrzLogbookClientTests
 
     // -- UpdateQso (REPLACE) -------------------------------------------------
 
+    [Theory]
+    [InlineData("123,REPLACE")]
+    [InlineData("123:OPTION")]
+    [InlineData("12\n34")]
+    [InlineData("é")]
+    public async Task Update_rejects_invalid_logid_before_network_access(string logid)
+    {
+        var (client, handler) = CreateClient("RESULT=REPLACE&LOGID=42");
+        using (client)
+        {
+            var qso = new QsoRipper.Domain.QsoRecord { LocalId = "id", QrzLogid = logid };
+            await Assert.ThrowsAsync<QrzLogbookException>(() => client.UpdateQsoAsync(qso));
+        }
+        Assert.Null(handler.CapturedBody);
+    }
+
     [Fact]
     public async Task Update_sends_action_insert_with_option_replace_logid()
     {
@@ -312,6 +328,120 @@ public sealed class QrzLogbookClientTests
     }
 
     [Fact]
+    public async Task Delete_partial_response_confirms_single_missing_logid()
+    {
+        var (client, _) = CreateClient("RESULT=PARTIAL&COUNT=0&LOGIDS=123456");
+        using (client)
+        {
+            await client.DeleteQsoAsync("123456");
+        }
+    }
+
+    [Fact]
+    public async Task Delete_partial_response_accepts_equivalent_numeric_logid()
+    {
+        var (client, _) = CreateClient("RESULT=PARTIAL&COUNT=0&LOGIDS=123456");
+        using (client)
+        {
+            await client.DeleteQsoAsync("000123456");
+        }
+    }
+
+    [Theory]
+    [InlineData("RESULT=REPLACE")]
+    [InlineData("RESULT=OK&COUNT=2")]
+    [InlineData("RESULT=OK&COUNT=1&LOGIDS=123456")]
+    public async Task Delete_contradictory_response_does_not_confirm_success(string body)
+    {
+        var (client, _) = CreateClient(body);
+        using (client)
+        {
+            await Assert.ThrowsAsync<QrzLogbookException>(() => client.DeleteQsoAsync("123456"));
+        }
+    }
+
+    [Fact]
+    public async Task Delete_fail_without_reason_requires_targeted_fetch_confirmation()
+    {
+        var (client, handler) = CreateClient("RESULT=FAIL&COUNT=0");
+        handler.Responses.Enqueue("RESULT=OK&CALLSIGN=K7TEST&COUNT=1");
+        handler.Responses.Enqueue("RESULT=OK&COUNT=0&LOGIDS=");
+        using (client)
+        {
+            await client.DeleteQsoAsync("123456");
+        }
+        Assert.Equal(3, handler.CapturedBodies.Count);
+        Assert.Contains("ACTION=STATUS", handler.CapturedBodies[1]);
+        Assert.Contains("ACTION=FETCH", handler.CapturedBodies[2]);
+        Assert.Contains("LOGIDS%3A123456", handler.CapturedBodies[2]);
+    }
+
+    [Theory]
+    [InlineData("RESULT=FAIL&COUNT=0")]
+    [InlineData("RESULT=OK&COUNT=1&LOGIDS=123456")]
+    [InlineData("RESULT=OK&COUNT=0&LOGIDS=123456")]
+    [InlineData("RESULT=OK&COUNT=0&ADIF=<CALL:4>W1AW<EOR>")]
+    [InlineData("RESULT=OK")]
+    public async Task Delete_fail_with_ambiguous_fetch_remains_unknown(string fetchResponse)
+    {
+        var (client, handler) = CreateClient("RESULT=FAIL&COUNT=0");
+        handler.Responses.Enqueue("RESULT=OK&CALLSIGN=K7TEST&COUNT=1");
+        handler.Responses.Enqueue(fetchResponse);
+        using (client)
+        {
+            await Assert.ThrowsAsync<QrzLogbookException>(() => client.DeleteQsoAsync("123456"));
+        }
+    }
+
+    [Fact]
+    public async Task Delete_fail_with_failed_status_remains_unknown_without_fetch()
+    {
+        var (client, handler) = CreateClient("RESULT=FAIL&COUNT=0");
+        handler.Responses.Enqueue("RESULT=FAIL&REASON=invalid api key");
+        using (client)
+        {
+            await Assert.ThrowsAsync<QrzLogbookAuthException>(() => client.DeleteQsoAsync("123456"));
+        }
+        Assert.Equal(2, handler.CapturedBodies.Count);
+    }
+
+    [Fact]
+    public async Task Delete_http_404_does_not_confirm_absence()
+    {
+        var (client, handler) = CreateClient("not found");
+        handler.ResponseStatusCode = HttpStatusCode.NotFound;
+        using (client)
+        {
+            await Assert.ThrowsAsync<QrzLogbookException>(() => client.DeleteQsoAsync("123456"));
+        }
+    }
+
+    [Theory]
+    [InlineData("RESULT=FAIL&REASON=logbook not found")]
+    [InlineData("RESULT=FAIL&REASON=logbook not found for record")]
+    public async Task Delete_missing_logbook_does_not_confirm_record_absence(string body)
+    {
+        var (client, _) = CreateClient(body);
+        using (client)
+        {
+            await Assert.ThrowsAsync<QrzLogbookException>(() => client.DeleteQsoAsync("123456"));
+        }
+    }
+
+    [Theory]
+    [InlineData("RESULT=PARTIAL&COUNT=0&LOGIDS=999999")]
+    [InlineData("RESULT=PARTIAL&COUNT=1&LOGIDS=123456")]
+    [InlineData("RESULT=PARTIAL&LOGIDS=123456")]
+    public async Task Delete_ambiguous_partial_response_does_not_confirm_absence(string body)
+    {
+        var (client, _) = CreateClient(body);
+        using (client)
+        {
+            await Assert.ThrowsAsync<QrzLogbookException>(() => client.DeleteQsoAsync("123456"));
+        }
+    }
+
+    [Fact]
     public async Task Delete_propagates_other_failure_reasons()
     {
         var (client, _) = CreateClient("RESULT=FAIL&REASON=bad record format");
@@ -348,13 +478,15 @@ public sealed class QrzLogbookClientTests
 
     private sealed class CapturingHandler : DelegatingHandler
     {
-        private readonly string _responseBody;
+        public Queue<string> Responses { get; } = new();
+        public List<string> CapturedBodies { get; } = [];
+        public HttpStatusCode ResponseStatusCode { get; set; } = HttpStatusCode.OK;
 
         public string? CapturedBody { get; private set; }
 
         public CapturingHandler(string responseBody)
         {
-            _responseBody = responseBody;
+            Responses.Enqueue(responseBody);
             InnerHandler = new HttpClientHandler();
         }
 
@@ -364,12 +496,15 @@ public sealed class QrzLogbookClientTests
         {
             if (request.Content is not null)
             {
-                CapturedBody = await request.Content.ReadAsStringAsync(cancellationToken);
+                var captured = await request.Content.ReadAsStringAsync(cancellationToken);
+                CapturedBody = captured;
+                CapturedBodies.Add(captured);
             }
 
-            return new HttpResponseMessage(HttpStatusCode.OK)
+            var responseBody = Responses.Count > 1 ? Responses.Dequeue() : Responses.Peek();
+            return new HttpResponseMessage(ResponseStatusCode)
             {
-                Content = new StringContent(_responseBody),
+                Content = new StringContent(responseBody),
             };
         }
     }

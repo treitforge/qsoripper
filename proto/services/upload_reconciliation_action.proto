@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+// The operator's decision after checking the remote log.
+enum UploadReconciliationAction {
+  UPLOAD_RECONCILIATION_ACTION_UNSPECIFIED = 0;
+  UPLOAD_RECONCILIATION_ACTION_ALREADY_UPLOADED = 1;
+  UPLOAD_RECONCILIATION_ACTION_VERIFIED_NOT_UPLOADED_ALLOW_RETRY = 2;
+}

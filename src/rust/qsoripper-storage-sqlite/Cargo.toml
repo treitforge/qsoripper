@@ -15,5 +15,9 @@ sqlite = { workspace = true }
 tonic = { workspace = true }
 tokio = { workspace = true }
 
+[dev-dependencies]
+tempfile = "3"
+qsoripper-storage-memory = { path = "../qsoripper-storage-memory", version = "0.1.0" }
+
 [lints]
 workspace = true

@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/qso_record.proto";
+import "google/protobuf/timestamp.proto";
+import "services/remote_upload_provider.proto";
+import "services/unresolved_upload_state.proto";
+
+// One upload that requires a confirmed result or operator action.
+message UnresolvedUpload {
+  string local_id = 1;
+  RemoteUploadProvider provider = 2;
+  // Opaque identifier of this attempt. Supply it when resolving this item.
+  string revision = 3;
+  // The record used for the remote attempt, before any later local edits.
+  qsoripper.domain.QsoRecord attempted_qso = 4;
+  google.protobuf.Timestamp attempted_at = 5;
+  UnresolvedUploadState state = 6;
+}

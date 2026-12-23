@@ -1,0 +1,55 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:QsoRipper.Gui.ViewModels"
+             x:Class="QsoRipper.Gui.Views.UploadReconciliationView"
+             x:DataType="vm:UploadReconciliationViewModel"
+             x:CompileBindings="True">
+  <UserControl.KeyBindings>
+    <KeyBinding Gesture="Escape" Command="{Binding CloseCommand}" />
+  </UserControl.KeyBindings>
+  <Border Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
+          BorderBrush="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+          BorderThickness="1" Padding="16" Width="850" MaxWidth="850" MaxHeight="650"
+          HorizontalAlignment="Center" VerticalAlignment="Center">
+    <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" RowSpacing="8">
+      <TextBlock Text="Review uploads" FontSize="20" FontWeight="SemiBold" />
+      <TextBlock Grid.Row="1" Text="Check the remote log against the attempted QSO. Your choice does not send an upload. A later sync may retry a QSO marked not uploaded."
+                 TextWrapping="Wrap" />
+      <Grid Grid.Row="2" ColumnDefinitions="2*,3*" ColumnSpacing="12" MinHeight="220">
+        <ListBox x:Name="UploadList" ItemsSource="{Binding Uploads}" SelectedItem="{Binding SelectedUpload, Mode=TwoWay}"
+                 AutomationProperties.Name="Uploads requiring review">
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="vm:UploadReconciliationItem">
+              <TextBlock Text="{Binding Label}" TextWrapping="Wrap" />
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Spacing="8" IsVisible="{Binding HasSelection}">
+            <TextBlock Text="Attempted QSO" FontWeight="Bold" />
+            <TextBlock Text="These values were sent in the attempt. Later local edits are not shown." TextWrapping="Wrap" />
+            <TextBlock Text="{Binding SelectedUpload.AttemptText}" TextWrapping="Wrap" />
+            <TextBlock IsVisible="{Binding SelectedUpload.IsInFlight}" Text="An upload in progress cannot be reviewed yet. Refresh after it finishes."
+                       TextWrapping="Wrap" />
+            <ComboBox SelectedIndex="{Binding DecisionIndex, Mode=TwoWay}" HorizontalAlignment="Stretch"
+                      PlaceholderText="Choose the verified result" AutomationProperties.Name="Verified upload result">
+              <ComboBoxItem Content="Already uploaded" />
+              <ComboBoxItem Content="Verified not uploaded - allow a later retry" />
+            </ComboBox>
+            <TextBlock IsVisible="{Binding NeedsQrzLogId}" Text="QRZ LOGID from the remote log" />
+            <TextBox IsVisible="{Binding NeedsQrzLogId}" Text="{Binding QrzLogId, Mode=TwoWay}"
+                     AutomationProperties.Name="QRZ LOGID" />
+            <TextBlock IsVisible="{Binding NeedsLotwExplanation}" Text="This records an upload, not LoTW confirmation." TextWrapping="Wrap" />
+            <TextBlock IsVisible="{Binding MayRetryAutomatically}" Text="A later sync may retry this upload automatically." TextWrapping="Wrap" />
+          </StackPanel>
+        </ScrollViewer>
+      </Grid>
+      <TextBlock Grid.Row="3" Text="{Binding StatusText}" TextWrapping="Wrap" />
+      <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+        <Button Content="Refresh" Command="{Binding RefreshCommand}" IsEnabled="{Binding CanRefresh}" />
+        <Button Content="Cancel" Command="{Binding CloseCommand}" IsEnabled="{Binding CanRefresh}" />
+        <Button Content="Save review" Classes="accent" Command="{Binding ApplyCommand}" IsEnabled="{Binding CanApply}" />
+      </StackPanel>
+    </Grid>
+  </Border>
+</UserControl>

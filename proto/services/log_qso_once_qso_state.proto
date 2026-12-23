@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+enum LogQsoOnceQsoState {
+  LOG_QSO_ONCE_QSO_STATE_UNSPECIFIED = 0;
+  LOG_QSO_ONCE_QSO_STATE_ACTIVE = 1;
+  LOG_QSO_ONCE_QSO_STATE_DELETED = 2;
+  LOG_QSO_ONCE_QSO_STATE_PURGED = 3;
+}

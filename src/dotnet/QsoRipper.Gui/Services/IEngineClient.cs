@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Grpc.Core;
 using QsoRipper.Domain;
 using QsoRipper.Services;
 
@@ -36,9 +37,31 @@ internal interface IEngineClient
         bool syncToQrz = false,
         CancellationToken ct = default);
 
+    Task<MergeQsoUpdateResponse> MergeQsoUpdateAsync(
+        QsoRecord baseQso,
+        QsoRecord qso,
+        bool syncToQrz = false,
+        CancellationToken ct = default) => Task.FromException<MergeQsoUpdateResponse>(
+            new RpcException(new Status(StatusCode.Unimplemented, "Protected QSO edits are not available.")));
+
+    Task<MergeQsoUpdateResponse> ResolveQsoUpdateAsync(
+        QsoRecord baseQso,
+        QsoRecord qso,
+        QsoRecord currentQso,
+        IReadOnlyList<QsoMergeResolution> resolutions,
+        bool syncToQrz = false,
+        CancellationToken ct = default) => Task.FromException<MergeQsoUpdateResponse>(
+            new RpcException(new Status(StatusCode.Unimplemented, "Protected QSO edits are not available.")));
+
     Task<SyncWithQrzResponse> SyncWithQrzAsync(CancellationToken ct = default);
 
     Task<GetSyncStatusResponse> GetSyncStatusAsync(CancellationToken ct = default);
+
+    Task<ListUnresolvedUploadsResponse> ListUnresolvedUploadsAsync(ListUnresolvedUploadsRequest request, CancellationToken ct = default) =>
+        Task.FromException<ListUnresolvedUploadsResponse>(new RpcException(new Status(StatusCode.Unimplemented, "Upload review is not available.")));
+
+    Task<ResolveUnresolvedUploadResponse> ResolveUnresolvedUploadAsync(ResolveUnresolvedUploadRequest request, CancellationToken ct = default) =>
+        Task.FromException<ResolveUnresolvedUploadResponse>(new RpcException(new Status(StatusCode.Unimplemented, "Upload review is not available.")));
 
     Task<LookupResponse> LookupCallsignAsync(string callsign, CancellationToken ct = default);
 
@@ -47,6 +70,12 @@ internal interface IEngineClient
     Task<PurgeDeletedQsosResponse> PurgeDeletedQsosAsync(IReadOnlyList<string>? localIds = null, Google.Protobuf.WellKnownTypes.Timestamp? olderThan = null, bool includePendingRemoteDeletes = false, CancellationToken ct = default);
 
     Task<LogQsoResponse> LogQsoAsync(QsoRecord qso, bool syncToQrz = false, CancellationToken ct = default);
+
+    Task<GetLogbookIdentityResponse> GetLogbookIdentityAsync(CancellationToken ct = default) =>
+        Task.FromException<GetLogbookIdentityResponse>(new RpcException(new Status(StatusCode.Unimplemented, "Safe QSO logging is not available.")));
+
+    Task<LogQsoOnceResponse> LogQsoOnceAsync(LogQsoOnceRequest request, CancellationToken ct = default) =>
+        Task.FromException<LogQsoOnceResponse>(new RpcException(new Status(StatusCode.Unimplemented, "Safe QSO logging is not available.")));
 
     Task<GetRigSnapshotResponse> GetRigSnapshotAsync(CancellationToken ct = default);
 

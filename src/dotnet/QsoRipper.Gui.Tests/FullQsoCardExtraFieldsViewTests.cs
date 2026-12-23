@@ -87,7 +87,7 @@ public sealed class FullQsoCardExtraFieldsViewTests
                 window.KeyReleaseQwerty(PhysicalKey.Enter, RawInputModifiers.None);
                 window.KeyTextInput("second=value");
                 Assert.Equal("APP_TEST", card.ExtraFields[0].Key);
-                Assert.Equal("first\nsecond=value", card.ExtraFields[0].Value);
+                Assert.Equal($"first{Environment.NewLine}second=value", card.ExtraFields[0].Value);
 
                 var remove = view.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "Remove"));
                 remove.Focus();

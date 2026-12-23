@@ -602,7 +602,7 @@ public sealed class FullQsoCardViewModelTests
         Assert.Single(engine.LastUpdatedQso.ExtraFields);
         Assert.Equal("  keep\r\nline=2  ", engine.LastUpdatedQso.ExtraFields["APP_A"]);
     }
-  
+
     [Fact]
     public async Task CorrectedCallsignAutomaticallyRefreshesSavedLookupDetails()
     {

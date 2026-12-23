@@ -602,6 +602,182 @@ public sealed class FullQsoCardViewModelTests
         Assert.Single(engine.LastUpdatedQso.ExtraFields);
         Assert.Equal("  keep\r\nline=2  ", engine.LastUpdatedQso.ExtraFields["APP_A"]);
     }
+  
+    [Fact]
+    public async Task CorrectedCallsignAutomaticallyRefreshesSavedLookupDetails()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["NU4E"] = LookupWithGrid("NU4E", "EM74");
+        using var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "correction",
+            WorkedCallsign = "N4UE",
+            WorkedGrid = "FN31",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        });
+        card.LookupDebounceDelay = TimeSpan.Zero;
+
+        card.WorkedCallsign = "NU4E";
+        await WaitUntilAsync(() => card.WorkedGrid == "EM74", TimeSpan.FromSeconds(1));
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal("EM74", engine.LastUpdatedQso!.WorkedGrid);
+    }
+
+    [Fact]
+    public async Task CorrectedCallsignReplacesSavedLookupDetailsAndClearsMissingValues()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["NU4E"] = new LookupResponse
+        {
+            Result = new LookupResult
+            {
+                State = LookupState.Found,
+                Record = new CallsignRecord
+                {
+                    Callsign = "NU4E",
+                    FirstName = "New",
+                    LastName = "Operator",
+                    GridSquare = "EM74",
+                    Country = "New country",
+                    State = "GA",
+                    DxccEntityId = 291,
+                    CqZone = 5,
+                    ItuZone = 8,
+                    DxccContinent = "NA",
+                    Iota = "NA-001",
+                },
+            },
+        };
+        using var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "correction",
+            WorkedCallsign = "N4UE",
+            WorkedOperatorCallsign = "N4UE",
+            WorkedOperatorName = "Old Operator",
+            WorkedGrid = "FN31",
+            WorkedCountry = "Old country",
+            WorkedState = "CT",
+            WorkedCounty = "Old county",
+            WorkedContinent = "EU",
+            WorkedIota = "EU-001",
+            WorkedDxcc = 1,
+            WorkedCqZone = 1,
+            WorkedItuZone = 1,
+            Notes = "Keep this note",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        });
+
+        card.WorkedCallsign = "NU4E";
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        await card.SaveCommand.ExecuteAsync(null);
+
+        var saved = engine.LastUpdatedQso!;
+        Assert.Equal("NU4E", saved.WorkedCallsign);
+        Assert.Equal("NU4E", saved.WorkedOperatorCallsign);
+        Assert.Equal("New Operator", saved.WorkedOperatorName);
+        Assert.Equal("EM74", saved.WorkedGrid);
+        Assert.Equal("New country", saved.WorkedCountry);
+        Assert.Equal("GA", saved.WorkedState);
+        Assert.False(saved.HasWorkedCounty);
+        Assert.Equal("NA", saved.WorkedContinent);
+        Assert.Equal("NA-001", saved.WorkedIota);
+        Assert.Equal(291u, saved.WorkedDxcc);
+        Assert.Equal(5u, saved.WorkedCqZone);
+        Assert.Equal(8u, saved.WorkedItuZone);
+        Assert.Equal("Keep this note", saved.Notes);
+    }
+
+    [Fact]
+    public async Task CorrectedCallsignKeepsSessionEditsAndExistingDataOnLookupFailure()
+    {
+        var engine = new RecordingEngineClient();
+        using var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "correction",
+            WorkedCallsign = "N4UE",
+            WorkedOperatorName = "Old name",
+            WorkedGrid = "FN31",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        });
+        card.WorkedCallsign = "NU4E";
+        card.WorkedGrid = "EM75";
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("Old name", card.WorkedOperatorName);
+        Assert.Equal("EM75", card.WorkedGrid);
+
+        engine.LookupResponsesByCallsign["NU4E"] = LookupWithGrid("NU4E", "EM74");
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.Equal("EM75", engine.LastUpdatedQso!.WorkedGrid);
+        Assert.False(engine.LastUpdatedQso.HasWorkedOperatorName);
+    }
+
+    [Fact]
+    public async Task CorrectedCallsignUpdatesMatchingOperatorAndLooksUpCorrection()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["NU4E"] = LookupWithGrid("NU4E", "EM74");
+        var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "correction",
+            WorkedCallsign = "N4UE",
+            WorkedOperatorCallsign = "N4UE",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        });
+
+        card.WorkedCallsign = "NU4E";
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal("NU4E", engine.LastLookupCallsign);
+        Assert.Equal("NU4E", card.WorkedOperatorCallsign);
+        Assert.Equal("EM74", card.WorkedGrid);
+        Assert.Equal("NU4E", engine.LastUpdatedQso!.WorkedCallsign);
+        Assert.Equal("NU4E", engine.LastUpdatedQso.WorkedOperatorCallsign);
+    }
+
+    [Fact]
+    public async Task ManualLookupAppliesResultsForOperatorCallsign()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["NU4E"] = LookupWithGrid("NU4E", "EM74");
+        var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "N4UE" });
+        card.WorkedOperatorCallsign = "NU4E";
+
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+
+        Assert.Equal("NU4E", engine.LastLookupCallsign);
+        Assert.Equal("EM74", card.WorkedGrid);
+        Assert.Equal("Loaded NU4E.", card.LookupStatusText);
+    }
+
+    [Fact]
+    public async Task ManualLookupUsesOperatorCallsignAndDiscardsObsoleteResults()
+    {
+        var engine = new RecordingEngineClient();
+        var pending = new TaskCompletionSource<LookupResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.PendingLookups["NU4E"] = pending;
+        var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "N4UE" });
+        card.WorkedOperatorCallsign = "NU4E";
+
+        var lookup = card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("NU4E", engine.LastLookupCallsign);
+        card.WorkedOperatorCallsign = "K1ABC";
+        pending.SetResult(LookupWithGrid("NU4E", "EM74"));
+        await lookup;
+
+        Assert.Empty(card.WorkedGrid);
+        Assert.False(card.IsLookingUp);
+    }
 
     [Theory]
     [InlineData(true)]

@@ -60,6 +60,7 @@ manual_string_new = "warn"
 implicit_clone = "warn"
 
 [workspace.lints.rust]
+warnings = { level = "deny", priority = -1 }
 unsafe_code = "warn"
 missing_docs = "warn"
 unreachable_pub = "warn"

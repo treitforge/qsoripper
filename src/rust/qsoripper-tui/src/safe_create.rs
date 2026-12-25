@@ -52,14 +52,18 @@ fn ensure_directory(dir: &Path) -> anyhow::Result<()> {
         .parent()
         .context("pending QSO directory has no parent")?;
     ensure_directory(parent)?;
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let created = {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(dir) {
-        Ok(()) => sync_directory(parent)?,
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(dir);
+    match created {
+        Ok(()) => {
+            #[cfg(unix)]
+            sync_directory(parent)?;
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
         Err(error) => return Err(error).context("cannot create pending QSO directory"),
     }
@@ -105,11 +109,6 @@ fn sync_directory(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn sync_directory(_dir: &Path) -> anyhow::Result<()> {
-    Ok(())
-}
-
 pub(crate) fn persist(dir: &Path, request: &LogQsoOnceRequest) -> anyhow::Result<()> {
     validate(request)?;
     let encoded = request.encode_to_vec();
@@ -130,6 +129,7 @@ pub(crate) fn persist(dir: &Path, request: &LogQsoOnceRequest) -> anyhow::Result
     temp.write_all(&encoded)?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
     sync_directory(dir)?;
     Ok(())
 }
@@ -139,6 +139,7 @@ pub(crate) fn persist_or_confirm(dir: &Path, request: &LogQsoOnceRequest) -> any
         Ok(()) => Ok(()),
         Err(error) => {
             if load(dir).is_ok_and(|items| items.contains(request)) {
+                #[cfg(unix)]
                 sync_directory(dir)?;
                 Ok(())
             } else {
@@ -184,6 +185,7 @@ pub(crate) fn remove(dir: &Path, request: &LogQsoOnceRequest) -> anyhow::Result<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    #[cfg(unix)]
     sync_directory(dir)?;
     Ok(())
 }
@@ -195,7 +197,7 @@ mod tests {
     #[test]
     fn pending_requests_round_trip_without_overwriting_other_files() {
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("pending");
+        let dir = temp.path().join("nested").join("pending");
         let request = LogQsoOnceRequest {
             operation_id: uuid::Uuid::new_v4().to_string(),
             expected_logbook_id: uuid::Uuid::new_v4().to_string(),
@@ -209,6 +211,12 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            for path in [&dir, &temp.path().join("nested")] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
             assert_eq!(
                 fs::metadata(operation_path(&dir, &request.operation_id).unwrap())
                     .unwrap()

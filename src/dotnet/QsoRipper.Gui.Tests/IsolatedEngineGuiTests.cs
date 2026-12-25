@@ -37,12 +37,10 @@ public sealed class IsolatedEngineGuiTests
         Assert.True(uri.IsLoopback);
         Assert.True(Path.IsPathFullyQualified(root));
         Assert.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar, Path.GetFullPath(configPath), StringComparison.Ordinal);
-        Assert.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar,
-            Path.GetFullPath(PendingQsoOperations.DefaultDirectory), StringComparison.Ordinal);
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        Assert.False(string.IsNullOrEmpty(appData));
-        Assert.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar,
-            Path.GetFullPath(appData), StringComparison.Ordinal);
+        // Windows known folders ignore the temporary environment of the test process.
+        var localData = IsolatedDirectory(OperatingSystem.IsWindows() ? "LOCALAPPDATA" : "XDG_DATA_HOME", root);
+        _ = IsolatedDirectory(OperatingSystem.IsWindows() ? "APPDATA" : "XDG_CONFIG_HOME", root);
+        var pendingDirectory = Path.Combine(localData, "pending-gui-qsos");
 
         using var channel = GrpcChannel.ForAddress(endpoint);
         var setup = new SetupService.SetupServiceClient(channel);
@@ -67,7 +65,7 @@ public sealed class IsolatedEngineGuiTests
                 {
                     AppBuilder.Configure<App>().UseHeadless(new AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting();
                 }
-                vm = new MainWindowViewModel(client);
+                vm = new MainWindowViewModel(client, new PendingQsoOperations(client, pendingDirectory));
                 window = new MainWindow { IsInspectionMode = true, DataContext = vm };
                 window.Show();
                 window.Activate();
@@ -113,6 +111,8 @@ public sealed class IsolatedEngineGuiTests
             Assert.NotNull(secondSave);
             await secondSave.WaitAsync(TimeSpan.FromSeconds(15));
 
+            Assert.True(Directory.Exists(pendingDirectory));
+            Assert.Empty(Directory.EnumerateFiles(pendingDirectory));
             var records = await client.ListQsosAsync();
             Assert.Equal(2, records.Count);
             Assert.All(records, qso =>
@@ -231,5 +231,15 @@ public sealed class IsolatedEngineGuiTests
         {
             Dispatcher.UIThread.Invoke(() => { cardWindow?.Close(); window?.Close(); vm?.Dispose(); });
         }
+    }
+
+    private static string IsolatedDirectory(string variable, string root)
+    {
+        var path = Environment.GetEnvironmentVariable(variable);
+        Assert.False(string.IsNullOrEmpty(path));
+        Assert.True(Path.IsPathFullyQualified(path));
+        Assert.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar, Path.GetFullPath(path), StringComparison.Ordinal);
+        Assert.True(Directory.Exists(path));
+        return path;
     }
 }

@@ -27,7 +27,7 @@ use crate::model::Selection;
 use crate::plan::{daemon_plan, engine_plan, ui_plan};
 use crate::ports::{is_port_listening, wait_for_port, wait_for_port_release};
 use crate::process::{
-    open_url, reap_managed_published_copies, reap_stale_published_copies, spawn, stop_pid,
+    open_url, reap_managed_published_copies, reap_stale_published_copies, spawn, stop_process,
     verify_cathub_version, ProcessRegistry,
 };
 use crate::sync::{diff_rows, DialogState, DiffRow, Side, SyncDialog};
@@ -344,9 +344,9 @@ impl AppState {
             self.statuses.insert(daemon_id, Status::starting());
             let arg_refs: Vec<&std::ffi::OsStr> = plan.args.iter().map(AsRef::as_ref).collect();
             match spawn(&plan.spec, &exe, &arg_refs, &plan.env, &mut self.registry) {
-                Ok(p) => {
+                Ok(pid) => {
                     if let Some(path) = plan.cathub_runtime_info.as_deref() {
-                        match wait_for_runtime_info(path, p.pid, Duration::from_secs(15)) {
+                        match wait_for_runtime_info(path, pid, Duration::from_secs(15)) {
                             Ok(info) => {
                                 self.cathub_endpoint = info.winkeyer_endpoint;
                             }
@@ -370,7 +370,7 @@ impl AppState {
                         );
                         return false;
                     }
-                    self.statuses.insert(daemon_id, Status::running(p.pid));
+                    self.statuses.insert(daemon_id, Status::running(pid));
                 }
                 Err(e) => {
                     self.statuses
@@ -391,9 +391,8 @@ impl AppState {
             let exe = plan.spec.artifact.executable_path(&self.artifact_root);
             let port = plan.spec.engine_port.unwrap_or(0);
             if port != 0 && is_port_listening(port, Duration::from_millis(200)) {
-                if let Some(process) = self.registry.get(engine_id) {
-                    self.statuses
-                        .insert(engine_id, Status::running(process.pid));
+                if let Some(pid) = self.registry.latest_pid(engine_id) {
+                    self.statuses.insert(engine_id, Status::running(pid));
                     continue;
                 }
 
@@ -446,7 +445,7 @@ impl AppState {
             self.statuses.insert(engine_id, Status::starting());
             let arg_refs: Vec<&std::ffi::OsStr> = plan.args.iter().map(AsRef::as_ref).collect();
             match spawn(&plan.spec, &exe, &arg_refs, &plan.env, &mut self.registry) {
-                Ok(p) => {
+                Ok(pid) => {
                     if port != 0
                         && !wait_for_port(port, Duration::from_secs(15), Duration::from_millis(300))
                     {
@@ -455,7 +454,7 @@ impl AppState {
                             Status::failed(&format!("never came up on 127.0.0.1:{port}")),
                         );
                     } else {
-                        self.statuses.insert(engine_id, Status::running(p.pid));
+                        self.statuses.insert(engine_id, Status::running(pid));
                     }
                 }
                 Err(e) => {
@@ -486,8 +485,8 @@ impl AppState {
             self.statuses.insert(ui_id, Status::starting());
             let arg_refs: Vec<&std::ffi::OsStr> = plan.args.iter().map(AsRef::as_ref).collect();
             match spawn(&plan.spec, &exe, &arg_refs, &plan.env, &mut self.registry) {
-                Ok(p) => {
-                    self.statuses.insert(ui_id, Status::running(p.pid));
+                Ok(pid) => {
+                    self.statuses.insert(ui_id, Status::running(pid));
                     if ui_id == UI_DEBUGHOST {
                         opened_debughost = true;
                     }
@@ -534,18 +533,20 @@ impl AppState {
 
     /// Stop every PID the launcher started.
     fn stop_managed(&mut self) {
-        let ids: Vec<ComponentId> = self.registry.iter().map(|p| p.component).collect();
-        for id in ids {
-            if let Some(p) = self.registry.remove(id) {
-                if stop_pid(p.pid) {
-                    self.statuses.insert(id, Status::stopped());
-                } else {
-                    self.statuses
-                        .insert(id, Status::failed("could not signal PID"));
-                }
+        let results = self.registry.stop_with(stop_process);
+        for (&id, &stopped) in &results {
+            if stopped {
+                self.statuses.insert(id, Status::stopped());
+            } else {
+                self.statuses
+                    .insert(id, Status::failed("could not stop process"));
             }
         }
-        "Stopped all launcher-managed processes.".clone_into(&mut self.last_message);
+        self.last_message = if results.values().all(|stopped| *stopped) {
+            "Stopped all launcher-managed processes.".into()
+        } else {
+            "Could not stop all managed processes. Press S to retry.".into()
+        };
     }
 
     fn status_for(&self, id: ComponentId) -> Status {

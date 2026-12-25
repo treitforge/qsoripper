@@ -1057,6 +1057,14 @@ fn validate_arguments(args: &[String], engine_env: Option<&str>) -> Result<(), S
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--launcher-id" => {
+                if iter
+                    .next()
+                    .is_none_or(|id| uuid::Uuid::try_parse(id).is_err())
+                {
+                    return Err("Invalid launcher ID.".into());
+                }
+            }
             "--engine" | "--endpoint" => {
                 let value = iter
                     .next()
@@ -4379,8 +4387,34 @@ mod tests {
     }
 
     #[test]
+    fn launcher_id_does_not_override_the_engine_endpoint() {
+        let args = [
+            "qsoripper-tui",
+            "--endpoint",
+            "http://localhost:1234",
+            "--launcher-id",
+            "65497299-453c-4026-b85a-703259d1332e",
+        ]
+        .map(str::to_string);
+        assert!(super::validate_arguments(&args, None).is_ok());
+        assert_eq!(
+            super::resolve_endpoint_from_args_and_env(args, |_| None),
+            "http://localhost:1234"
+        );
+        assert!(super::validate_arguments(
+            &[
+                "qsoripper-tui".into(),
+                "--launcher-id".into(),
+                "invalid".into()
+            ],
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
     fn rejects_missing_engine_or_endpoint_value() {
-        for option in ["--engine", "--endpoint"] {
+        for option in ["--engine", "--endpoint", "--launcher-id"] {
             let args = ["qsoripper-tui".to_string(), option.to_string()];
             assert!(super::validate_arguments(&args, None).is_err());
         }

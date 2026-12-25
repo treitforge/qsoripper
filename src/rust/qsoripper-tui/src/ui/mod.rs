@@ -151,13 +151,44 @@ fn render_rejected_discard(app: &App, frame: &mut Frame, area: Rect) {
     );
 }
 
+fn save_status(app: &App) -> Option<Line<'static>> {
+    let style = Style::default().fg(Color::Yellow);
+    if app.pending_save.is_some() || app.pending_create.is_some() {
+        Some(Line::styled("Saving QSO...", style))
+    } else if let Some(request) = app.unresolved_creates.first() {
+        let callsign = request
+            .qso
+            .as_ref()
+            .map_or("unknown", |qso| qso.worked_callsign.as_str());
+        Some(Line::styled(
+            format!(
+                "{} UNKNOWN save(s). F9 retries {callsign}",
+                app.unresolved_creates.len()
+            ),
+            style.add_modifier(Modifier::BOLD),
+        ))
+    } else if app.update_unknown.is_some() {
+        Some(Line::styled(
+            "QSO update UNKNOWN. Save again to check",
+            style,
+        ))
+    } else {
+        None
+    }
+}
+
 /// Render the status bar (QSO log / error feedback).
 fn render_status_bar(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) {
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .title(" Status ")
         .border_style(Style::default().fg(Color::Cyan));
 
+    let save = save_status(app);
     let text = if let Some(msg) = &app.status_message {
+        // A lookup or rig message must not hide the save state or the retry target.
+        if let Some(status) = save {
+            block = block.title(status.right_aligned());
+        }
         let color = if msg.is_error {
             Color::Red
         } else {
@@ -167,31 +198,8 @@ fn render_status_bar(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) 
             &msg.text,
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ))
-    } else if app.pending_save.is_some() || app.pending_create.is_some() {
-        Line::from(Span::styled(
-            "Saving QSO...",
-            Style::default().fg(Color::Yellow),
-        ))
-    } else if !app.unresolved_creates.is_empty() {
-        let callsign = app
-            .unresolved_creates
-            .first()
-            .and_then(|request| request.qso.as_ref())
-            .map_or("unknown", |qso| qso.worked_callsign.as_str());
-        Line::from(Span::styled(
-            format!(
-                "{} UNKNOWN save(s). F9 retries {callsign}",
-                app.unresolved_creates.len()
-            ),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ))
-    } else if app.update_unknown.is_some() {
-        Line::from(Span::styled(
-            "QSO update UNKNOWN. Save again to check",
-            Style::default().fg(Color::Yellow),
-        ))
+    } else if let Some(status) = save {
+        status
     } else if app.operation_storage_error.is_some() {
         Line::from(Span::styled(
             "Pending QSO storage unavailable",
@@ -237,6 +245,21 @@ mod tests {
     }
 
     #[test]
+    fn lookup_error_does_not_hide_a_save_in_progress() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = make_app();
+        app.pending_save = Some((app.form.clone(), None, app.draft_generation));
+        app.set_error("Callsign lookup failed");
+
+        terminal
+            .draw(|frame| super::render_ui(&app, frame))
+            .unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("Saving QSO"));
+        assert!(screen.contains("Callsign lookup failed"));
+    }
+
+    #[test]
     fn unknown_save_shows_the_retry_target_at_minimum_width() {
         use qsoripper_core::proto::qsoripper::{domain::QsoRecord, services::LogQsoOnceRequest};
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -253,6 +276,14 @@ mod tests {
             .unwrap();
         let screen = screen_text(&terminal);
         assert!(screen.contains("UNKNOWN save"));
+        assert!(screen.contains("F9 retries K1TEST"));
+
+        app.set_error("Callsign lookup failed");
+        terminal
+            .draw(|frame| super::render_ui(&app, frame))
+            .unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("Callsign lookup failed"));
         assert!(screen.contains("F9 retries K1TEST"));
     }
 

@@ -100,6 +100,15 @@ public sealed class IsolatedIdempotencyConformanceTests
         rejected.Qso.WorkedLatitude = double.NaN;
         AssertRejected(await client.LogQsoOnceAsync(rejected));
         AssertRejected(await client.LogQsoOnceAsync(rejected.Clone()));
+        var wrongBand = CreateRequest(identity, "K4REJECT");
+        wrongBand.Qso.FrequencyHz = 7_100_000;
+        AssertRejected(await client.LogQsoOnceAsync(wrongBand));
+        AssertRejected(await client.LogQsoOnceAsync(wrongBand.Clone()));
+        var reversed = CreateRequest(identity, "K4REJECT");
+        reversed.Qso.UtcEndTimestamp = reversed.Qso.UtcTimestamp.Clone();
+        reversed.Qso.UtcTimestamp.Nanos = 1;
+        AssertRejected(await client.LogQsoOnceAsync(reversed));
+        AssertRejected(await client.LogQsoOnceAsync(reversed.Clone()));
         using (var list = client.ListQsos(new ListQsosRequest { CallsignFilter = "K4REJECT" }))
         {
             Assert.False(await list.ResponseStream.MoveNext(CancellationToken.None));

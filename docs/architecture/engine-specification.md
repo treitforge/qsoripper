@@ -178,6 +178,10 @@ The response reports each requested remote sync as succeeded, failed, or unknown
 
 `LogQso` remains available for legacy clients. It does not provide this retry guarantee. Clients must not fall back to `LogQso` for an uncertain `LogQsoOnce` request.
 
+Avalonia and the CLI allow five seconds for each logbook identity check.
+They allow 15 seconds for each `LogQsoOnce` call.
+If the call times out, keep the saved request. The engine can complete the operation before the client gets a response.
+
 #### ListUnresolvedUploads
 
 Return the remote upload attempts that have no confirmed result. The request supplies the expected logbook UUID. The engine rejects a different UUID with `FAILED_PRECONDITION`.
@@ -220,6 +224,7 @@ Creates a new QSO record in the local logbook.
    The `strength` and `tone` components MUST be 1 through 9 when present.
    A signed digital value can use `raw` without structured components.
    A worked latitude, longitude, or altitude value MUST be finite when present.
+   Apply the time and frequency rules below to both `LogQso` and `LogQsoOnce`.
 4. Stamp `station_callsign` from the active station profile.
 5. Capture a `StationSnapshot` from the active station context and attach it to the QSO.
 6. Set `created_at` and `updated_at` to the current UTC time.
@@ -245,6 +250,21 @@ Creates a new QSO record in the local logbook.
 11. Return the generated `local_id` and a successful QRZ `qrz_logid`.
     The response does not contain a `QsoRecord`.
     Clients that need the stored row call `GetQso`.
+
+**Time and frequency rules**
+
+- Compare the complete UTC timestamps, including nanoseconds.
+  If present, `utc_end_timestamp` must equal or follow `utc_timestamp`.
+  The TUI and Win32 interpret an earlier time of day without an end date as the next UTC day.
+- Check the transmit and receive values separately.
+  A split or satellite contact can use different bands.
+  The transmit band is mandatory. The receive band is optional.
+  Each specified band must be a defined `Band` value.
+- A frequency is optional. Use the value in Hz if present.
+  Otherwise, convert the legacy value from kHz to Hz without unsigned overflow.
+  The result must be positive.
+- If the rig frequency table identifies a band, the specified band for that frequency must match.
+  Accept positive frequencies outside the table. Do not infer a missing receive band.
 
 **Error semantics:**
 - `INVALID_ARGUMENT` - missing or invalid required fields.
@@ -292,6 +312,9 @@ For an RST component that a client changes, apply the `LogQso` range rules.
 The engine MUST preserve an unchanged legacy component even if it is outside those ranges.
 The engine MUST preserve an unchanged nonfinite legacy worked coordinate.
 An added or changed worked coordinate MUST be finite.
+Check the time pair, transmit values, and receive values as three independent groups.
+Apply the time and frequency rules only to groups that changed.
+Use the stored record for this comparison.
 These client validation rules do not change ADIF import behavior.
 These fields include `local_id`, `station_callsign`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
 They also include sync state, delete state, and optional QRZ linkage.
@@ -319,6 +342,13 @@ Related values form conflict groups. These include band and frequency, mode and 
 The operator chooses the current value or draft value for each complete conflict group. The client retries with those choices and the exact current QSO from the conflict response. If the current QSO changed again, the engine returns a new conflict response. The client must compare the new values before it retries. The engine uses an atomic comparison and update to prevent a change between its comparison and commit.
 
 The engine returns the stored QSO after a successful update and any requested sync. The legacy `UpdateQso` RPC remains available and accepts a full replacement without the original record. Legacy updates do not get the concurrent merge guarantee.
+
+Apply the `UpdateQso` validation rules to the merged record before storage.
+The CLI uses `MergeQsoUpdate` for edits and for enrichment after Cabrillo import.
+Avalonia and the CLI allow 15 seconds for each merge request.
+If the deadline expires or the connection fails, the outcome is unknown. Check the current contact before a retry.
+The `update` command returns exit code 2 on a conflict.
+If the engine lacks this RPC, the command returns exit code 1 without a replacement write.
 
 #### DeleteQso
 
@@ -551,6 +581,10 @@ Clear the marker when an operator changes the grid.
 Apply the same marker to grids downloaded from QRZ.
 An unset marker does not mean that a location has been verified.
 
+The CLI must not copy a callsign lookup grid to a QSO with a slash callsign.
+For other callsigns, the CLI can fill a missing grid.
+It must preserve an explicit grid or an explicit empty value.
+
 **Duplicate handling:** The engine must compare the station callsign, worked callsign, band, and mode.
 It must also compare compatible submode, frequency, and UTC timestamp values.
 If these values match, skip the new record.
@@ -626,6 +660,12 @@ See §6.3.
 If the full lookup fails, remove the modifier.
 Then retry with the base callsign.
 Populate `base_callsign`, `modifier_text`, and `modifier_kind` on the result.
+
+The engine returns the requested callsign in `queried_callsign`, including for an alias or a slash callsign.
+Clients compare this value with the request after trimming spaces and ignoring case.
+If the values differ, the client must not use the result.
+If a legacy response omits the query, a found record must identify the request by callsign, cross-reference, or alias.
+An operator can still save the QSO without lookup data.
 
 **In-flight deduplication:** If a lookup for the same callsign is already in progress, coalesce the request rather than firing a duplicate QRZ query.
 
@@ -781,9 +821,13 @@ Returns the most recent normalized logging snapshot from the rig.
 - An incomplete or unsupported snapshot does not change these three values.
 - If the rig disconnects, the draft keeps its current values.
 - With rig tracking off, the operator can set these values manually.
-- In a new TUI draft, a mode change updates default reports. It keeps reports that the operator entered or cleared.
+- In a new draft, a mode change updates default reports.
+  The client keeps each report that the operator entered or cleared.
+  It tracks the sent and received reports separately.
 - The client does not apply rig updates to a historical QSO during an edit.
 - The save request keeps the values from the start of the save.
+- Automatic rig updates do not create a new operator draft during a retry.
+  A successful retry must preserve a later operator edit.
 
 If the client records split receive values, it uses the same snapshot for the receive and transmit values.
 

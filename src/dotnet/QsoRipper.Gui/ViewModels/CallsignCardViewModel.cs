@@ -10,6 +10,7 @@ using CommunityToolkit.Mvvm.Input;
 using QsoRipper.Domain;
 using QsoRipper.Gui.Services;
 using QsoRipper.Services;
+using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Gui.ViewModels;
 
@@ -201,7 +202,12 @@ internal sealed partial class CallsignCardViewModel : ObservableObject
             var response = await _engine.LookupCallsignAsync(callsign);
             var result = response.Result;
 
-            if (result.State == LookupState.Found && result.Record is { } record)
+            if (result is null || !LookupValidation.MatchesQuery(result, callsign))
+            {
+                IsError = true;
+                ErrorMessage = "Lookup error";
+            }
+            else if (result.State == LookupState.Found && result.Record is { } record)
             {
                 MapRecord(record);
                 LatencyText = result.LookupLatencyMs > 0

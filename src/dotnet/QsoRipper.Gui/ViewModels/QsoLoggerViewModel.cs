@@ -13,6 +13,7 @@ using QsoRipper.Domain;
 using QsoRipper.Gui.Services;
 using QsoRipper.Services;
 using QsoRipper.Shared.Formatting;
+using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Gui.ViewModels;
 
@@ -33,7 +34,8 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
 
     // Preserve explicit entries when band or mode defaults change.
     private bool _frequencyManuallySet;
-    private bool _rstManuallySet;
+    private bool _sentManuallySet;
+    private bool _receivedManuallySet;
     private bool _applyingRigSnapshot;
     private ulong? _rigFrequencyRxHz;
     private Band _rigBandRx;
@@ -356,10 +358,13 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         OnPropertyChanged(nameof(ModeLabel));
         OnPropertyChanged(nameof(IsLoggerOnCwMode));
 
-        if (!_rstManuallySet)
+        var defaultRst = OperatorOptions.Modes[newValue].DefaultRst;
+        if (!_sentManuallySet)
         {
-            var defaultRst = OperatorOptions.Modes[newValue].DefaultRst;
             RstSent = defaultRst;
+        }
+        if (!_receivedManuallySet)
+        {
             RstRcvd = defaultRst;
         }
 
@@ -457,7 +462,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         {
             qso.FrequencyHz = hz;
 #pragma warning disable CS0612
-            qso.FrequencyKhz = (hz + 500) / 1000;
+            qso.FrequencyKhz = FrequencyFormatter.RoundToKhz(hz);
 #pragma warning restore CS0612
         }
 
@@ -465,7 +470,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         {
             qso.FrequencyRxHz = frequencyRxHz;
 #pragma warning disable CS0612
-            qso.FrequencyRxKhz = (frequencyRxHz + 500) / 1000;
+            qso.FrequencyRxKhz = FrequencyFormatter.RoundToKhz(frequencyRxHz);
 #pragma warning restore CS0612
         }
 
@@ -499,6 +504,11 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             qso.ExchangeSent = ExchangeSent.Trim();
         }
 
+        if (ContactValidation.GetError(qso) is { } error)
+        {
+            LogStatusText = error;
+            return;
+        }
         EnrichFromLookup(qso, _lastLookupRecord);
         EnrichFromCwDecoder(qso, utcStart, utcEnd);
 
@@ -820,7 +830,8 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         LogStatusText = string.Empty;
         ClearLookupFields();
         _frequencyManuallySet = false;
-        _rstManuallySet = false;
+        _sentManuallySet = false;
+        _receivedManuallySet = false;
 
         // Keep operating settings for the next QSO. A rig snapshot can update them.
         RstSent = SelectedMode.DefaultRst;
@@ -878,10 +889,9 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         _frequencyManuallySet = true;
     }
 
-    public void NotifyRstManuallySet()
-    {
-        _rstManuallySet = true;
-    }
+    public void NotifyRstSentManuallySet() => _sentManuallySet = true;
+
+    public void NotifyRstReceivedManuallySet() => _receivedManuallySet = true;
 
     // ── Rig integration ──────────────────────────────────────────────────
 
@@ -909,7 +919,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             return;
         }
 
-        var pendingDraftUnchanged = _pendingLogDraft is { } pending && pending == CaptureDraft();
+        var before = CaptureDraft();
         _applyingRigSnapshot = true;
         try
         {
@@ -931,21 +941,33 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
                 ? snapshot.TxPowerWatts
                 : null;
 
-        if (pendingDraftUnchanged)
-        {
-            _pendingLogDraft = CaptureDraft();
-        }
+        TrackAutomaticRigChange(before);
     }
 
     internal void ClearRigSnapshotData()
     {
-        var pendingDraftUnchanged = _pendingLogDraft is { } pending && pending == CaptureDraft();
+        var before = CaptureDraft();
         _rigFrequencyRxHz = null;
         _rigBandRx = Band.Unspecified;
         _rigTxPowerWatts = null;
-        if (pendingDraftUnchanged)
+        TrackAutomaticRigChange(before);
+    }
+
+    private void TrackAutomaticRigChange(DraftSnapshot before)
+    {
+        // A rig poll can also arrive after a timeout. Only advance the display
+        // snapshot for a matching draft. The stored request stays frozen.
+        if (_pendingLogDraft == before)
         {
             _pendingLogDraft = CaptureDraft();
+        }
+        foreach (var (operation, pending) in _pendingDrafts)
+        {
+            if (pending.Draft == before)
+            {
+                _pendingDrafts[operation] = (CaptureDraft(), pending.Start, pending.End);
+                break;
+            }
         }
     }
 
@@ -962,10 +984,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     /// </summary>
     public void AcceptLookupRecord(CallsignRecord record)
     {
-        if (string.Equals(
-                record.Callsign,
-                Callsign.Trim(),
-                StringComparison.OrdinalIgnoreCase))
+        if (LookupValidation.MatchesRecord(record, Callsign))
         {
             _lastLookupRecord = record;
             LookupName = BuildName(record.FirstName, record.LastName);
@@ -1004,7 +1023,12 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             }
 
             var result = response.Result;
-            if (result is not null && result.State == LookupState.Found)
+            if (result is null || !LookupValidation.MatchesQuery(result, callsign))
+            {
+                ClearLookupFields();
+                LookupStatusText = "Lookup error";
+            }
+            else if (result.State == LookupState.Found)
             {
                 var record = result.Record;
                 if (record is not null)
@@ -1024,14 +1048,10 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             else
             {
                 ClearLookupFields();
-                LookupStatusText = result?.State == LookupState.NotFound ? "Not found" : "Lookup error";
+                LookupStatusText = result.State == LookupState.NotFound ? "Not found" : "Lookup error";
             }
         }
-        catch (TaskCanceledException)
-        {
-            // Lookup was cancelled — expected when user keeps typing
-        }
-        catch (Grpc.Core.RpcException)
+        catch (Exception ex) when (ex is OperationCanceledException or Grpc.Core.RpcException or InvalidOperationException)
         {
             if (!ct.IsCancellationRequested)
             {

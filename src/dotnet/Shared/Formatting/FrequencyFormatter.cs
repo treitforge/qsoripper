@@ -1,9 +1,25 @@
 using System.Globalization;
+using QsoRipper.Domain;
 
 namespace QsoRipper.Shared.Formatting;
 
 internal static class FrequencyFormatter
 {
+    public static ulong RoundToKhz(ulong hz) => hz / 1000 + (hz % 1000 >= 500 ? 1ul : 0ul);
+
+    public static ulong? TransmitHz(QsoRecord qso)
+    {
+        if (qso.HasFrequencyHz)
+        {
+            return qso.FrequencyHz;
+        }
+#pragma warning disable CS0612
+        return qso.HasFrequencyKhz && qso.FrequencyKhz <= ulong.MaxValue / 1000
+            ? qso.FrequencyKhz * 1000
+            : null;
+#pragma warning restore CS0612
+    }
+
     public static string FormatMhz(ulong hz)
     {
         var whole = hz / 1_000_000;

@@ -134,6 +134,7 @@ internal sealed class EngineGrpcService : IEngineClient, IDisposable
         ArgumentNullException.ThrowIfNull(qso);
         return await _logbookClient.MergeQsoUpdateAsync(
             new MergeQsoUpdateRequest { BaseQso = baseQso, Qso = qso, SyncToQrz = syncToQrz },
+            deadline: DateTime.UtcNow.AddSeconds(15),
             cancellationToken: ct);
     }
 
@@ -157,7 +158,8 @@ internal sealed class EngineGrpcService : IEngineClient, IDisposable
             SyncToQrz = syncToQrz,
         };
         request.Resolutions.AddRange(resolutions);
-        return await _logbookClient.MergeQsoUpdateAsync(request, cancellationToken: ct);
+        return await _logbookClient.MergeQsoUpdateAsync(
+            request, deadline: DateTime.UtcNow.AddSeconds(15), cancellationToken: ct);
     }
 
     public async Task<SyncWithQrzResponse> SyncWithQrzAsync(CancellationToken ct = default)
@@ -238,10 +240,12 @@ internal sealed class EngineGrpcService : IEngineClient, IDisposable
     }
 
     public async Task<GetLogbookIdentityResponse> GetLogbookIdentityAsync(CancellationToken ct = default) =>
-        await _logbookClient.GetLogbookIdentityAsync(new GetLogbookIdentityRequest(), cancellationToken: ct);
+        await _logbookClient.GetLogbookIdentityAsync(
+            new GetLogbookIdentityRequest(), deadline: DateTime.UtcNow.AddSeconds(5), cancellationToken: ct);
 
     public async Task<LogQsoOnceResponse> LogQsoOnceAsync(LogQsoOnceRequest request, CancellationToken ct = default) =>
-        await _logbookClient.LogQsoOnceAsync(request, cancellationToken: ct);
+        await _logbookClient.LogQsoOnceAsync(
+            request, deadline: DateTime.UtcNow.AddSeconds(15), cancellationToken: ct);
 
     public async Task<LogQsoResponse> LogQsoAsync(
         QsoRecord qso,

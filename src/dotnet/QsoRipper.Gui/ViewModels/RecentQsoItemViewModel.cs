@@ -8,6 +8,7 @@ using QsoRipper.Domain;
 using QsoRipper.EngineSelection;
 using QsoRipper.Gui.Utilities;
 using QsoRipper.Shared.Formatting;
+using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Gui.ViewModels;
 
@@ -474,14 +475,13 @@ internal sealed class RecentQsoItemViewModel : ObservableObject, IEditableObject
         var updated = _sourceQso.Clone();
         var sourceState = EditableQsoState.FromQso(_sourceQso, _displayTimestampFormat);
 
-        if (!TryParseTimestamp(UtcDisplay, required: true, out var utcTimestamp))
-        {
-            error = "Invalid UTC value. Use yy-MM-dd HH:mm or an ISO-8601 timestamp.";
-            return false;
-        }
-
         if (!StringComparer.Ordinal.Equals(UtcDisplay, sourceState.UtcDisplay))
         {
+            if (!TryParseTimestamp(UtcDisplay, required: true, out var utcTimestamp))
+            {
+                error = "Invalid UTC value. Use yy-MM-dd HH:mm or an ISO-8601 timestamp.";
+                return false;
+            }
             updated.UtcTimestamp = Timestamp.FromDateTimeOffset(utcTimestamp);
         }
 
@@ -492,7 +492,10 @@ internal sealed class RecentQsoItemViewModel : ObservableObject, IEditableObject
             return false;
         }
 
-        updated.WorkedCallsign = workedCallsign;
+        if (!StringComparer.Ordinal.Equals(WorkedCallsign, sourceState.WorkedCallsign))
+        {
+            updated.WorkedCallsign = workedCallsign;
+        }
 
         if (!ProtoEnumDisplay.TryParseBand(Band, out var band))
         {
@@ -507,13 +510,17 @@ internal sealed class RecentQsoItemViewModel : ObservableObject, IEditableObject
         }
 
         updated.Band = band;
-        updated.Mode = mode;
+        if (updated.Mode != mode)
+        {
+            updated.Mode = mode;
+            updated.ClearSubmode();
+        }
 
-        if (!TryApplyFrequency(updated, out error)
+        if ((!StringComparer.Ordinal.Equals(Frequency, sourceState.Frequency) && !TryApplyFrequency(updated, out error))
             || (!StringComparer.Ordinal.Equals(Rst, sourceState.Rst) && !TryApplyRst(updated, out error))
-            || !TryApplyOptionalUInt(Dxcc, "DXCC", value => updated.WorkedDxcc = value, updated.ClearWorkedDxcc, out error)
-            || !TryApplyOptionalUInt(CqZone, "CQ zone", value => updated.WorkedCqZone = value, updated.ClearWorkedCqZone, out error)
-            || !TryApplyOptionalUInt(ItuZone, "ITU zone", value => updated.WorkedItuZone = value, updated.ClearWorkedItuZone, out error)
+            || (Dxcc != sourceState.Dxcc && !TryApplyOptionalUInt(Dxcc, "DXCC", value => updated.WorkedDxcc = value, updated.ClearWorkedDxcc, out error))
+            || (CqZone != sourceState.CqZone && !TryApplyOptionalUInt(CqZone, "CQ zone", value => updated.WorkedCqZone = value, updated.ClearWorkedCqZone, out error))
+            || (ItuZone != sourceState.ItuZone && !TryApplyOptionalUInt(ItuZone, "ITU zone", value => updated.WorkedItuZone = value, updated.ClearWorkedItuZone, out error))
             || (!StringComparer.Ordinal.Equals(UtcEndDisplay, sourceState.UtcEndDisplay) && !TryApplyUtcEnd(updated, out error)))
         {
             return false;
@@ -536,9 +543,20 @@ internal sealed class RecentQsoItemViewModel : ObservableObject, IEditableObject
                 });
         }
 
-        ApplyOptionalString(Grid, value => updated.WorkedGrid = value, updated.ClearWorkedGrid, uppercase: true);
-        ApplyOptionalString(Contest, value => updated.ContestId = value, updated.ClearContestId);
-        ApplyOptionalString(Station, value => updated.StationCallsign = value, () => updated.StationCallsign = string.Empty, uppercase: true);
+        if (Grid != sourceState.Grid)
+        {
+            ApplyOptionalString(Grid, value => updated.WorkedGrid = value, updated.ClearWorkedGrid, uppercase: true);
+        }
+
+        if (Contest != sourceState.Contest)
+        {
+            ApplyOptionalString(Contest, value => updated.ContestId = value, updated.ClearContestId);
+        }
+
+        if (Station != sourceState.Station)
+        {
+            ApplyOptionalString(Station, value => updated.StationCallsign = value, () => updated.StationCallsign = string.Empty, uppercase: true);
+        }
 
         if (!StringComparer.Ordinal.Equals(Exchange, sourceState.Exchange))
         {
@@ -553,6 +571,12 @@ internal sealed class RecentQsoItemViewModel : ObservableObject, IEditableObject
         if (!StringComparer.Ordinal.Equals(Comment, sourceState.Comment))
         {
             ApplyComment(updated);
+        }
+
+        error = ContactValidation.GetError(updated, _sourceQso);
+        if (error is not null)
+        {
+            return false;
         }
 
         qso = updated;
@@ -650,7 +674,7 @@ internal sealed class RecentQsoItemViewModel : ObservableObject, IEditableObject
         {
             updated.FrequencyHz = hz;
 #pragma warning disable CS0612
-            updated.FrequencyKhz = (hz + 500) / 1000;
+            updated.FrequencyKhz = FrequencyFormatter.RoundToKhz(hz);
 #pragma warning restore CS0612
             return true;
         }
@@ -1010,15 +1034,8 @@ internal sealed class RecentQsoItemViewModel : ObservableObject, IEditableObject
         return false;
     }
 
-    private static string FormatFrequencyMhzOrDash(QsoRecord qso)
-    {
-        ulong? hz = qso.HasFrequencyHz ? qso.FrequencyHz
-#pragma warning disable CS0612
-            : qso.HasFrequencyKhz ? qso.FrequencyKhz * 1000
-#pragma warning restore CS0612
-            : null;
-        return hz.HasValue ? FormatFrequencyMhz(hz.Value) : "-";
-    }
+    private static string FormatFrequencyMhzOrDash(QsoRecord qso) =>
+        FrequencyFormatter.TransmitHz(qso) is { } hz ? FormatFrequencyMhz(hz) : "-";
 
     private static string FormatFrequencyMhz(ulong hz)
     {

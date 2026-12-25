@@ -73,8 +73,8 @@ internal sealed partial class MainWindow : Window
         DataContextChanged += OnDataContextChanged;
         BuildColumnMap();
         TrackManualLoggerEdit("LoggerFrequencyBox", () => _viewModel?.Logger.NotifyFrequencyManuallySet());
-        TrackManualLoggerEdit("LoggerRstSentBox", () => _viewModel?.Logger.NotifyRstManuallySet());
-        TrackManualLoggerEdit("LoggerRstRcvdBox", () => _viewModel?.Logger.NotifyRstManuallySet());
+        TrackManualLoggerEdit("LoggerRstSentBox", () => _viewModel?.Logger.NotifyRstSentManuallySet());
+        TrackManualLoggerEdit("LoggerRstRcvdBox", () => _viewModel?.Logger.NotifyRstReceivedManuallySet());
 
         // Tunnel-phase Escape handler so overlay/menu/scrollviewer descendants
         // cannot swallow Escape before we get a chance to close the active

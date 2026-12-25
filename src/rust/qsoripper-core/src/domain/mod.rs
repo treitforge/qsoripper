@@ -5,3 +5,4 @@ pub mod lookup;
 pub mod mode;
 pub mod qso;
 pub mod station;
+pub mod validation;

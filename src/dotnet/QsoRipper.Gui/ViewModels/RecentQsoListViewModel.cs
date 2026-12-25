@@ -421,6 +421,7 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
             {
                 StatusCode.Aborted => "Update conflict. Your edits are still here. Review the latest QSO before retrying.",
                 StatusCode.Unimplemented => "This engine does not support protected QSO edits. No update was sent.",
+                StatusCode.DeadlineExceeded or StatusCode.Unavailable => QsoProtectedUpdate.UnknownOutcome,
                 _ => string.IsNullOrWhiteSpace(ex.Status.Detail)
                     ? $"QSO edits could not be saved ({ex.StatusCode})."
                     : ex.Status.Detail,

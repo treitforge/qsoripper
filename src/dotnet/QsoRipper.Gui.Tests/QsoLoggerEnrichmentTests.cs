@@ -9,6 +9,27 @@ namespace QsoRipper.Gui.Tests;
 public sealed class QsoLoggerEnrichmentTests
 {
     [Fact]
+    public async Task WrongBandKeepsDraftAndSkipsPendingSaveUntilCorrected()
+    {
+        var engine = new FakeEngineClient();
+        var logger = new QsoLoggerViewModel(engine)
+        {
+            Callsign = "W1AW",
+            SelectedBandIndex = OperatorOptions.FindBandIndex(Band._20M),
+            FrequencyMhz = "7.100.123",
+        };
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Empty(engine.OnceRequests);
+        Assert.Empty(logger.PendingQsos);
+        Assert.Equal("W1AW", logger.Callsign);
+        Assert.Equal("7.100.123", logger.FrequencyMhz);
+        Assert.Contains("band", logger.LogStatusText, StringComparison.OrdinalIgnoreCase);
+        logger.FrequencyMhz = "14.100.123";
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Equal(14_100_123ul, Assert.Single(engine.OnceRequests).Qso.FrequencyHz);
+    }
+
+    [Fact]
     public async Task RejectedCreateRetainsDraftAndAllowsCorrection()
     {
         var engine = new FakeEngineClient
@@ -166,6 +187,58 @@ public sealed class QsoLoggerEnrichmentTests
                 Directory.Delete(directory, recursive: true);
             }
         }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RetryAfterRigPollClearsOnlyTheOriginalDraft(bool editDraft, bool disconnect)
+    {
+        var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TST" };
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+            FrequencyHz = 14_225_000,
+            FrequencyRxHz = 14_226_000,
+        });
+        var attempt = logger.LogQsoCommand.ExecuteAsync(null);
+        engine.PendingLog.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test")));
+        await attempt;
+        if (editDraft)
+        {
+            logger.Comment = "new draft";
+        }
+        if (disconnect)
+        {
+            logger.ClearRigSnapshotData();
+        }
+        else
+        {
+            logger.ApplyRigSnapshot(new RigSnapshot
+            {
+                Status = RigConnectionStatus.Connected,
+                Band = Band._40M,
+                Mode = Mode.Cw,
+                FrequencyHz = 7_025_000,
+            });
+        }
+        engine.PendingLog = null;
+        await logger.RetryPendingQsoCommand.ExecuteAsync(null);
+        Assert.Empty(logger.PendingQsos);
+        Assert.Equal(engine.OnceRequests[0], engine.OnceRequests[1]);
+        Assert.Equal(editDraft ? "K1TST" : string.Empty, logger.Callsign);
+        Assert.Equal(editDraft ? "new draft" : string.Empty, logger.Comment);
+        Assert.Equal(disconnect ? "14.225.000" : "7.025.000", logger.FrequencyMhz);
+        if (!editDraft)
+        {
+            await logger.LogQsoCommand.ExecuteAsync(null);
+        }
+        Assert.Equal(2, engine.OnceRequests.Count);
     }
 
     [Fact]
@@ -403,18 +476,27 @@ public sealed class QsoLoggerEnrichmentTests
     [Theory]
     [InlineData(LookupState.NotFound, "Not found")]
     [InlineData(LookupState.Error, "Lookup error")]
+    [InlineData(LookupState.Found, "Lookup error")]
     public async Task LookupDisplaysProviderOutcome(LookupState state, string expected)
     {
         var engine = new CapturingEngineClient
         {
-            LookupResponse = new LookupResponse { Result = new LookupResult { State = state } },
+            LookupResponse = new LookupResponse
+            {
+                Result = new LookupResult
+                {
+                    State = state,
+                    QueriedCallsign = state == LookupState.Found ? "K1OTHER" : "W1AW",
+                    Record = state == LookupState.Found ? new CallsignRecord { Callsign = "K1OTHER", GridSquare = "FN31" } : null,
+                },
+            },
         };
         var logger = new QsoLoggerViewModel(engine);
         var completed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         logger.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName == nameof(logger.LookupStatusText)
-                && logger.LookupStatusText is "Not found" or "Lookup error")
+                && (logger.LookupStatusText is "Not found" or "Lookup error" || logger.LastLookupRecord is not null))
             {
                 completed.TrySetResult(logger.LookupStatusText);
             }
@@ -476,6 +558,18 @@ public sealed class QsoLoggerEnrichmentTests
         Assert.Equal("W1AW", logger.Callsign);
         Assert.Equal(frequency, logger.FrequencyMhz);
         Assert.Contains("frequency", logger.LogStatusText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task InvalidStructuredReportDoesNotQueueOrClearDraft()
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "W1AW", RstSent = "99", RstRcvd = "-10" };
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Null(engine.LastLoggedQso);
+        Assert.Equal("99", logger.RstSent);
+        Assert.Equal("-10", logger.RstRcvd);
+        Assert.Contains("rst_sent.readability", logger.LogStatusText, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -853,7 +947,7 @@ public sealed class QsoLoggerEnrichmentTests
         logger.FrequencyMhz = "7.031.250";
         logger.NotifyFrequencyManuallySet();
         logger.RstSent = "579";
-        logger.NotifyRstManuallySet();
+        logger.NotifyRstSentManuallySet();
         logger.Callsign = "W1AW";
         logger.Comment = "first contact";
 
@@ -944,7 +1038,7 @@ public sealed class QsoLoggerEnrichmentTests
         if (customReport)
         {
             logger.RstSent = "579";
-            logger.NotifyRstManuallySet();
+            logger.NotifyRstSentManuallySet();
         }
 
         logger.ApplyRigSnapshot(new RigSnapshot
@@ -956,6 +1050,26 @@ public sealed class QsoLoggerEnrichmentTests
         });
 
         Assert.Equal(expected, logger.RstSent);
+        Assert.Equal("599", logger.RstRcvd);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("59")]
+    [InlineData("57")]
+    public async Task ReceivedReportEditsBeforeCallsignLeaveSentReportAutomatic(string report)
+    {
+        var engine = new CapturingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { RstRcvd = report };
+        logger.NotifyRstReceivedManuallySet();
+        logger.Callsign = "K1TST";
+        logger.SelectedModeIndex = OperatorOptions.FindModeIndex(Mode.Cw, null);
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Equal(report, engine.LastLoggedQso!.RstReceived.Raw);
+        Assert.Equal("599", engine.LastLoggedQso.RstSent.Raw);
+        Assert.Equal("599", logger.RstRcvd);
+        logger.SelectedModeIndex = OperatorOptions.FindModeIndex(Mode.Ssb, null);
+        Assert.Equal("59", logger.RstRcvd);
     }
 
     [Fact]

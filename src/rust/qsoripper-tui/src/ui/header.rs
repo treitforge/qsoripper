@@ -13,11 +13,13 @@ use crate::app::{App, EngineStatus};
 /// Render the header bar into `area`.
 pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     let compact = area.width < 130;
+    // Keep 13 columns for the engine warning when expanding the rig readout.
+    let compact_rig = area.width < 92;
     let cols = Layout::horizontal(if compact {
         [
             Constraint::Length(13),
             Constraint::Fill(1),
-            Constraint::Length(16),
+            Constraint::Length(if compact_rig { 16 } else { 28 }),
             Constraint::Length(14),
             Constraint::Length(24),
         ]
@@ -81,9 +83,8 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     let rig_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
-    let rig_line = rig_status_line(app);
     frame.render_widget(
-        Paragraph::new(rig_line)
+        Paragraph::new(rig_status_line(app, compact_rig))
             .block(rig_block)
             .alignment(Alignment::Left),
         rig_area,
@@ -196,7 +197,7 @@ fn space_weather_line(app: &App) -> Line<'static> {
 }
 
 /// Build the rig control status line for the header.
-fn rig_status_line(app: &App) -> Line<'static> {
+fn rig_status_line(app: &App, compact: bool) -> Line<'_> {
     use crate::app::RigStatus;
 
     if !app.rig_control_enabled {
@@ -220,27 +221,44 @@ fn rig_status_line(app: &App) -> Line<'static> {
         RigStatus::Disabled => ("–", Color::DarkGray),
     };
 
+    let indicator = Span::styled(
+        status_label,
+        Style::default()
+            .fg(status_color)
+            .add_modifier(Modifier::BOLD),
+    );
+    let padding = if compact { "" } else { " " };
     if rig.status != RigStatus::Connected {
         let label = match rig.status {
             RigStatus::Disconnected => "disconnected",
+            RigStatus::Error if compact => "Rig error",
             RigStatus::Error => rig.error_message.as_deref().unwrap_or("error"),
             RigStatus::Disabled => "disabled",
             RigStatus::Connected => unreachable!(),
         };
         return Line::from(vec![
+            Span::raw(padding),
+            indicator,
             Span::raw(" "),
-            Span::styled(
-                status_label.to_string(),
-                Style::default()
-                    .fg(status_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(label.to_string(), Style::default().fg(status_color)),
+            Span::styled(label, Style::default().fg(status_color)),
         ]);
     }
 
-    let freq = &rig.frequency_display;
+    let freq = rig.frequency_display.as_str();
+    let frequency_style = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    if compact {
+        let value = freq.trim_end_matches(" MHz");
+        if value.len() > 12 {
+            return Line::styled(value, frequency_style);
+        }
+        return Line::from(vec![
+            indicator,
+            Span::raw(" "),
+            Span::styled(value, frequency_style),
+        ]);
+    }
     let mode = rig
         .mode
         .as_deref()
@@ -249,21 +267,11 @@ fn rig_status_line(app: &App) -> Line<'static> {
 
     Line::from(vec![
         Span::raw(" "),
-        Span::styled(
-            status_label.to_string(),
-            Style::default()
-                .fg(status_color)
-                .add_modifier(Modifier::BOLD),
-        ),
+        indicator,
         Span::raw(" "),
-        Span::styled(
-            freq.clone(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(freq, frequency_style),
         Span::raw(" "),
-        Span::styled(mode.to_string(), Style::default().fg(Color::Cyan)),
+        Span::styled(mode, Style::default().fg(Color::Cyan)),
     ])
 }
 
@@ -308,7 +316,7 @@ mod tests {
     use ratatui::{backend::TestBackend, layout::Rect, style::Color, Terminal};
 
     use super::{engine_status_spans, render};
-    use crate::app::{App, EngineStatus};
+    use crate::app::{App, EngineStatus, RigInfo, RigStatus};
 
     fn make_app() -> App {
         App::new("http://127.0.0.1:50051".to_string())
@@ -336,8 +344,44 @@ mod tests {
     }
 
     #[test]
+    fn compact_rig_readout_keeps_all_digits_and_complete_status_labels() {
+        let mut app = make_app();
+        app.rig_info = Some(RigInfo {
+            frequency_display: "7.030.321 MHz".into(),
+            frequency_hz: 7_030_321,
+            mode: Some("CW".into()),
+            submode: None,
+            band: Some("40M".into()),
+            frequency_rx_hz: None,
+            band_rx: None,
+            tx_power_watts: None,
+            status: RigStatus::Connected,
+            error_message: None,
+        });
+        let small = header_text_width(&app, 80);
+        assert!(small.contains("7.030.321"));
+        assert!(!small.contains("7.030.321 M"));
+        assert!(header_text_width(&app, 100).contains("7.030.321 MHz CW"));
+
+        let rig = app.rig_info.as_mut().unwrap();
+        rig.frequency_display = "1296.123.456 MHz".into();
+        rig.frequency_hz = 1_296_123_456;
+        assert!(header_text_width(&app, 80).contains("1296.123.456"));
+        let rig = app.rig_info.as_mut().unwrap();
+        rig.frequency_display = "10368.123.456 MHz".into();
+        rig.frequency_hz = 10_368_123_456;
+        assert!(header_text_width(&app, 80).contains("10368.123.456"));
+        app.rig_info.as_mut().unwrap().status = RigStatus::Disconnected;
+        assert!(header_text_width(&app, 80).contains("disconnected"));
+        let rig = app.rig_info.as_mut().unwrap();
+        rig.status = RigStatus::Error;
+        rig.error_message = Some("Rig control service unavailable".into());
+        assert!(header_text_width(&app, 80).contains("Rig error"));
+    }
+
+    #[test]
     fn compact_header_keeps_important_status_visible() {
-        for width in [80, 100] {
+        for width in [80, 91, 92, 100] {
             let mut app = make_app();
             app.engine_status = EngineStatus::Connected;
             let text = header_text_width(&app, width);

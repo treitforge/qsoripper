@@ -12,6 +12,7 @@ using QsoRipper.Gui.Services;
 using QsoRipper.Gui.Utilities;
 using QsoRipper.Services;
 using QsoRipper.Shared.Formatting;
+using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Gui.ViewModels;
 
@@ -641,6 +642,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             {
                 StatusCode.Aborted when IsEditingExisting => "Update conflict. Your changes are still here. Review the latest QSO before retrying.",
                 StatusCode.Unimplemented when IsEditingExisting => "This engine does not support protected QSO edits. No update was sent.",
+                StatusCode.DeadlineExceeded or StatusCode.Unavailable when IsEditingExisting => QsoProtectedUpdate.UnknownOutcome,
                 _ => IsEditingExisting ? $"Update failed: {ex.Status.Detail}" : $"Error: {ex.Status.Detail}",
             };
         }
@@ -886,11 +888,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         SelectedBand = ProtoEnumDisplay.ForBand(qso.Band);
         SelectedMode = ProtoEnumDisplay.ForMode(qso.Mode);
         Submode = qso.Submode ?? string.Empty;
-        FrequencyMhz = qso.HasFrequencyHz ? FormatFrequencyMhz(qso.FrequencyHz)
-#pragma warning disable CS0612
-            : qso.HasFrequencyKhz ? FormatFrequencyMhz(qso.FrequencyKhz * 1000)
-#pragma warning restore CS0612
-            : string.Empty;
+        FrequencyMhz = FormatSourceFrequency(qso);
         RstSent = FormatRst(qso.RstSent);
         RstReceived = FormatRst(qso.RstReceived);
         TxPower = qso.TxPower ?? string.Empty;
@@ -1095,6 +1093,11 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
 
         var result = response.Result;
+        if (result is null || !LookupValidation.MatchesQuery(result, lookupCallsign))
+        {
+            ClearAppliedLookupFields();
+            return "Lookup error";
+        }
         if (result.State == LookupState.Found && result.Record is { } record)
         {
             ApplyLookup(record, lookupCallsign, refreshExisting: updateStatusText);
@@ -1257,7 +1260,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
                 {
                     working.FrequencyHz = hz;
 #pragma warning disable CS0612
-                    working.FrequencyKhz = (hz + 500) / 1000;
+                    working.FrequencyKhz = FrequencyFormatter.RoundToKhz(hz);
 #pragma warning restore CS0612
                 },
                 () =>
@@ -1378,7 +1381,8 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
 
         qso = working;
-        return true;
+        error = ContactValidation.GetError(working, _sourceQso);
+        return error is null;
     }
 
     private bool TryApplyStationSnapshot(QsoRecord qso, out string? error)
@@ -1513,16 +1517,8 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         return FrequencyFormatter.FormatMhz(hz);
     }
 
-    private static string FormatSourceFrequency(QsoRecord qso)
-    {
-        if (qso.HasFrequencyHz)
-        {
-            return FormatFrequencyMhz(qso.FrequencyHz);
-        }
-#pragma warning disable CS0612
-        return qso.HasFrequencyKhz ? FormatFrequencyMhz(qso.FrequencyKhz * 1000) : string.Empty;
-#pragma warning restore CS0612
-    }
+    private static string FormatSourceFrequency(QsoRecord qso) =>
+        FrequencyFormatter.TransmitHz(qso) is { } hz ? FormatFrequencyMhz(hz) : string.Empty;
 
     private static bool TryApplyOptionalRst(
         string value,

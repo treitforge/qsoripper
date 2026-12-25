@@ -15,6 +15,111 @@ namespace QsoRipper.Engine.DotNet.Tests;
 public sealed class ManagedLogQsoOnceTests
 {
     [Theory]
+    [InlineData("utc_end_timestamp")]
+    [InlineData("frequency_hz")]
+    [InlineData("frequency_rx_hz")]
+    [InlineData("frequency_khz")]
+    [InlineData("frequency_rx_khz")]
+    public async Task InconsistentContactIsRejectedBeforeInsertAndOnReplay(string field)
+    {
+        var storage = new MemoryStorage();
+        var state = CreateState(storage);
+        var request = Request(state.GetLogbookIdentity().LogbookId);
+        var qso = request.Qso;
+        qso.BandRx = Band._2M;
+        switch (field)
+        {
+            case "utc_end_timestamp":
+                qso.UtcEndTimestamp = qso.UtcTimestamp.Clone();
+                qso.UtcTimestamp.Nanos = 1;
+                break;
+            case "frequency_hz":
+                qso.FrequencyHz = 7_100_000;
+                break;
+            case "frequency_rx_hz":
+                qso.FrequencyRxHz = 435_000_000;
+                break;
+#pragma warning disable CS0612
+            case "frequency_khz":
+                qso.FrequencyKhz = 7_100;
+                break;
+            case "frequency_rx_khz":
+                qso.FrequencyRxKhz = 435_000;
+                break;
+#pragma warning restore CS0612
+        }
+        var error = Assert.Throws<InvalidOperationException>(() => state.LogQso(new LogQsoRequest { Qso = qso }));
+        Assert.Contains(field, error.Message, StringComparison.Ordinal);
+        var response = state.LogQsoOnce(request);
+        Assert.Equal(LogQsoOnceDisposition.Rejected, response.Disposition);
+        Assert.Equal(response, state.LogQsoOnce(request.Clone()));
+        Assert.Empty(await storage.Logbook.ListQsosAsync(new QsoListQuery()));
+    }
+
+    [Fact]
+    public void FrequencyValidationUsesExactHzAndAllowsUnmappedValues()
+    {
+        var state = CreateState(new MemoryStorage());
+        var qso = Request(state.GetLogbookIdentity().LogbookId).Qso;
+        qso.UtcEndTimestamp = qso.UtcTimestamp.Clone();
+        qso.FrequencyHz = 14_074_123;
+        qso.FrequencyRxHz = 435_000_000;
+#pragma warning disable CS0612
+        qso.FrequencyKhz = 7_100;
+        qso.FrequencyRxKhz = ulong.MaxValue;
+#pragma warning restore CS0612
+        var request = new LogQsoRequest { Qso = qso };
+        var id = state.LogQso(request).LocalId;
+        Assert.Equal(Band.Unspecified, state.GetQso(id)!.BandRx);
+        qso.FrequencyHz = 15_000_000;
+        Assert.NotEmpty(state.LogQso(request).LocalId);
+        qso.FrequencyHz = 0;
+        Assert.Contains("frequency_hz", Assert.Throws<InvalidOperationException>(() => state.LogQso(request)).Message, StringComparison.Ordinal);
+        qso.FrequencyHz = 14_000_000;
+        qso.ClearFrequencyRxHz();
+        Assert.Contains("frequency_rx_khz", Assert.Throws<InvalidOperationException>(() => state.LogQso(request)).Message, StringComparison.Ordinal);
+#pragma warning disable CS0612
+        qso.ClearFrequencyRxKhz();
+#pragma warning restore CS0612
+        qso.BandRx = (Band)99999;
+        Assert.Contains("band_rx", Assert.Throws<InvalidOperationException>(() => state.LogQso(request)).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CrossBandSatelliteContactAndLegacyEditsRemainPossible()
+    {
+        var storage = new MemoryStorage();
+        var state = CreateState(storage);
+        var request = Request(state.GetLogbookIdentity().LogbookId);
+        var qso = request.Qso;
+        qso.UtcEndTimestamp = qso.UtcTimestamp.Clone();
+        qso.UtcTimestamp.Seconds--;
+        qso.PropMode = "SAT";
+        qso.Band = Band._2M;
+        qso.FrequencyHz = 145_900_001;
+        qso.BandRx = Band._70Cm;
+        qso.FrequencyRxHz = 435_100_002;
+        qso.RstSent = new RstReport { Raw = "-10" };
+        var id = state.LogQsoOnce(request).LocalId;
+        var legacy = state.GetQso(id)!;
+        legacy.UtcEndTimestamp.Seconds -= 60;
+        legacy.FrequencyHz = 7_100_000;
+        await storage.Logbook.UpdateQsoAsync(legacy);
+        var draft = legacy.Clone();
+        draft.Comment = "corrected";
+        var result = state.MergeQsoUpdate(new MergeQsoUpdateRequest { BaseQso = legacy, Qso = draft });
+        Assert.Equal(legacy.UtcEndTimestamp, result.Qso.UtcEndTimestamp);
+        Assert.Equal(legacy.FrequencyHz, result.Qso.FrequencyHz);
+        draft.FrequencyHz++;
+        Assert.Throws<InvalidOperationException>(() => state.UpdateQso(new UpdateQsoRequest { Qso = draft }));
+        draft.FrequencyHz = 145_900_001;
+        draft.UtcEndTimestamp.Seconds++;
+        Assert.Throws<InvalidOperationException>(() => state.MergeQsoUpdate(new MergeQsoUpdateRequest { BaseQso = result.Qso, Qso = draft }));
+        draft.UtcEndTimestamp = draft.UtcTimestamp.Clone();
+        Assert.True(state.UpdateQso(new UpdateQsoRequest { Qso = draft }).Success);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task CompareAndSwapDetectsOptionalPresenceAndExactDoubleBits(bool sqlite)

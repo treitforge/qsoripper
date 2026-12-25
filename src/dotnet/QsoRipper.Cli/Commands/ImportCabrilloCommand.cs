@@ -5,6 +5,7 @@ using Grpc.Core;
 using Grpc.Net.Client;
 using QsoRipper.Domain;
 using QsoRipper.Services;
+using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Cli.Commands;
 
@@ -162,7 +163,7 @@ internal static class ImportCabrilloCommand
         return true;
     }
 
-    private static async Task<int> EnrichCompatibleEngineAsync(
+    internal static async Task<int> EnrichCompatibleEngineAsync(
         GrpcChannel channel,
         CabrilloConversionResult conversion,
         CancellationToken cancellationToken)
@@ -198,36 +199,52 @@ internal static class ImportCabrilloCommand
             {
                 var lookup = await lookupClient.LookupAsync(
                     new LookupRequest { Callsign = qso.WorkedCallsign },
+                    deadline: DateTime.UtcNow.AddSeconds(15),
                     cancellationToken: cancellationToken);
-                if (lookup.Result?.State != LookupState.Found || lookup.Result.Record is null)
+                var result = lookup.Result;
+                if (result?.State == LookupState.NotFound && LookupValidation.MatchesQuery(result, qso.WorkedCallsign))
                 {
                     notFound++;
                     continue;
                 }
+                if (result?.State != LookupState.Found || result.Record is null
+                    || !LookupValidation.MatchesQuery(result, qso.WorkedCallsign))
+                {
+                    errors++;
+                    Console.Error.WriteLine($"Lookup failed for {qso.WorkedCallsign}.");
+                    continue;
+                }
 
-                if (!MergeMissingEnrichment(qso, lookup.Result.Record))
+                var draft = qso.Clone();
+                if (!MergeMissingEnrichment(draft, result.Record))
                 {
                     continue;
                 }
 
-                var update = await logbookClient.UpdateQsoAsync(
-                    new UpdateQsoRequest { Qso = qso },
+                var update = await logbookClient.MergeQsoUpdateAsync(
+                    new MergeQsoUpdateRequest { BaseQso = qso, Qso = draft },
+                    deadline: DateTime.UtcNow.AddSeconds(15),
                     cancellationToken: cancellationToken);
-                if (update.Success)
+                if (update.Qso is { } saved && string.Equals(saved.LocalId, qso.LocalId, StringComparison.Ordinal))
                 {
                     changed++;
                 }
                 else
                 {
                     errors++;
-                    Console.Error.WriteLine($"Enrichment update failed for {qso.WorkedCallsign}: {update.Error}");
+                    Console.Error.WriteLine($"Could not confirm enrichment for {qso.WorkedCallsign}. Check the current QSO.");
                 }
+            }
+            catch (RpcException ex) when (ex.StatusCode == StatusCode.Unimplemented)
+            {
+                Console.Error.WriteLine("The engine does not support the lookup or protected QSO edits. Enrichment stopped.");
+                return 1;
             }
             catch (RpcException ex)
             {
                 errors++;
                 Console.Error.WriteLine(
-                    $"QRZ enrichment failed for {qso.WorkedCallsign}: {ex.Status.Detail} ({ex.StatusCode})");
+                    $"QRZ enrichment failed for {qso.WorkedCallsign}: {ex.StatusCode}");
             }
         }
 
@@ -244,7 +261,7 @@ internal static class ImportCabrilloCommand
             : $"{record.FirstName} {record.LastName}".Trim();
 
         changed |= FillString(qso.HasWorkedOperatorName, qso.WorkedOperatorName, fullName, value => qso.WorkedOperatorName = value);
-        changed |= FillString(qso.HasWorkedGrid, qso.WorkedGrid, record.GridSquare, value => qso.WorkedGrid = value);
+        changed |= LogQsoCommand.TryFillLookupGrid(qso, record);
         var country = !string.IsNullOrWhiteSpace(record.DxccCountryName)
             ? record.DxccCountryName
             : record.Country;

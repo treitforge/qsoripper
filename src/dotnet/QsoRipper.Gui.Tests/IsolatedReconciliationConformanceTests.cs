@@ -82,12 +82,16 @@ public sealed class IsolatedReconciliationConformanceTests
 
         var portableQso = await Get(client, saved.PortableId);
         Assert.Equal("FN31", portableQso.WorkedGrid);
+        Assert.Equal(Band._20M, portableQso.Band);
+        Assert.Equal(7_100_123ul, portableQso.FrequencyHz);
         Assert.True(portableQso.WorkedGridUnverified);
         portableQso.WorkedGridUnverified = false; // Simulate a legacy client that does not know this field.
         portableQso.Comment = "Legacy client edit";
         await client.UpdateQsoAsync(new UpdateQsoRequest { Qso = portableQso });
         portableQso = await Get(client, saved.PortableId);
         Assert.True(portableQso.WorkedGridUnverified);
+        Assert.Equal(Band._20M, portableQso.Band);
+        Assert.Equal(7_100_123ul, portableQso.FrequencyHz);
         portableQso.WorkedGrid = "CN87";
         await client.UpdateQsoAsync(new UpdateQsoRequest { Qso = portableQso });
         Assert.False((await Get(client, saved.PortableId)).WorkedGridUnverified);
@@ -262,7 +266,8 @@ public sealed class IsolatedReconciliationConformanceTests
     private static async Task<QsoRecord> ImportPortable(LogbookService.LogbookServiceClient client)
     {
         using var import = client.ImportAdif();
-        var adif = "<CALL:6>W1AW/8<GRIDSQUARE:4>FN31<QSO_DATE:8>20260415<TIME_ON:6>120000<BAND:3>20M<MODE:2>CW<EOR>";
+        // Preserve a legacy band mismatch during import, an engine switch, and an unrelated edit.
+        var adif = "<CALL:6>W1AW/8<GRIDSQUARE:4>FN31<QSO_DATE:8>20260415<TIME_ON:6>120000<BAND:3>20M<FREQ:8>7.100123<MODE:2>CW<EOR>";
         await import.RequestStream.WriteAsync(new ImportAdifRequest { Chunk = new AdifChunk { Data = ByteString.CopyFromUtf8(adif) } });
         await import.RequestStream.CompleteAsync();
         var response = await import.ResponseAsync;
@@ -276,6 +281,8 @@ public sealed class IsolatedReconciliationConformanceTests
         }
         var qso = Assert.Single(matches);
         Assert.True(qso.WorkedGridUnverified);
+        Assert.Equal(Band._20M, qso.Band);
+        Assert.Equal(7_100_123ul, qso.FrequencyHz);
         return qso;
     }
 

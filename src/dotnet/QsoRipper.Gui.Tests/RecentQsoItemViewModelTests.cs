@@ -10,6 +10,80 @@ namespace QsoRipper.Gui.Tests;
 public sealed class RecentQsoItemViewModelTests
 {
     [Fact]
+    public void UnrepresentableLegacyFrequencyCannotWrapOrChangeOnEdit()
+    {
+#pragma warning disable CS0612
+        var original = new QsoRecord
+        {
+            WorkedCallsign = "W1AW",
+            Mode = Mode.Cw,
+            Band = Band._20M,
+            FrequencyKhz = ulong.MaxValue,
+            UtcTimestamp = new Timestamp { Seconds = 1_767_225_599 },
+        };
+        var row = RecentQsoItemViewModel.FromQso(original);
+        Assert.Equal("-", row.Frequency);
+        row.Comment = "correction";
+        Assert.True(row.TryBuildUpdatedQso(out var saved, out var error), error);
+        Assert.Equal(ulong.MaxValue, saved!.FrequencyKhz);
+        Assert.False(saved.HasFrequencyHz);
+#pragma warning restore CS0612
+    }
+
+    [Fact]
+    public void CommentOnlyEditPreservesExactFieldsAndOptionalPresence()
+    {
+        var original = new QsoRecord
+        {
+            LocalId = "legacy",
+            WorkedCallsign = "W1AW/8",
+            Band = Band._20M,
+            Mode = Mode.Mfsk,
+            Submode = "FT4",
+            FrequencyHz = 7_100_123,
+            WorkedGrid = "en80",
+            WorkedGridUnverified = true,
+            ContestId = " event ",
+            WorkedCqZone = 0,
+            WorkedItuZone = 0,
+            WorkedDxcc = 0,
+            UtcTimestamp = new Timestamp { Seconds = 1_767_225_599, Nanos = 123 },
+            UtcEndTimestamp = new Timestamp { Seconds = 1_767_225_601, Nanos = 456 },
+        };
+        var row = RecentQsoItemViewModel.FromQso(original);
+        row.Comment = "changed";
+        Assert.True(row.TryBuildUpdatedQso(out var saved, out var error), error);
+        original.Comment = "changed";
+        Assert.Equal(original, saved);
+    }
+
+    [Fact]
+    public void InlineEditChecksChangedBandAndTimeAndClearsStaleSubmode()
+    {
+        var row = RecentQsoItemViewModel.FromQso(new QsoRecord
+        {
+            WorkedCallsign = "W1AW",
+            Band = Band._20M,
+            Mode = Mode.Mfsk,
+            Submode = "FT4",
+            FrequencyHz = 14_075_000,
+            UtcTimestamp = new Timestamp { Seconds = 1_767_225_599 },
+        });
+        row.Band = "40M";
+        Assert.False(row.TryBuildUpdatedQso(out _, out var error));
+        Assert.Contains("band", error, StringComparison.OrdinalIgnoreCase);
+        row.Frequency = "7.025.001";
+        row.UtcEndDisplay = "2025-12-31T22:42:00Z";
+        Assert.False(row.TryBuildUpdatedQso(out _, out error));
+        Assert.Contains("end", error, StringComparison.OrdinalIgnoreCase);
+        row.UtcEndDisplay = "2026-01-01T00:04:00Z";
+        row.Mode = "CW";
+        Assert.True(row.TryBuildUpdatedQso(out var updated, out error), error);
+        Assert.False(updated!.HasSubmode);
+        Assert.Equal(7_025_001ul, updated.FrequencyHz);
+    }
+
+    [Fact]
     public void GridRstColumnsUseStructuredRstWhenRawIsMissing()
     {
         var item = RecentQsoItemViewModel.FromQso(new QsoRecord

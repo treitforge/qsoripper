@@ -208,7 +208,10 @@ fn scientific_opt(x: f32) -> Value {
     if x.is_finite() {
         // Keep three significant digits.
         let formatted = format!("{x:.4e}");
-        formatted.parse::<f64>().map(Value::from).unwrap_or(json!(x))
+        formatted
+            .parse::<f64>()
+            .map(Value::from)
+            .unwrap_or(json!(x))
     } else {
         Value::Null
     }
@@ -366,7 +369,11 @@ fn mean_power_for_run(run: &Run, powers: &[f32], log_powers: &[f32]) -> (f32, f3
         return (0.0, 0.0);
     }
     let lin: f32 = powers[run.start_frame..end].iter().copied().sum::<f32>() / n as f32;
-    let lg: f32 = log_powers[run.start_frame..end].iter().copied().sum::<f32>() / n as f32;
+    let lg: f32 = log_powers[run.start_frame..end]
+        .iter()
+        .copied()
+        .sum::<f32>()
+        / n as f32;
     (lin, lg)
 }
 

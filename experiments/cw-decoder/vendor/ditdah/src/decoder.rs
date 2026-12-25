@@ -1179,7 +1179,7 @@ mod elem_gate_tests {
         let snrs = compute_element_snrs_db(&sig, &intervals, rate, 1.5);
         assert_eq!(snrs.len(), 2);
         for snr in &snrs {
-            assert!(*snr > 30.0, "expected high SNR for both, got {}", snr);
+            assert!(*snr > 30.0, "expected high SNR for both, got {snr}");
         }
     }
 

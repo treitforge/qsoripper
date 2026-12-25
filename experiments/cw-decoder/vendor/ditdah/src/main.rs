@@ -114,10 +114,10 @@ fn main() -> Result<()> {
             println!("Try using --verbose flag for detailed processing information");
         }
     } else {
-        println!("Decoded: {}", decoded_text);
+        println!("Decoded: {decoded_text}");
 
         if cli.time {
-            println!("Processing time: {:.2?}", duration);
+            println!("Processing time: {duration:.2?}");
         }
 
         if cli.verbose {
@@ -161,7 +161,7 @@ fn generate_wav_file(cli: &Cli, text: &str) -> Result<()> {
         // Show what the Morse pattern looks like
         let morse_pattern = text_to_morse_pattern(text);
         if !morse_pattern.is_empty() {
-            println!("Morse: {}", morse_pattern);
+            println!("Morse: {morse_pattern}");
         }
     }
 
@@ -235,7 +235,7 @@ fn text_to_morse_pattern(text: &str) -> String {
             if c == ' ' {
                 Some("  ".to_string())
             } else {
-                morse_map.get(&c).map(|&morse| format!("{} ", morse))
+                morse_map.get(&c).map(|&morse| format!("{morse} "))
             }
         })
         .collect::<String>()

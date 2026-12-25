@@ -367,6 +367,70 @@ Describe 'Win32 CLI publish/discovery path contract (WIN32-BUG-2)' {
     }
 }
 
+Describe 'Windows Cppcheck discovery' -Skip:(-not $IsWindows) {
+    BeforeAll {
+        $body = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'build.ps1') -Raw
+        $ast = [scriptblock]::Create($body).Ast
+        $definition = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Find-Cppcheck'
+        }, $false)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    It 'prefers PATH and falls back to the standard installation directories' {
+        $savedPath = $env:PATH
+        $savedPrograms = $env:ProgramFiles
+        $savedProgramsX86 = ${env:ProgramFiles(x86)}
+        try {
+            $env:PATH = $TestDrive
+            $env:ProgramFiles = Join-Path $TestDrive 'Program Files'
+            ${env:ProgramFiles(x86)} = Join-Path $TestDrive 'Program Files (x86)'
+            Find-Cppcheck | Should -BeNullOrEmpty
+            $x86 = New-Item -ItemType File -Path (Join-Path ${env:ProgramFiles(x86)} 'Cppcheck' 'cppcheck.exe') -Force
+            Find-Cppcheck | Should -Be $x86.FullName
+            $native = New-Item -ItemType File -Path (Join-Path $env:ProgramFiles 'Cppcheck' 'cppcheck.exe') -Force
+            Find-Cppcheck | Should -Be $native.FullName
+            $custom = New-Item -ItemType File -Path (Join-Path $TestDrive 'cppcheck.exe')
+            Find-Cppcheck | Should -Be $custom.FullName
+        }
+        finally {
+            $env:PATH = $savedPath
+            $env:ProgramFiles = $savedPrograms
+            ${env:ProgramFiles(x86)} = $savedProgramsX86
+        }
+    }
+}
+
+Describe 'CTest result summary' {
+    BeforeAll {
+        $ast = [scriptblock]::Create($global:BuildTestsTestScriptContent).Ast
+        foreach ($name in 'New-TestCounts', 'Get-CtestCounts') {
+            $definition = $ast.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+            }, $false)
+            . ([scriptblock]::Create($definition.Extent.Text))
+        }
+    }
+
+    It 'counts skipped tests separately with both CTest summary formats' -ForEach @(
+        @{ Summary = '100% tests passed out of 7'; Passed = 6; Failed = 0 }
+        @{ Summary = '100% tests passed, 0 tests failed out of 7'; Passed = 6; Failed = 0 }
+        @{ Summary = '86% tests passed, 1 tests failed out of 7'; Passed = 5; Failed = 1 }
+    ) {
+        $counts = Get-CtestCounts @(
+            '7/7 Test #7: win32-cli-fallback-integration ...........***Skipped   0.01 sec'
+            $Summary
+            '  7 - win32-cli-fallback-integration (Skipped)'
+        )
+        $counts.Passed | Should -Be $Passed
+        $counts.Failed | Should -Be $Failed
+        $counts.Skipped | Should -Be 1
+    }
+}
+
 Describe 'Local Visual Studio generator selection' {
 
     It 'prefers Visual Studio 2026 before Visual Studio 2022 for local builds' {
@@ -376,6 +440,11 @@ Describe 'Local Visual Studio generator selection' {
 
     It 'does not pin Win32 CI to Visual Studio 2022' {
         Assert-BuildNotMatches $global:BuildTestsWin32WorkflowContent 'Visual Studio 17 2022'
+    }
+
+    It 'lets test.ps1 select the installed generator by default' {
+        $parameters = [scriptblock]::Create($global:BuildTestsBuildAndTestContent).Ast.ParamBlock.Parameters
+        ($parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Win32Generator' }).DefaultValue.Value | Should -BeNullOrEmpty
     }
 }
 

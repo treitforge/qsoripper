@@ -13,7 +13,8 @@
     Build/test configuration. Default: Release.
 
 .PARAMETER Win32Generator
-    CMake generator for local Win32 tests. Default: Visual Studio 18 2026.
+    CMake generator for local Win32 tests. By default, test.ps1 tries
+    Visual Studio 2026 and then Visual Studio 2022.
 
 .EXAMPLE
     ./build-and-test.ps1
@@ -24,7 +25,7 @@ param(
     [ValidateSet('Release', 'Debug')]
     [string]$Configuration = 'Release',
 
-    [string]$Win32Generator = 'Visual Studio 18 2026'
+    [string]$Win32Generator = ''
 )
 
 $ErrorActionPreference = 'Stop'

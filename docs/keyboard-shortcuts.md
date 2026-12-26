@@ -28,6 +28,9 @@ shortcuts across surfaces.
 | Jump to mode | Alt+M | Alt+M | Alt+M | Consistent across all surfaces |
 | Open QSO Card | Alt+A or Ctrl+L | - | - | GUI only (overlay form). TUI/Win32 show fields inline |
 
+In Win32, the footer shows F10 Log for a new QSO.
+It shows F10 Update when you edit a saved QSO.
+
 ### Frequency entry
 
 All three surfaces accept decimal MHz and radio-style frequency values.
@@ -118,6 +121,10 @@ The engine uses the active station profile when you log a new QSO.
 An existing QSO keeps its original station callsign and snapshot.
 The TUI and Win32 station tabs show these values for reference.
 Only the engine can change QRZ links and LoTW confirmations.
+
+Win32 shows read-only values on a gray background.
+Use Tab to select a field.
+Use Left and Right to read a long value.
 
 ## System
 

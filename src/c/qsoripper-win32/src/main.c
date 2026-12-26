@@ -5008,6 +5008,37 @@ static void DrawCardPanel(HDC hdc, int x, int y, int w, int h,
         DrawText_A(hdc, x + cw, y + ch + 6, CLR_GRAY, subtitle);
 }
 
+static void DrawStoredValue(HDC hdc, enum Field field, int x, int y, int w, int h, int focused)
+{
+    FillRect_Color(hdc, x, y, w, h, CLR_BG);
+    DrawBox(hdc, x, y, w, h, focused ? CLR_HIGHLIGHT : CLR_FORM_BORDER);
+    const char *value = FieldBuffer(field);
+    if (!value || !value[0]) return;
+
+    RECT area = { x + 3, y + 2, x + w - 3, y + h - 2 };
+    WCHAR text[1024];
+    int len = (int)strlen(value);
+    int count = UiTextToWide(value, len, text, ARRAYSIZE(text));
+    if (!count) return;
+    SetTextColor(hdc, CLR_TEXT);
+    SetBkMode(hdc, TRANSPARENT);
+    if (!focused || g_state.field_all_selected) {
+        DrawTextW(hdc, text, count, &area, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        return;
+    }
+
+    /* Arrow keys can reveal a long value without an insertion cursor. */
+    int offset = 0;
+    int pos = g_state.cursor_pos[field];
+    if (pos > 0) {
+        int chars = pos >= len ? count : UiTextToWide(value, pos, NULL, 0);
+        SIZE extent;
+        if (GetTextExtentPoint32W(hdc, text, chars, &extent) && extent.cx > w - 6)
+            offset = extent.cx - (w - 6);
+    }
+    ExtTextOutW(hdc, area.left - offset, area.top, ETO_CLIPPED, &area, text, (UINT)count, NULL);
+}
+
 static void DrawAdvancedEditorField(HDC hdc, enum Field f, int x, int y,
                                     int label_w, int field_chars,
                                     int focused_form, int cw, int ch)
@@ -5016,9 +5047,12 @@ static void DrawAdvancedEditorField(HDC hdc, enum Field f, int x, int y,
     int box_w = field_chars * cw + 6;
     int box_h = ch + 4;
 
-    DrawLabelWithHotkey(hdc, x, y + 3, FieldIsEngineManaged(f) ? CLR_GRAY : CLR_LABEL, AdvancedFieldLabel(f),
+    int stored = FieldIsEngineManaged(f);
+    DrawLabelWithHotkey(hdc, x, y + 3, stored ? CLR_GRAY : CLR_LABEL, AdvancedFieldLabel(f),
                         FieldHotkey(f), cw, ch);
-    if (f == FIELD_BAND) {
+    if (stored) {
+        DrawStoredValue(hdc, f, field_x, y, box_w, box_h, focused_form && g_state.focused_field == f);
+    } else if (f == FIELD_BAND) {
         DrawCycleField(hdc, field_x, y, field_chars, g_state.band_requires_selection ? g_state.unsupported_band : BANDS[g_state.band_idx],
                        focused_form && g_state.focused_field == f, cw, ch);
     } else if (f == FIELD_MODE) {
@@ -5033,6 +5067,14 @@ static void DrawAdvancedEditorField(HDC hdc, enum Field f, int x, int y,
 
     SetRect(&g_state.field_rects[f], field_x, y, field_x + box_w, y + box_h);
 }
+
+#ifdef QSORIPPER_WIN32_TESTING
+void qsr_test_paint_advanced_field(HDC dc, enum Field field, int focused)
+{
+    g_state.focused_field = field;
+    DrawAdvancedEditorField(dc, field, 0, 0, 160, 16, focused, 8, 20);
+}
+#endif
 
 /* ── Drawing: Advanced card editor ─────────────────────────────────────── */
 
@@ -5367,6 +5409,15 @@ static int PaintRecentQsos(HDC hdc, int y_start, int w, int bottom)
 
 /* ── Drawing: Footer ───────────────────────────────────────────────────── */
 
+static const char *SaveShortcut(void)
+{
+    return g_state.editing_local_id[0] ? "F10 Update" : "F10 Log";
+}
+
+#ifdef QSORIPPER_WIN32_TESTING
+const char *qsr_test_save_shortcut(void) { return SaveShortcut(); }
+#endif
+
 static void PaintFooter(HDC hdc, int y, int w)
 {
     int cw = g_state.list_cw;
@@ -5381,7 +5432,7 @@ static void PaintFooter(HDC hdc, int y, int w)
     y += 2;
 
     const char *shortcuts[] = {
-        "Ctrl+Q Quit", "F1 Help", "F2 Advanced", "F10 Log", "Tab Next",
+        "Ctrl+Q Quit", "F1 Help", "F2 Advanced", SaveShortcut(), "Tab Next",
         "F3 List", "F4 Search", "F7 Timer", "F8 Rig", NULL
     };
     for (int i = 0; shortcuts[i]; i++) {

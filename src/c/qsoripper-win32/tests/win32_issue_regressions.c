@@ -105,6 +105,8 @@ int qsr_test_needs_band_or_mode_selection(void);
 void qsr_test_select_next_value(enum Field field);
 void qsr_test_set_time_off(const char *value);
 const char *qsr_test_get_status(void);
+void qsr_test_paint_advanced_field(HDC dc, enum Field field, int focused);
+const char *qsr_test_save_shortcut(void);
 int qsr_test_freq_field_width_chars(void);
 unsigned long long qsr_test_parse_freq_hz(const char *freq);
 int qsr_test_frequency_is_valid(const char *freq);
@@ -822,6 +824,60 @@ static int test_valid_frequency_forms_are_accepted(void)
     for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
         if (!qsr_test_frequency_is_valid(valid[i])) return fail("valid frequency was rejected");
     }
+    return 0;
+}
+
+static int test_save_shortcut_matches_contact(void)
+{
+    qsr_test_reset_state();
+    if (strcmp(qsr_test_save_shortcut(), "F10 Log")) return fail("new contact needs the log shortcut");
+    qsr_test_load_detail_values("20M", "CW");
+    if (strcmp(qsr_test_save_shortcut(), "F10 Update")) return fail("saved contact needs the update shortcut");
+    return 0;
+}
+
+static int test_stored_values_look_different_from_inputs(void)
+{
+    qsr_test_reset_state();
+    const char *json = "{\"qso\":{\"localId\":\"id-1\",\"workedCallsign\":\"K1ABC\","
+        "\"stationSnapshot\":{\"profileName\":\"Long station profile for field operation - CN87 Test Site\"}}}";
+    if (!qsr_test_cli_load_qso_json(json)) return fail("could not load the station profile");
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bitmap = CreateBitmap(320, 56, 1, 32, NULL);
+    if (!dc || !bitmap) {
+        if (dc) DeleteDC(dc);
+        if (bitmap) DeleteObject(bitmap);
+        return fail("could not create test surface");
+    }
+    HGDIOBJ previous = SelectObject(dc, bitmap);
+    qsr_test_paint_advanced_field(dc, FIELD_EQSL_SENT, 0);
+    COLORREF editable = GetPixel(dc, 280, 12);
+    qsr_test_paint_advanced_field(dc, FIELD_LOTW_SENT, 0);
+    COLORREF stored = GetPixel(dc, 280, 12);
+    COLORREF border = GetPixel(dc, 160, 12);
+    qsr_test_paint_advanced_field(dc, FIELD_SNAPSHOT_GRID, 1);
+    COLORREF focused = GetPixel(dc, 160, 12);
+    COLORREF caret = GetPixel(dc, 163, 12);
+
+    qsr_test_select_all_field(FIELD_SNAPSHOT_PROFILE);
+    qsr_test_paint_advanced_field(dc, FIELD_SNAPSHOT_PROFILE, 1);
+    /* Compare the prefix so removal of the ellipsis cannot pass this check. */
+    int copied = BitBlt(dc, 163, 30, 64, 20, dc, 163, 2, SRCCOPY);
+    qsr_test_select_next_value(FIELD_SNAPSHOT_PROFILE);
+    qsr_test_paint_advanced_field(dc, FIELD_SNAPSHOT_PROFILE, 1);
+    int scrolled = 0;
+    for (int y = 2; y < 22 && !scrolled; y++)
+        for (int x = 163; x < 227 && !scrolled; x++)
+            scrolled = GetPixel(dc, x, y) != GetPixel(dc, x, y + 28);
+
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    if (editable == CLR_INVALID || stored == CLR_INVALID || editable == stored)
+        return fail("LoTW confirmation looks like an editable eQSL input");
+    if (focused == border || caret != stored)
+        return fail("snapshot focus needs a border without an insertion cursor");
+    if (!copied || !scrolled) return fail("Right did not reveal more of the stored profile");
     return 0;
 }
 
@@ -1624,6 +1680,8 @@ int main(void)
     if (test_missing_frequency_and_reports_remain_empty() != 0) failures++;
     if (test_valid_frequency_forms_are_accepted() != 0) failures++;
     if (test_engine_managed_field_rejects_edits() != 0) failures++;
+    if (test_save_shortcut_matches_contact() != 0) failures++;
+    if (test_stored_values_look_different_from_inputs() != 0) failures++;
     if (test_freq_field_fits_vhf_radio_style_frequency() != 0) failures++;
     if (test_legacy_two_digit_radio_frequency_tail_still_parses() != 0) failures++;
     if (test_issue_263_log_is_non_blocking() != 0) failures++;

@@ -346,12 +346,12 @@
                     <CheckBox Content="LoTW sent"
                               IsEnabled="False"
                               IsThreeState="True"
-                              IsChecked="{Binding LotwSent, Mode=TwoWay}" />
+                              IsChecked="{Binding LotwSent, Mode=OneWay}" />
                     <CheckBox Grid.Column="1"
                               Content="LoTW received"
                               IsEnabled="False"
                               IsThreeState="True"
-                              IsChecked="{Binding LotwReceived, Mode=TwoWay}" />
+                              IsChecked="{Binding LotwReceived, Mode=OneWay}" />
                     <CheckBox Grid.Row="1"
                               Content="eQSL sent"
                               IsThreeState="True"
@@ -461,7 +461,12 @@
                       Classes="infoPanel">
                 <StackPanel Spacing="4">
                   <TextBlock Text="Local station snapshot" FontWeight="SemiBold" />
-                  <TextBlock Text="The engine captures these values from the active station profile. You cannot change them here." Opacity="0.72" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding StationSnapshotHint}" Opacity="0.85" TextWrapping="Wrap" />
+                  <Button x:Name="OpenStationProfileButton"
+                          AutomationProperties.AutomationId="OpenStationProfileButton"
+                          HorizontalAlignment="Left"
+                          Command="{Binding OpenStationProfileCommand}"
+                          Content="Open active station profile (Ctrl+,)" />
                 </StackPanel>
               </Border>
 
@@ -491,13 +496,13 @@
                 <StackPanel>
                   <TextBlock Classes="fieldLabel" Text="Snapshot station callsign" />
                   <TextBox x:Name="StationCallsignSnapshotBox" IsReadOnly="True"
-                           Text="{Binding SnapshotStationCallsign, Mode=TwoWay}"
+                           Text="{Binding SnapshotStationCallsign, Mode=OneWay}"
                            Classes="mono"
                            util:UpperCaseBehavior.IsEnabled="True" />
                 </StackPanel>
                 <StackPanel Grid.Column="1">
                   <TextBlock Classes="fieldLabel" Text="Snapshot operator callsign" />
-                  <TextBox Text="{Binding SnapshotOperatorCallsign, Mode=TwoWay}" Classes="mono" IsReadOnly="True"
+                  <TextBox Text="{Binding SnapshotOperatorCallsign, Mode=OneWay}" Classes="mono" IsReadOnly="True"
                            util:UpperCaseBehavior.IsEnabled="True" />
                 </StackPanel>
               </Grid>
@@ -507,13 +512,13 @@
                           IsVisible="{Binding ShowAdvancedStationFields}">
                 <TextBlock Classes="fieldLabel" Text="Snapshot profile" />
                 <TextBox x:Name="StationProfileBox" IsReadOnly="True"
-                         Text="{Binding SnapshotProfileName, Mode=TwoWay}" />
+                         Text="{Binding SnapshotProfileName, Mode=OneWay}" />
               </StackPanel>
 
               <StackPanel Grid.Row="2"
                           Grid.Column="0">
                 <TextBlock Classes="fieldLabel" Text="Snapshot operator name" />
-                <TextBox Text="{Binding SnapshotOperatorName, Mode=TwoWay}" IsReadOnly="True" />
+                <TextBox Text="{Binding SnapshotOperatorName, Mode=OneWay}" IsReadOnly="True" />
               </StackPanel>
 
               <Grid Grid.Row="2"
@@ -523,11 +528,11 @@
                     IsVisible="{Binding ShowAdvancedStationFields}">
                 <StackPanel>
                   <TextBlock Classes="fieldLabel" Text="Snapshot ARRL section" />
-                  <TextBox Text="{Binding SnapshotArrlSection, Mode=TwoWay}" Classes="mono" IsReadOnly="True" />
+                  <TextBox Text="{Binding SnapshotArrlSection, Mode=OneWay}" Classes="mono" IsReadOnly="True" />
                 </StackPanel>
                 <StackPanel Grid.Column="1">
                   <TextBlock Classes="fieldLabel" Text="Snapshot DXCC" />
-                  <TextBox Text="{Binding SnapshotDxcc, Mode=TwoWay}" Classes="mono" IsReadOnly="True" />
+                  <TextBox Text="{Binding SnapshotDxcc, Mode=OneWay}" Classes="mono" IsReadOnly="True" />
                 </StackPanel>
               </Grid>
 
@@ -537,11 +542,11 @@
                     ColumnSpacing="10">
                 <StackPanel>
                   <TextBlock Classes="fieldLabel" Text="Snapshot grid" />
-                  <TextBox Text="{Binding SnapshotGrid, Mode=TwoWay}" Classes="mono" IsReadOnly="True" />
+                  <TextBox Text="{Binding SnapshotGrid, Mode=OneWay}" Classes="mono" IsReadOnly="True" />
                 </StackPanel>
                 <StackPanel Grid.Column="1">
                   <TextBlock Classes="fieldLabel" Text="Snapshot country" />
-                  <TextBox Text="{Binding SnapshotCountry, Mode=TwoWay}" IsReadOnly="True" />
+                  <TextBox Text="{Binding SnapshotCountry, Mode=OneWay}" IsReadOnly="True" />
                 </StackPanel>
               </Grid>
 
@@ -552,11 +557,11 @@
                     IsVisible="{Binding ShowAdvancedStationFields}">
                 <StackPanel>
                   <TextBlock Classes="fieldLabel" Text="Snapshot CQ zone" />
-                  <TextBox Text="{Binding SnapshotCqZone, Mode=TwoWay}" Classes="mono" IsReadOnly="True" />
+                  <TextBox Text="{Binding SnapshotCqZone, Mode=OneWay}" Classes="mono" IsReadOnly="True" />
                 </StackPanel>
                 <StackPanel Grid.Column="1">
                   <TextBlock Classes="fieldLabel" Text="Snapshot ITU zone" />
-                  <TextBox Text="{Binding SnapshotItuZone, Mode=TwoWay}" Classes="mono" IsReadOnly="True" />
+                  <TextBox Text="{Binding SnapshotItuZone, Mode=OneWay}" Classes="mono" IsReadOnly="True" />
                 </StackPanel>
               </Grid>
 
@@ -566,11 +571,11 @@
                     ColumnSpacing="10">
                 <StackPanel>
                   <TextBlock Classes="fieldLabel" Text="Snapshot state" />
-                  <TextBox Text="{Binding SnapshotState, Mode=TwoWay}" IsReadOnly="True" />
+                  <TextBox Text="{Binding SnapshotState, Mode=OneWay}" IsReadOnly="True" />
                 </StackPanel>
                 <StackPanel Grid.Column="1">
                   <TextBlock Classes="fieldLabel" Text="Snapshot county" />
-                  <TextBox Text="{Binding SnapshotCounty, Mode=TwoWay}" IsReadOnly="True" />
+                  <TextBox Text="{Binding SnapshotCounty, Mode=OneWay}" IsReadOnly="True" />
                 </StackPanel>
               </Grid>
 
@@ -581,11 +586,11 @@
                     IsVisible="{Binding ShowAdvancedStationFields}">
                 <StackPanel>
                   <TextBlock Classes="fieldLabel" Text="Latitude" />
-                  <TextBox Text="{Binding SnapshotLatitude, Mode=TwoWay}" Classes="mono" IsReadOnly="True" />
+                  <TextBox Text="{Binding SnapshotLatitude, Mode=OneWay}" Classes="mono" IsReadOnly="True" />
                 </StackPanel>
                 <StackPanel Grid.Column="1">
                   <TextBlock Classes="fieldLabel" Text="Longitude" />
-                  <TextBox Text="{Binding SnapshotLongitude, Mode=TwoWay}" Classes="mono" IsReadOnly="True" />
+                  <TextBox Text="{Binding SnapshotLongitude, Mode=OneWay}" Classes="mono" IsReadOnly="True" />
                 </StackPanel>
               </Grid>
             </Grid>

@@ -107,6 +107,18 @@ Win32 users can use the CLI.
 Run `qsoripper-cli qso list --deleted --show-id` to find the local ID.
 Run `qsoripper-cli qso restore <local-id>` to restore the QSO.
 
+### Active station profile
+
+In the GUI, press Ctrl+, to open Settings on the Station tab.
+You can also select the station callsign in the status bar.
+In the QSO card, select Station and then Open active station profile.
+The card keeps your draft when you return.
+
+The engine uses the active station profile when you log a new QSO.
+An existing QSO keeps its original station callsign and snapshot.
+The TUI and Win32 station tabs show these values for reference.
+Only the engine can change QRZ links and LoTW confirmations.
+
 ## System
 
 | Action | GUI | TUI | Win32 | Notes |

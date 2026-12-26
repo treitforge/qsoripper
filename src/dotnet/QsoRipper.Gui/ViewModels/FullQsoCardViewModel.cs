@@ -104,7 +104,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
 
         SeedFromLogger(logger ?? throw new ArgumentNullException(nameof(logger)));
-        SeedFromStationProfile(activeStationProfile);
+        RefreshStationPreview(activeStationProfile);
         InitializeStationTabState();
         _initialized = true;
     }
@@ -123,6 +123,10 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     public IReadOnlyList<string> QslStatusOptions { get; } = QslStatusLabels;
 
     public bool IsEditingExisting => _sourceQso is not null;
+    public IRelayCommand? OpenStationProfileCommand { get; internal set; }
+    public string StationSnapshotHint => IsEditingExisting
+        ? "This QSO keeps its original station data. Profile changes apply to new QSOs."
+        : "The engine uses the active station profile when you log this QSO.";
     public bool HasPendingCreate => _pendingCreate is not null;
     public string CardTitle => IsEditingExisting ? "QSO Card - Edit" : "QSO Card - New";
     public string CardSubtitle => IsEditingExisting
@@ -835,48 +839,29 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
     }
 
-    private void SeedFromStationProfile(StationProfile? profile)
+    internal void RefreshStationPreview(StationProfile? profile)
     {
-        if (profile is null)
+        // A retry must keep the payload of its original operation.
+        if (IsEditingExisting || HasPendingCreate || IsSaving || _createFinished)
         {
             return;
         }
 
-        StationCallsign = FirstNonBlank(StationCallsign, profile.StationCallsign) ?? string.Empty;
-        SnapshotProfileName = FirstNonBlank(SnapshotProfileName, profile.ProfileName) ?? string.Empty;
-        SnapshotStationCallsign = FirstNonBlank(SnapshotStationCallsign, profile.StationCallsign) ?? string.Empty;
-        SnapshotOperatorCallsign = FirstNonBlank(SnapshotOperatorCallsign, profile.OperatorCallsign) ?? string.Empty;
-        SnapshotOperatorName = FirstNonBlank(SnapshotOperatorName, profile.OperatorName) ?? string.Empty;
-        SnapshotGrid = FirstNonBlank(SnapshotGrid, profile.Grid) ?? string.Empty;
-        SnapshotCounty = FirstNonBlank(SnapshotCounty, profile.County) ?? string.Empty;
-        SnapshotState = FirstNonBlank(SnapshotState, profile.State) ?? string.Empty;
-        SnapshotCountry = FirstNonBlank(SnapshotCountry, profile.Country) ?? string.Empty;
-        SnapshotArrlSection = FirstNonBlank(SnapshotArrlSection, profile.ArrlSection) ?? string.Empty;
-
-        if (string.IsNullOrWhiteSpace(SnapshotDxcc) && profile.HasDxcc)
-        {
-            SnapshotDxcc = profile.Dxcc.ToString(CultureInfo.InvariantCulture);
-        }
-
-        if (string.IsNullOrWhiteSpace(SnapshotCqZone) && profile.HasCqZone)
-        {
-            SnapshotCqZone = profile.CqZone.ToString(CultureInfo.InvariantCulture);
-        }
-
-        if (string.IsNullOrWhiteSpace(SnapshotItuZone) && profile.HasItuZone)
-        {
-            SnapshotItuZone = profile.ItuZone.ToString(CultureInfo.InvariantCulture);
-        }
-
-        if (string.IsNullOrWhiteSpace(SnapshotLatitude) && profile.HasLatitude)
-        {
-            SnapshotLatitude = profile.Latitude.ToString("0.####", CultureInfo.InvariantCulture);
-        }
-
-        if (string.IsNullOrWhiteSpace(SnapshotLongitude) && profile.HasLongitude)
-        {
-            SnapshotLongitude = profile.Longitude.ToString("0.####", CultureInfo.InvariantCulture);
-        }
+        StationCallsign = profile?.StationCallsign ?? string.Empty;
+        SnapshotProfileName = profile?.ProfileName ?? string.Empty;
+        SnapshotStationCallsign = StationCallsign;
+        SnapshotOperatorCallsign = profile?.OperatorCallsign ?? string.Empty;
+        SnapshotOperatorName = profile?.OperatorName ?? string.Empty;
+        SnapshotGrid = profile?.Grid ?? string.Empty;
+        SnapshotCounty = profile?.County ?? string.Empty;
+        SnapshotState = profile?.State ?? string.Empty;
+        SnapshotCountry = profile?.Country ?? string.Empty;
+        SnapshotArrlSection = profile?.ArrlSection ?? string.Empty;
+        SnapshotDxcc = profile?.HasDxcc == true ? profile.Dxcc.ToString(CultureInfo.InvariantCulture) : string.Empty;
+        SnapshotCqZone = profile?.HasCqZone == true ? profile.CqZone.ToString(CultureInfo.InvariantCulture) : string.Empty;
+        SnapshotItuZone = profile?.HasItuZone == true ? profile.ItuZone.ToString(CultureInfo.InvariantCulture) : string.Empty;
+        SnapshotLatitude = profile?.HasLatitude == true ? profile.Latitude.ToString("0.####", CultureInfo.InvariantCulture) : string.Empty;
+        SnapshotLongitude = profile?.HasLongitude == true ? profile.Longitude.ToString("0.####", CultureInfo.InvariantCulture) : string.Empty;
     }
 
     private void SeedFromQso(QsoRecord qso)

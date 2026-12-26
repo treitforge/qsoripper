@@ -4828,7 +4828,7 @@ static const char *ADV_TAB_DESCRIPTIONS[] = {
     "Worked operator lookup, location, DXCC, zone and award fields",
     "QSL workflow, LoTW/eQSL status and QRZ log identifiers",
     "Contest identifiers, serial numbers, exchange text, propagation and satellite details",
-    "Station profile snapshot fields captured with the contact",
+    "Read-only. For new QSOs, open Settings (Ctrl+,) in the GUI.",
     "CW decode speed and transcript text",
     "Engine metadata and extra ADIF fields"
 };

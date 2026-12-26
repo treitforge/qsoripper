@@ -1130,7 +1130,16 @@
                        MaxWidth="140"
                        Opacity="0.70" />
             <TextBlock Text="│" Opacity="0.30" FontSize="11" />
-            <TextBlock Text="{Binding ActiveStationText}" FontSize="11.5" Foreground="#FFB347" TextTrimming="CharacterEllipsis" MaxWidth="180" />
+            <Button x:Name="ActiveStationButton"
+                    AutomationProperties.AutomationId="ActiveStationButton"
+                    AutomationProperties.Name="Open active station profile"
+                    Command="{Binding OpenSettingsCommand}"
+                    ToolTip.Tip="Open active station profile (Ctrl+,)"
+                    Padding="2,0" MinHeight="0" VerticalAlignment="Center"
+                    Background="Transparent" BorderThickness="0">
+              <TextBlock Text="{Binding ActiveStationText}" FontSize="11.5" TextDecorations="Underline"
+                         TextTrimming="CharacterEllipsis" MaxWidth="180" />
+            </Button>
             <TextBlock Text="│" Opacity="0.30" FontSize="11" />
             <TextBlock Text="{Binding ActiveProfileText}" FontSize="11.5" TextTrimming="CharacterEllipsis" MaxWidth="180" Opacity="0.70" />
             <TextBlock Text="│" Opacity="0.30" FontSize="11" />

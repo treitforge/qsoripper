@@ -308,6 +308,11 @@ Updates an existing QSO record by `local_id`.
    Clients that need the stored row call `GetQso`.
 
 The engine preserves all engine-owned fields from the existing row.
+These fields include `local_id`, `station_callsign`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
+They also include sync state, delete state, and optional QRZ linkage.
+When a client shows the station callsign, station snapshot, QRZ links, or LoTW confirmations, it must make these values read-only.
+The operator can change the active station profile for new QSOs without changing an existing QSO.
+
 For an RST component that a client changes, apply the `LogQso` range rules.
 The engine MUST preserve an unchanged legacy component even if it is outside those ranges.
 The engine MUST preserve an unchanged nonfinite legacy worked coordinate.
@@ -316,8 +321,6 @@ Check the time pair, transmit values, and receive values as three independent gr
 Apply the time and frequency rules only to groups that changed.
 Use the stored record for this comparison.
 These client validation rules do not change ADIF import behavior.
-These fields include `local_id`, `station_callsign`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
-They also include sync state, delete state, and optional QRZ linkage.
 The engine resolves records only by `local_id`.
 A missing ID is `INVALID_ARGUMENT`.
 An unknown ID is `NOT_FOUND`.

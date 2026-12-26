@@ -536,11 +536,22 @@ mod tests {
 
     #[test]
     fn render_advanced_station_tab() {
-        let mut terminal = make_terminal();
         let mut app = make_app();
         app.view = View::Advanced;
         app.form.advanced_tab = AdvancedTab::Station;
-        terminal.draw(|f| super::render_ui(&app, f)).unwrap();
+        for size in [(80, 24), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+            for saved in [false, true] {
+                app.editing_local_id = saved.then(|| "qso".into());
+                app.form.snapshot_grid = if saved { "CN87".into() } else { String::new() };
+                terminal.draw(|f| super::render_ui(&app, f)).unwrap();
+                let screen = screen_text(&terminal);
+                assert!(
+                    screen.contains("Read-only. For new QSOs, open Settings (Ctrl+,) in the GUI.")
+                );
+                assert_eq!(screen.contains("CN87"), saved);
+            }
+        }
     }
 
     #[test]

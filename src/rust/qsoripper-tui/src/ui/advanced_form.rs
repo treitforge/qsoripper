@@ -85,7 +85,9 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
     } else {
         "New contact"
     };
-    let subtitle = if app.editing_local_id.is_some() {
+    let subtitle = if app.form.advanced_tab == AdvancedTab::Station {
+        "Read-only. For new QSOs, open Settings (Ctrl+,) in the GUI."
+    } else if app.editing_local_id.is_some() {
         "F10 updates, Esc/F2 returns to normal entry"
     } else {
         "Alt+1 to Alt+7 selects a section. Esc or F2 returns to entry."

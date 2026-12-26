@@ -1274,11 +1274,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
             vm = FullQsoCardViewModel.ForNew(_engine, Logger, _activeStationProfile?.Clone());
         }
 
-        vm.ConflictPresenter = ConflictPresenter;
-        vm.CloseRequested += OnFullQsoCardCloseRequested;
-        vm.Saved += OnFullQsoCardSaved;
-        FullQsoCard = vm;
-        IsFullQsoCardOpen = true;
+        ShowQsoCard(vm);
     }
 
     private bool OpenRejectedQsoCard(PendingQsoOperation operation)
@@ -1288,12 +1284,19 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
             return false;
         }
         var card = FullQsoCardViewModel.ForRestoredNew(_engine, Logger, operation);
+        card.RefreshStationPreview(_activeStationProfile);
+        ShowQsoCard(card);
+        return true;
+    }
+
+    private void ShowQsoCard(FullQsoCardViewModel card)
+    {
+        card.OpenStationProfileCommand = OpenSettingsCommand;
         card.ConflictPresenter = ConflictPresenter;
         card.CloseRequested += OnFullQsoCardCloseRequested;
         card.Saved += OnFullQsoCardSaved;
         FullQsoCard = card;
         IsFullQsoCardOpen = true;
-        return true;
     }
 
     [RelayCommand]
@@ -1858,7 +1861,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         _spaceWeatherTimer.Start();
         await Task.Yield();
 
-        if (IsWizardOpen)
+        if (IsWizardOpen || IsFullQsoCardOpen)
         {
             return;
         }
@@ -1921,6 +1924,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
     {
         var activeProfile = status.StationProfile;
         _activeStationProfile = activeProfile?.Clone();
+        FullQsoCard?.RefreshStationPreview(activeProfile);
         ActiveLogText = BuildLogText(status);
         ActiveProfileText = BuildProfileText(activeProfile);
         ActiveStationText = BuildStationText(activeProfile);

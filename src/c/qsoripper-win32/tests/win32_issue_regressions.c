@@ -827,11 +827,20 @@ static int test_valid_frequency_forms_are_accepted(void)
 
 static int test_engine_managed_field_rejects_edits(void)
 {
-    qsr_test_reset_state();
-    qsr_test_select_all_field(FIELD_SNAPSHOT_GRID);
-    qsr_test_insert_char(FIELD_SNAPSHOT_GRID, 'X');
-    if (strstr(qsr_test_get_status(), "managed by the engine") == NULL)
-        return fail("engine-managed field accepted input");
+    const enum Field fields[] = {
+        FIELD_STATION_CALLSIGN, FIELD_LOTW_SENT, FIELD_LOTW_RCVD, FIELD_QRZ_LOG_ID, FIELD_QRZ_BOOK_ID,
+        FIELD_SNAPSHOT_STATION_CALLSIGN, FIELD_SNAPSHOT_OPERATOR_CALLSIGN, FIELD_SNAPSHOT_PROFILE,
+        FIELD_SNAPSHOT_OPERATOR_NAME, FIELD_SNAPSHOT_GRID, FIELD_SNAPSHOT_COUNTRY, FIELD_SNAPSHOT_STATE,
+        FIELD_SNAPSHOT_COUNTY, FIELD_SNAPSHOT_ARRL_SECTION, FIELD_SNAPSHOT_DXCC, FIELD_SNAPSHOT_CQ_ZONE,
+        FIELD_SNAPSHOT_ITU_ZONE, FIELD_SNAPSHOT_LATITUDE, FIELD_SNAPSHOT_LONGITUDE
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        qsr_test_reset_state();
+        qsr_test_select_all_field(fields[i]);
+        qsr_test_insert_char(fields[i], 'X');
+        if (strstr(qsr_test_get_status(), "managed by the engine") == NULL)
+            return fail("engine-managed field accepted input");
+    }
     return 0;
 }
 

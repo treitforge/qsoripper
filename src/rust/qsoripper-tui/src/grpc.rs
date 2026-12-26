@@ -836,6 +836,8 @@ pub(crate) async fn delete_qso(channel: Channel, local_id: &str) -> anyhow::Resu
         local_id: local_id.to_string(),
         delete_from_qrz: false,
     };
+    let mut request = tonic::Request::new(request);
+    request.set_timeout(std::time::Duration::from_secs(15));
     if !client.delete_qso(request).await?.into_inner().success {
         bail!("The engine did not delete the QSO");
     }
@@ -859,16 +861,27 @@ pub(crate) async fn restore_qso(channel: Channel, local_id: String) -> anyhow::R
     Ok(())
 }
 
-/// Permanently purge all soft-deleted QSOs and return the number of records removed.
-pub(crate) async fn purge_deleted_qsos(channel: Channel) -> anyhow::Result<u32> {
+/// Limit the purge to the reviewed rows. An empty list would select the entire logbook.
+pub(crate) async fn purge_deleted_qsos(
+    channel: Channel,
+    local_ids: Vec<String>,
+) -> anyhow::Result<u32> {
+    if local_ids.is_empty() || local_ids.iter().any(|id| id.trim().is_empty()) {
+        bail!("No eligible QSOs to purge");
+    }
     let mut client = LogbookServiceClient::new(channel);
     let request = PurgeDeletedQsosRequest {
-        local_ids: vec![],
+        local_ids,
         older_than: None,
         include_pending_remote_deletes: false,
         confirm: true,
     };
+    let mut request = tonic::Request::new(request);
+    request.set_timeout(std::time::Duration::from_secs(15));
     let response = client.purge_deleted_qsos(request).await?.into_inner();
+    if !response.error_summary.is_empty() {
+        bail!("The engine reported a purge error");
+    }
     Ok(response.purged_count)
 }
 

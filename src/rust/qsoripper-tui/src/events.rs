@@ -84,13 +84,11 @@ pub(crate) enum AppEvent {
     /// A QSO was successfully deleted; value is the deleted local ID.
     QsoDeleted(String),
     /// A QSO deletion attempt failed; value is the human-readable error message.
-    QsoDeleteFailed(String),
+    QsoDeleteFailed,
     TrashListed(u64, Option<Vec<crate::trash::Row>>),
     RestoreFinished(bool),
-    /// All soft-deleted QSOs were permanently purged; value is the purged count.
-    PurgeComplete(u32),
-    /// A purge attempt failed; value is the human-readable error message.
-    PurgeFailed(String),
+    /// An absent count means the engine did not confirm the purge.
+    PurgeFinished(Option<u32>),
     /// Refreshed snapshot of recent QSOs.
     RecentQsos(Vec<RecentQso>),
     /// A recent QSO list request failed.

@@ -8,7 +8,7 @@ use qsoripper_core::proto::qsoripper::{
 use crate::form::LogForm;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     widgets::{Block, Clear, Paragraph, Wrap},
     Frame,
 };
@@ -204,11 +204,7 @@ pub(crate) fn render(
                 _ => "Not selected",
             }
         ))
-        .style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
+        .style(Style::default().add_modifier(Modifier::BOLD)),
         header,
     );
     let mut text = String::new();

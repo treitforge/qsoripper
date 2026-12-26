@@ -49,6 +49,12 @@ Use Left, Right, Home, and End to move the search cursor.
 The list marks a callsign that is too long for its column.
 Open the QSO to see the full callsign.
 
+Press Ctrl+A to select the text in an entry field.
+Press Ctrl+U to clear the field.
+Ctrl+H and Ctrl+Backspace also clear the field when the terminal sends the control key.
+Some terminals send a plain Backspace instead.
+In that case, Backspace deletes one character or the selected text.
+
 ### Callsign lookup for a saved QSO
 
 The TUI shows stored fields when you open a QSO.
@@ -90,6 +96,12 @@ The active log excludes deleted QSOs.
 Trash shows the deletion time and pending QRZ deletes.
 Restore cancels a pending delete.
 You cannot restore a QSO after a purge.
+
+In the TUI, press P in Trash to review the number of QSOs for permanent deletion.
+The purge excludes QSOs with pending QRZ deletes.
+Press Y to confirm the purge.
+Press Esc or N to cancel.
+Enter does not confirm a purge.
 
 Win32 users can use the CLI.
 Run `qsoripper-cli qso list --deleted --show-id` to find the local ID.

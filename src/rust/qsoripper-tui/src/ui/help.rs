@@ -15,6 +15,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, scroll: u16) {
 
     let block = Block::bordered()
         .title(" Help - Up/Down scroll, Esc closes ")
+        .title_style(super::TITLE)
         .border_style(
             Style::default()
                 .fg(Color::Yellow)
@@ -42,27 +43,23 @@ pub(super) fn max_scroll(terminal_height: u16) -> u16 {
     u16::try_from(max).unwrap_or(u16::MAX)
 }
 
+fn binding(key: &'static str, desc: &'static str) -> Line<'static> {
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(key, super::EMPHASIS),
+        Span::raw("   "),
+        Span::raw(desc),
+    ])
+}
+
 fn help_lines() -> Vec<Line<'static>> {
-    let key_style = Style::default()
-        .fg(Color::Yellow)
-        .add_modifier(Modifier::BOLD);
-    let desc_style = Style::default().fg(Color::Gray);
-    let head_style = Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::BOLD);
-
-    let mut lines: Vec<Line> = vec![Line::raw("")];
-
-    let section = |title: &'static str| Line::from(vec![Span::styled(title, head_style)]);
-
-    let binding = |key: &'static str, desc: &'static str| {
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(key, key_style),
-            Span::raw("   "),
-            Span::styled(desc, desc_style),
-        ])
+    let section = |title: &'static str| {
+        Line::styled(
+            title,
+            Style::default().add_modifier(Modifier::UNDERLINED | Modifier::BOLD),
+        )
     };
+    let mut lines = vec![Line::raw("")];
 
     lines.push(section("  Navigation"));
     lines.push(binding("Tab / Shift+Tab  ", "Next / previous field"));
@@ -77,7 +74,10 @@ fn help_lines() -> Vec<Line<'static>> {
         "Alt+1..7 / F5/F6 ",
         "Switch advanced card sections",
     ));
-    lines.push(binding("F10 / Alt+Enter  ", "Log the QSO"));
+    lines.push(binding(
+        "F10 / Alt+Enter  ",
+        "Log a new QSO or update the open QSO",
+    ));
     lines.push(binding(
         "F11              ",
         "Review unresolved remote uploads",
@@ -96,7 +96,11 @@ fn help_lines() -> Vec<Line<'static>> {
         "Toggle rig control (read freq/mode from radio)",
     ));
     lines.push(binding("Esc              ", "Clear the current QSO"));
-    lines.push(binding("Ctrl+Backspace   ", "Clear the focused field"));
+    lines.push(binding("Ctrl+A           ", "Select the text in the field"));
+    lines.push(binding(
+        "Ctrl+U           ",
+        "Clear field (also Ctrl+Backspace or Ctrl+H)",
+    ));
     lines.push(binding(
         "Ctrl+L           ",
         "Look up this call. Keep saved fields unchanged.",
@@ -134,15 +138,16 @@ fn help_lines() -> Vec<Line<'static>> {
         "Ctrl+T           ",
         "Open trash. R restores a QSO after confirmation.",
     ));
-    lines.push(binding("P                ", "Purge all trashed QSOs"));
+    lines.push(binding(
+        "P in Trash       ",
+        "Review a purge. Y confirms. Esc cancels.",
+    ));
     lines.push(binding("Esc / F3         ", "Return focus to form"));
     lines.push(Line::raw(""));
 
     lines.push(Line::from(Span::styled(
         "       Up/Down scroll, Esc or F1 closes",
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::ITALIC),
+        Style::default().add_modifier(Modifier::ITALIC),
     )));
 
     lines

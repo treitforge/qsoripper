@@ -2,62 +2,77 @@
 
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
 };
 
-/// Render the key-binding hint footer into `area`.
-pub(super) fn render(frame: &mut Frame, area: Rect) {
-    let full_hints: &[(&str, &str)] = &[
-        ("Tab", "Next field"),
-        ("\u{2190}/\u{2192}", "Cycle Band/Mode"),
-        ("F1", "Help"),
-        ("F2", "Advanced"),
-        ("F3", "QSO List"),
-        ("F4", "Search"),
-        ("F5/F6", "Adv tabs"),
-        ("F8", "Rig ctrl"),
-        ("F10", "Log QSO (Alt+Enter)"),
-        ("F11", "Uploads"),
-        ("Esc", "Clear QSO"),
-        ("Ctrl+Bksp", "Clear field"),
-        ("Ctrl+Q", "Quit"),
-    ];
+use crate::app::{App, View};
 
-    let compact_hints: &[(&str, &str)] = &[
-        ("Tab", "Next"),
-        ("F1", "Help"),
-        ("F2", "Card"),
-        ("F3", "List"),
-        ("F4", "Find"),
-        ("F10", "Log"),
-        ("Esc", "Clear"),
-        ("Ctrl+Q", "Quit"),
-    ];
-    let hints = if area.width < 186 {
-        compact_hints
+/// Only advertise keys that act on the visible selection or form.
+pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
+    let save = if app.editing_local_id.is_some() {
+        "Update QSO"
     } else {
-        full_hints
+        "Log QSO"
+    };
+    let hints: &[(&str, &str)] = if app.search_focused {
+        &[
+            ("F1", "Help"),
+            ("Home/End", "Move"),
+            ("Enter", "List"),
+            ("Tab", "Form"),
+            ("Esc", "Clear"),
+            ("Ctrl+Q", "Quit"),
+        ]
+    } else if app.qso_list_focused {
+        &[
+            ("F1", "Help"),
+            ("Enter", "Load"),
+            ("F2", "Card"),
+            ("F4", "Find"),
+            ("D", "Delete"),
+            ("Esc", "Form"),
+            ("Ctrl+Q", "Quit"),
+        ]
+    } else if matches!(app.view, View::Advanced) {
+        &[
+            ("F1", "Help"),
+            ("F5/F6", "Tabs"),
+            ("Tab", "Field"),
+            ("F10", save),
+            ("Esc", "Return"),
+            ("Ctrl+Q", "Quit"),
+        ]
+    } else {
+        &[
+            ("F1", "Help"),
+            ("F2", "Card"),
+            ("F3", "List"),
+            ("F4", "Find"),
+            ("F8", "Rig"),
+            ("F10", save),
+            ("Ctrl+Q", "Quit"),
+        ]
     };
 
-    let mut spans: Vec<Span> = Vec::new();
-    for (i, (key, desc)) in hints.iter().enumerate() {
+    render_hints(frame, area, hints);
+}
+
+pub(super) fn render_hints(frame: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
+    let mut spans = Vec::with_capacity(hints.len() * 4);
+    for (i, &(key, desc)) in hints.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("  "));
         }
         spans.push(Span::styled(
-            *key,
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            key,
+            Style::default().fg(Color::Black).bg(Color::Cyan),
         ));
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(*desc, Style::default().fg(Color::DarkGray)));
+        spans.push(Span::raw(desc));
     }
-
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -72,7 +87,13 @@ mod tests {
             let backend = TestBackend::new(width, 1);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal
-                .draw(|frame| super::render(frame, Rect::new(0, 0, width, 1)))
+                .draw(|frame| {
+                    super::render(
+                        &crate::app::App::new(String::new()),
+                        frame,
+                        Rect::new(0, 0, width, 1),
+                    );
+                })
                 .unwrap();
             let text: String = terminal
                 .backend()

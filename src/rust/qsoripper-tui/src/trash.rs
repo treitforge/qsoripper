@@ -54,6 +54,8 @@ enum Phase {
     Ready,
     Confirm,
     Restoring,
+    ConfirmPurge,
+    Purging,
     Unavailable,
 }
 
@@ -86,7 +88,10 @@ impl Trash {
     }
 
     pub(crate) fn refresh(&mut self, tx: &UnboundedSender<AppEvent>, channel: &Channel) {
-        if matches!(self.phase, Phase::Confirm | Phase::Restoring) {
+        if matches!(
+            self.phase,
+            Phase::Confirm | Phase::Restoring | Phase::ConfirmPurge | Phase::Purging
+        ) {
             return;
         }
         self.phase = Phase::Loading;
@@ -112,6 +117,7 @@ impl Trash {
             self.phase = Phase::Unavailable;
             return;
         };
+        rows.retain(|row| !row.id.trim().is_empty());
         rows.sort_by(|a, b| b.deleted.cmp(&a.deleted));
         let selected = self
             .rows
@@ -132,13 +138,61 @@ impl Trash {
         };
     }
 
+    pub(crate) fn purged(&mut self, count: Option<u32>) {
+        self.phase = Phase::Ready;
+        self.message = count.map_or_else(
+            || "Purge unconfirmed. Check trash before retrying.".into(),
+            |count| match count {
+                1 => "Purged 1 QSO.".into(),
+                _ => format!("Purged {count} QSOs."),
+            },
+        );
+    }
+
+    fn purge_ids(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| !row.pending && !row.id.trim().is_empty())
+            .map(|row| row.id.clone())
+            .collect()
+    }
+
+    fn confirm_purge(&mut self, key: KeyEvent, tx: &UnboundedSender<AppEvent>, channel: &Channel) {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'N')) {
+            self.phase = Phase::Ready;
+        } else if matches!(key.code, KeyCode::Char('y' | 'Y'))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+        {
+            self.phase = Phase::Purging;
+            let ids = self.purge_ids();
+            let tx = tx.clone();
+            let channel = channel.clone();
+            tokio::spawn(async move {
+                let count = timeout(
+                    Duration::from_secs(16),
+                    grpc::purge_deleted_qsos(channel, ids),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                let _ = tx.send(AppEvent::PurgeFinished(count));
+            });
+        }
+    }
+
     pub(crate) fn handle_key(
         &mut self,
         key: KeyEvent,
         tx: &UnboundedSender<AppEvent>,
         channel: &Channel,
     ) {
-        if self.phase == Phase::Restoring {
+        if matches!(self.phase, Phase::Restoring | Phase::Purging) {
+            return;
+        }
+        if self.phase == Phase::ConfirmPurge {
+            self.confirm_purge(key, tx, channel);
             return;
         }
         if self.phase == Phase::Confirm {
@@ -187,6 +241,17 @@ impl Trash {
             KeyCode::PageDown => self.selected = (self.selected + 10).min(last),
             KeyCode::Home => self.selected = 0,
             KeyCode::End => self.selected = last,
+            KeyCode::Char('p' | 'P')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                if self.rows.len() == self.pending {
+                    self.message = "No eligible QSOs. Pending QRZ deletes stay in trash.".into();
+                    return;
+                }
+                self.phase = Phase::ConfirmPurge;
+            }
             KeyCode::Char('r' | 'R')
                 if !key
                     .modifiers
@@ -254,6 +319,15 @@ impl Trash {
             Phase::Unknown | Phase::Loading => "Loading trash...".into(),
             Phase::Unavailable => "Cannot load trash. Press F5 to retry.".into(),
             Phase::Restoring => format!("Restoring {subject}..."),
+            Phase::ConfirmPurge => {
+                let count = self.rows.len().saturating_sub(self.pending);
+                let records = if count == 1 { "QSO" } else { "QSOs" };
+                format!(
+                    "Permanently purge {count} {records}? You cannot undo this.\nExcluded: {} pending QRZ.",
+                    self.pending
+                )
+            }
+            Phase::Purging => "Purging reviewed QSOs...".into(),
             Phase::Confirm => format!(
                 "Restore {subject} to the active log?\nThis cancels any pending QRZ delete."
             ),
@@ -265,8 +339,13 @@ impl Trash {
         };
         let hint = match self.phase {
             Phase::Confirm => "Y / Enter Confirm restore    N / Esc Cancel",
-            Phase::Restoring => "Waiting for the engine",
-            _ => "Up/Down Select    R Restore    F5 Refresh    Esc Close",
+            Phase::ConfirmPurge => "Y Purge    N / Esc Cancel",
+            Phase::Restoring | Phase::Purging => "Waiting for the engine",
+            Phase::Ready if !self.rows.is_empty() => {
+                "Up/Down Select    R Restore    P Purge    F5 Refresh    Esc Close"
+            }
+            Phase::Loading => "Esc Close",
+            _ => "F5 Refresh    Esc Close",
         };
         frame.render_widget(Paragraph::new(prompt), status);
         frame.render_widget(
@@ -304,6 +383,65 @@ mod tests {
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn purge_requires_y_and_never_includes_pending_rows() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let channel = grpc::create_channel("http://127.0.0.1:0").unwrap();
+        let mut trash = Trash {
+            open: true,
+            phase: Phase::Loading,
+            ..Default::default()
+        };
+        trash.listed(
+            0,
+            Some(vec![
+                row("W1AW", 1, false),
+                row("K1ABC", 2, true),
+                row(" ", 3, false),
+            ]),
+        );
+        let press = |trash: &mut Trash, code| {
+            trash.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &channel);
+        };
+        for cancel in [KeyCode::Esc, KeyCode::Char('n')] {
+            press(&mut trash, KeyCode::Char('p'));
+            let prompt = screen(&trash, 80, 24);
+            assert!(prompt.contains("Permanently purge 1 QSO?"));
+            assert!(prompt.contains("1 pending QRZ"));
+            press(&mut trash, KeyCode::Enter);
+            trash.handle_key(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                &tx,
+                &channel,
+            );
+            trash.refresh(&tx, &channel);
+            assert!(screen(&trash, 120, 36).contains("Y Purge"));
+            press(&mut trash, cancel);
+            assert!(trash.open);
+            assert!(trash.phase == Phase::Ready);
+            assert!(rx.try_recv().is_err());
+        }
+        assert_eq!(trash.purge_ids(), ["W1AW"]);
+        press(&mut trash, KeyCode::Char('P'));
+        press(&mut trash, KeyCode::Char('y'));
+        press(&mut trash, KeyCode::Char('y'));
+        press(&mut trash, KeyCode::Esc);
+        assert!(trash.phase == Phase::Purging);
+        assert!(trash.open);
+        let result = timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
+        assert!(matches!(result, Some(AppEvent::PurgeFinished(None))));
+        assert!(rx.try_recv().is_err());
+        trash.purged(None);
+        assert!(screen(&trash, 80, 24).contains("Purge unconfirmed"));
+        trash.purged(Some(1));
+        assert!(screen(&trash, 80, 24).contains("Purged 1"));
+        trash.rows.retain(|row| row.pending);
+        press(&mut trash, KeyCode::Char('p'));
+        assert!(trash.phase == Phase::Ready);
+        assert!(screen(&trash, 80, 24).contains("No eligible"));
+        assert!(grpc::purge_deleted_qsos(channel, vec![]).await.is_err());
     }
 
     #[tokio::test]

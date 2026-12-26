@@ -64,8 +64,6 @@ pub(crate) enum View {
     Help,
     /// Confirmation dialog before deleting a QSO.
     ConfirmDeleteQso,
-    /// Confirmation dialog before purging all soft-deleted QSOs.
-    ConfirmPurge,
 }
 
 /// Resolved callsign information from a QRZ lookup (used for field auto-population).
@@ -272,6 +270,7 @@ pub(crate) struct App {
     pub(crate) draft_generation: u64,
     /// Local ID of the QSO pending deletion (set when `ConfirmDeleteQso` view is active).
     pub(crate) delete_candidate_id: Option<String>,
+    pub(crate) delete_inflight: bool,
     /// Search / filter text for the QSO list.
     pub(crate) search_text: String,
     pub(crate) search_cursor: usize,
@@ -351,6 +350,7 @@ impl App {
             pending_load: None,
             draft_generation: 0,
             delete_candidate_id: None,
+            delete_inflight: false,
             search_text: String::new(),
             search_cursor: 0,
             search_focused: false,

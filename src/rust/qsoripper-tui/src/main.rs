@@ -1396,6 +1396,7 @@ fn handle_event_with_channel(
             refresh_logbook(app, event_tx, channel);
         }
         AppEvent::QsoDeleted(local_id) => {
+            app.delete_inflight = false;
             app.set_status(format!("QSO {local_id} moved to trash"));
             app.delete_candidate_id = None;
             app.view = app::View::LogEntry;
@@ -1403,27 +1404,23 @@ fn handle_event_with_channel(
             app.qso_selected = None;
             refresh_logbook(app, event_tx, channel);
         }
-        AppEvent::QsoDeleteFailed(err) => {
-            app.set_error(format!("Delete failed: {err}"));
+        AppEvent::QsoDeleteFailed => {
+            app.delete_inflight = false;
+            app.set_error("Delete unconfirmed. Check the log and trash before retrying.");
             app.delete_candidate_id = None;
             app.view = app::View::LogEntry;
-        }
-        AppEvent::PurgeComplete(count) => {
-            app.set_status(format!("Purged {count} QSOs"));
-            app.view = app::View::LogEntry;
-            app.qso_list_focused = false;
-            app.qso_selected = None;
             refresh_logbook(app, event_tx, channel);
         }
-        AppEvent::PurgeFailed(err) => {
-            app.set_error(format!("Purge failed: {err}"));
-            app.view = app::View::LogEntry;
+        AppEvent::PurgeFinished(count) => {
+            app.trash.purged(count);
+            refresh_logbook(app, event_tx, channel);
         }
         AppEvent::RecentQsos(qsos) => {
             complete_refresh(app, event_tx, channel);
             if same_qso_records(&app.recent_qsos, &qsos) && selection_valid(app) {
                 return;
             }
+            cancel_changed_delete(app, &qsos);
             let selected_id = app.qso_selected.and_then(|index| {
                 app.filtered_qsos()
                     .get(index)
@@ -1694,13 +1691,21 @@ fn handle_key_with_channel(
     let manual_edit = matches!(app.view, app::View::LogEntry | app::View::Advanced)
         && !app.terminal_too_small
         && !app.trash.open
+        && app.extra_fields_editor.is_none()
+        && app.reconciliation.is_none()
+        && app.conflict_review.is_none()
+        && app.pending_load.is_none()
+        && !app.pending_rejected_load
+        && !app.pending_rejected_discard
         && (matches!(
             key.code,
             crossterm::event::KeyCode::Backspace | crossterm::event::KeyCode::Delete
-        ) || matches!(key.code, crossterm::event::KeyCode::Char('h' | 'H'))
-            && key
-                .modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL)
+        ) || matches!(
+            key.code,
+            crossterm::event::KeyCode::Char('h' | 'H' | 'u' | 'U')
+        ) && key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::CONTROL)
             || matches!(key.code, crossterm::event::KeyCode::Char(_))
                 && !key
                     .modifiers
@@ -1904,6 +1909,14 @@ fn handle_key_inner(
         return;
     }
 
+    if matches!(app.view, app::View::ConfirmDeleteQso) {
+        handle_confirm_delete_key(app, key, event_tx, channel);
+        return;
+    }
+    if matches!(app.view, app::View::Help) && matches!(key.code, KeyCode::F(9 | 11 | 12)) {
+        return;
+    }
+
     if matches!(key.code, KeyCode::F(11)) {
         app.reconciliation_session = app.reconciliation_session.wrapping_add(1);
         let session = app.reconciliation_session;
@@ -1978,13 +1991,10 @@ fn handle_key_inner(
         return;
     }
 
-    if matches!(app.view, app::View::ConfirmDeleteQso) {
-        handle_confirm_delete_key(app, key, event_tx, channel);
-        return;
-    }
-
-    if matches!(app.view, app::View::ConfirmPurge) {
-        handle_confirm_purge_key(app, key, event_tx, channel);
+    if key.code == KeyCode::F(1) {
+        app.help_return_advanced = matches!(app.view, app::View::Advanced);
+        app.help_scroll = 0;
+        app.view = app::View::Help;
         return;
     }
 
@@ -1999,7 +2009,7 @@ fn handle_key_inner(
         return;
     }
 
-    if app.qso_list_focused && matches!(key.code, KeyCode::F(1 | 4)) {
+    if app.qso_list_focused && matches!(key.code, KeyCode::F(4)) {
         app.qso_list_focused = false;
         app.qso_selected = None;
     }
@@ -2048,11 +2058,6 @@ fn handle_key_inner(
             app::View::Advanced => app.form.prev_advanced_field(),
             _ => app.form.prev_field(),
         },
-        KeyCode::F(1) => {
-            app.help_return_advanced = matches!(app.view, app::View::Advanced);
-            app.help_scroll = 0;
-            app.view = app::View::Help;
-        }
         KeyCode::F(2) => match app.view {
             app::View::Advanced => {
                 app.view = app::View::LogEntry;
@@ -2065,7 +2070,7 @@ fn handle_key_inner(
                 app.form.focused = Field::Callsign;
                 app.form.field_selected = true;
             }
-            app::View::Help | app::View::ConfirmDeleteQso | app::View::ConfirmPurge => {}
+            app::View::Help | app::View::ConfirmDeleteQso => {}
         },
         KeyCode::F(3) if matches!(app.view, app::View::LogEntry) => {
             if app.filtered_qsos().is_empty() {
@@ -2136,9 +2141,12 @@ fn handle_key_inner(
                 app.editing_source_record = None;
                 app.reset_timer();
             }
-            app::View::Help | app::View::ConfirmDeleteQso | app::View::ConfirmPurge => {}
+            app::View::Help | app::View::ConfirmDeleteQso => {}
         },
-        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('h' | 'H')
+        KeyCode::Char('a' | 'A') if key.modifiers == KeyModifiers::CONTROL => {
+            app.form.field_selected = app.form.focused_text_len() > 0;
+        }
+        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('h' | 'H' | 'u' | 'U')
             if key.modifiers.contains(KeyModifiers::CONTROL) =>
         {
             app.form.clear_focused_text_field();
@@ -2298,16 +2306,13 @@ fn handle_qso_list_key(
     lookup_tx: &crate::events::LookupSender,
 ) {
     use crossterm::event::KeyCode;
-    let (max, selected_id, delete_id) = {
+    let (max, selected_id) = {
         let filtered = app.filtered_qsos();
         let max = filtered.len().saturating_sub(1);
         let selected_id = app
             .qso_selected
             .and_then(|i| filtered.get(i).map(|q| q.local_id.clone()));
-        let delete_id = app
-            .qso_selected
-            .and_then(|i| filtered.get(i).map(|q| q.local_id.clone()));
-        (max, selected_id, delete_id)
+        (max, selected_id)
     };
     match key.code {
         KeyCode::Up => {
@@ -2350,14 +2355,18 @@ fn handle_qso_list_key(
                 app.qso_list_focused = false;
             }
         }
-        KeyCode::Char('d' | 'D') | KeyCode::Delete => {
-            if let Some(id) = delete_id {
+        KeyCode::Char('d' | 'D') | KeyCode::Delete
+            if !key.modifiers.intersects(
+                crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
+            ) =>
+        {
+            if let Some(id) = selected_id {
                 app.delete_candidate_id = Some(id);
                 app.view = app::View::ConfirmDeleteQso;
             }
         }
         KeyCode::Char('p' | 'P') => {
-            app.view = app::View::ConfirmPurge;
+            app.set_status("Open Trash with Ctrl+T to review a purge");
         }
         KeyCode::Esc | KeyCode::F(3) => {
             app.qso_list_focused = false;
@@ -2374,10 +2383,18 @@ fn handle_confirm_delete_key(
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     channel: &tonic::transport::Channel,
 ) {
-    use crossterm::event::KeyCode;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    if app.delete_inflight
+        || key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return;
+    }
     match key.code {
         KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
-            if let Some(ref id) = app.delete_candidate_id.clone() {
+            if let Some(id) = app.delete_candidate_id.as_deref() {
+                app.delete_inflight = true;
                 spawn_delete_qso(id, event_tx, channel);
             }
         }
@@ -2399,52 +2416,12 @@ fn spawn_delete_qso(
     let channel = channel.clone();
     let id = local_id.to_string();
     tokio::spawn(async move {
-        match grpc::delete_qso(channel, &id).await {
-            Ok(()) => {
-                let _ = tx.send(AppEvent::QsoDeleted(id));
-            }
-            Err(e) => {
-                let _ = tx.send(AppEvent::QsoDeleteFailed(e.to_string()));
-            }
-        }
-    });
-}
-
-/// Handle key input while the purge-confirmation dialog is showing.
-fn handle_confirm_purge_key(
-    app: &mut App,
-    key: crossterm::event::KeyEvent,
-    event_tx: &mpsc::UnboundedSender<AppEvent>,
-    channel: &tonic::transport::Channel,
-) {
-    use crossterm::event::KeyCode;
-    match key.code {
-        KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
-            spawn_purge_deleted_qsos(event_tx, channel);
-        }
-        KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-            app.view = app::View::LogEntry;
-        }
-        _ => {}
-    }
-}
-
-/// Spawn a task to purge all soft-deleted QSOs and forward the result to the event channel.
-fn spawn_purge_deleted_qsos(
-    event_tx: &mpsc::UnboundedSender<AppEvent>,
-    channel: &tonic::transport::Channel,
-) {
-    let tx = event_tx.clone();
-    let channel = channel.clone();
-    tokio::spawn(async move {
-        match grpc::purge_deleted_qsos(channel).await {
-            Ok(count) => {
-                let _ = tx.send(AppEvent::PurgeComplete(count));
-            }
-            Err(e) => {
-                let _ = tx.send(AppEvent::PurgeFailed(e.to_string()));
-            }
-        }
+        let result = if grpc::delete_qso(channel, &id).await.is_ok() {
+            AppEvent::QsoDeleted(id)
+        } else {
+            AppEvent::QsoDeleteFailed
+        };
+        let _ = tx.send(result);
     });
 }
 
@@ -3558,6 +3535,24 @@ fn same_qso_records(left: &[app::RecentQso], right: &[app::RecentQso]) -> bool {
             .iter()
             .zip(right)
             .all(|(a, b)| a.source_record == b.source_record)
+}
+
+fn cancel_changed_delete(app: &mut App, rows: &[app::RecentQso]) {
+    let Some(id) = app.delete_candidate_id.as_deref() else {
+        return;
+    };
+    if app.delete_inflight {
+        return;
+    }
+    let unchanged = app.find_qso_by_id(id).is_some_and(|target| {
+        rows.iter()
+            .any(|row| row.local_id == id && row.source_record == target.source_record)
+    });
+    if !unchanged {
+        app.view = app::View::LogEntry;
+        app.delete_candidate_id = None;
+        app.set_error("Delete canceled. The selected QSO changed. Check the log.");
+    }
 }
 
 fn selection_valid(app: &App) -> bool {
@@ -5879,7 +5874,7 @@ mod tests {
         let mut app = make_app();
         handle_event(
             &mut app,
-            AppEvent::QsoDeleteFailed("not found".to_string()),
+            AppEvent::QsoDeleteFailed,
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -5889,6 +5884,38 @@ mod tests {
         assert!(msg.is_error);
         assert!(matches!(app.view, View::LogEntry));
         assert!(app.delete_candidate_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_cancels_delete_if_the_reviewed_qso_changes_or_disappears() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup, _lookup_rx) = make_watch();
+        let (rig, _rig_rx) = make_rig_watch();
+        for rows in [vec![make_qso("id", "K7NEW")], vec![]] {
+            let mut app = make_app();
+            app.recent_qsos = vec![make_qso("id", "K7OLD")];
+            app.qso_list_focused = true;
+            app.qso_selected = Some(0);
+            handle_qso_list_key(&mut app, make_key(KeyCode::Delete), &lookup);
+            handle_event(
+                &mut app,
+                AppEvent::RecentQsos(vec![make_qso("2", "K7XYZ"), make_qso("id", "K7OLD")]),
+                &tx,
+                &lookup,
+                &rig,
+                "",
+            );
+            assert_eq!(app.delete_candidate_id.as_deref(), Some("id"));
+            handle_event(&mut app, AppEvent::RecentQsos(rows), &tx, &lookup, &rig, "");
+            assert!(app.delete_candidate_id.is_none());
+            assert!(matches!(app.view, View::LogEntry));
+            assert!(app
+                .status_message
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("Delete canceled"));
+        }
     }
 
     #[tokio::test]
@@ -6247,7 +6274,9 @@ mod tests {
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect();
-        assert!(text.contains("Restore"));
+        assert!(text.contains("Loading trash"));
+        assert!(!text.contains("R Restore"));
+        assert!(!text.contains("P Purge"));
         for code in [
             KeyCode::Delete,
             KeyCode::Char('d'),
@@ -7202,103 +7231,92 @@ mod tests {
         assert_eq!(app.form.rig_frequency_rx_hz, Some(7_032_000));
         assert_eq!(app.form.rig_band_rx.as_deref(), Some("40M"));
     }
-    #[test]
-    fn handle_qso_list_key_p_sets_confirm_purge_view() {
-        let (lookup_tx, _rx) = make_watch();
+    #[tokio::test]
+    async fn active_list_rejects_purge_and_modified_delete_keys() {
+        let (lookup, _rx) = make_watch();
         let mut app = make_app();
         app.recent_qsos.push(make_qso("1", "K7ABC"));
         app.qso_list_focused = true;
         app.qso_selected = Some(0);
-        handle_qso_list_key(&mut app, make_key(KeyCode::Char('p')), &lookup_tx);
-        assert!(matches!(app.view, View::ConfirmPurge));
+        for key in [
+            make_key(KeyCode::Char('p')),
+            make_key(KeyCode::Char('P')),
+            make_key_with_mod(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            make_key_with_mod(KeyCode::Delete, KeyModifiers::ALT),
+        ] {
+            handle_qso_list_key(&mut app, key, &lookup);
+            assert!(matches!(app.view, View::LogEntry));
+            assert!(app.delete_candidate_id.is_none());
+        }
     }
 
-    #[test]
-    fn handle_qso_list_key_upper_p_sets_confirm_purge_view() {
-        let (lookup_tx, _rx) = make_watch();
+    #[tokio::test]
+    async fn modal_commands_preserve_list_focus_and_delete_target() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup, _lookup_rx) = make_watch();
+        let (rig, _rig_rx) = make_rig_watch();
+        let press = |app: &mut App, key| handle_key(app, key, &tx, &lookup, &rig, "");
         let mut app = make_app();
-        app.recent_qsos.push(make_qso("1", "K7ABC"));
+        app.recent_qsos = vec![make_qso("1", "K7ABC"), make_qso("2", "W1AW")];
         app.qso_list_focused = true;
-        app.qso_selected = Some(0);
-        handle_qso_list_key(&mut app, make_key(KeyCode::Char('P')), &lookup_tx);
-        assert!(matches!(app.view, View::ConfirmPurge));
+        app.qso_selected = Some(1);
+        press(&mut app, make_key(KeyCode::F(1)));
+        press(&mut app, make_key(KeyCode::Esc));
+        assert!(app.qso_list_focused);
+        assert_eq!(app.qso_selected, Some(1));
+        press(&mut app, make_key(KeyCode::Char('d')));
+        for code in [KeyCode::F(8), KeyCode::F(9), KeyCode::F(11), KeyCode::F(12)] {
+            press(&mut app, make_key(code));
+        }
+        press(
+            &mut app,
+            make_key_with_mod(KeyCode::Enter, KeyModifiers::ALT),
+        );
+        assert!(app.reconciliation.is_none());
+        assert_eq!(app.delete_candidate_id.as_deref(), Some("2"));
+        assert!(rx.try_recv().is_err());
+        press(&mut app, make_key(KeyCode::Esc));
+        assert!(matches!(app.view, View::LogEntry));
+        press(&mut app, make_key(KeyCode::F(4)));
+        assert!(app.search_focused);
+        press(&mut app, make_key(KeyCode::F(1)));
+        assert!(matches!(app.view, View::Help));
+        press(&mut app, make_key(KeyCode::Esc));
+        assert!(app.search_focused);
     }
 
     #[tokio::test]
-    async fn handle_key_confirm_purge_n_cancels() {
+    async fn control_encodings_select_or_clear_only_the_visible_field() {
         let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-        let (lookup_tx, _lookup_rx) = make_watch();
-        let (rig_tx, _rig_rx) = make_rig_watch();
-        let mut app = make_app();
-        app.view = View::ConfirmPurge;
-        handle_key(
-            &mut app,
-            make_key(KeyCode::Char('n')),
-            &tx,
-            &lookup_tx,
-            &rig_tx,
-            "",
-        );
-        assert!(matches!(app.view, View::LogEntry));
-    }
-
-    #[tokio::test]
-    async fn handle_key_confirm_purge_esc_cancels() {
-        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-        let (lookup_tx, _lookup_rx) = make_watch();
-        let (rig_tx, _rig_rx) = make_rig_watch();
-        let mut app = make_app();
-        app.view = View::ConfirmPurge;
-        handle_key(
-            &mut app,
-            make_key(KeyCode::Esc),
-            &tx,
-            &lookup_tx,
-            &rig_tx,
-            "",
-        );
-        assert!(matches!(app.view, View::LogEntry));
-    }
-
-    #[tokio::test]
-    async fn handle_event_purge_complete_sets_status() {
-        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-        let (lookup_tx, _lookup_rx) = make_watch();
-        let (rig_tx, _rig_rx) = make_rig_watch();
-        let mut app = make_app();
-        app.view = View::ConfirmPurge;
-        handle_event(
-            &mut app,
-            AppEvent::PurgeComplete(5),
-            &tx,
-            &lookup_tx,
-            &rig_tx,
-            "",
-        );
-        assert!(matches!(app.view, View::LogEntry));
-        let msg = app.status_message.as_ref().unwrap();
-        assert!(!msg.is_error);
-        assert!(msg.text.contains('5'));
-    }
-
-    #[tokio::test]
-    async fn handle_event_purge_failed_sets_error() {
-        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-        let (lookup_tx, _lookup_rx) = make_watch();
-        let (rig_tx, _rig_rx) = make_rig_watch();
-        let mut app = make_app();
-        app.view = View::ConfirmPurge;
-        handle_event(
-            &mut app,
-            AppEvent::PurgeFailed("connection refused".to_string()),
-            &tx,
-            &lookup_tx,
-            &rig_tx,
-            "",
-        );
-        assert!(matches!(app.view, View::LogEntry));
-        let msg = app.status_message.as_ref().unwrap();
-        assert!(msg.is_error);
-        assert!(msg.text.contains("connection refused"));
+        let (lookup, _lookup_rx) = make_watch();
+        let (rig, _rig_rx) = make_rig_watch();
+        let ctrl = |app: &mut App, code| {
+            handle_key(
+                app,
+                make_key_with_mod(code, KeyModifiers::CONTROL),
+                &tx,
+                &lookup,
+                &rig,
+                "",
+            );
+        };
+        for code in [
+            KeyCode::Char('h'),
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Char('u'),
+        ] {
+            let mut app = make_app();
+            app.form.callsign = "W1AW".into();
+            app.form.focused = Field::Comment;
+            app.form.comment = "original".into();
+            ctrl(&mut app, KeyCode::Char('a'));
+            assert_eq!(app.form.comment, "original");
+            assert!(app.form.field_selected);
+            app.form.field_selected = false;
+            ctrl(&mut app, code);
+            assert!(app.form.comment.is_empty());
+            assert_eq!(app.form.callsign, "W1AW");
+        }
     }
 }

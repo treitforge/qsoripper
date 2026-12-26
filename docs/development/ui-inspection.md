@@ -147,6 +147,8 @@ Notes:
 - It is cross-platform in principle because it uses `node-pty` plus a repo-local TypeScript harness.
 - Action scripts are JSON and conceptually mirror `drive-avalonia.ps1`: scenario in, artifacts plus `report.json` out.
 - The harness can drive either a structured command or the built-in deterministic `sample-tui` fixture.
+- Set `terminal.theme` to `"light"` in the action script to check a white background.
+  The default is `"dark"`. This setting changes the snapshot colors only.
 - Snapshot actions write rendered `*.screen.png` files plus `*.screen.txt`, `*.screen.json`, and `*.ansi.txt` artifacts under `artifacts\ux\current\<scenario>\`.
 - Keep `scripts\capture-tui.ps1` for rendered GIF review. The two paths are complementary.
 

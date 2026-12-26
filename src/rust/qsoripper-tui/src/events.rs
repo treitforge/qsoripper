@@ -18,6 +18,16 @@ const RIG_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const ENGINE_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
 const ENGINE_HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// A callsign can occur on several drafts. Only the requesting draft owns the reply.
+#[derive(Debug, Clone)]
+pub(crate) struct LookupTarget {
+    pub(crate) callsign: String,
+    pub(crate) generation: u64,
+}
+
+pub(crate) type LookupSender = watch::Sender<Option<LookupTarget>>;
+pub(crate) type LookupReceiver = watch::Receiver<Option<LookupTarget>>;
+
 /// Events produced by background tasks and forwarded to the main event loop.
 pub(crate) enum AppEvent {
     /// A key press received from the terminal.
@@ -26,6 +36,7 @@ pub(crate) enum AppEvent {
     Tick,
     /// Result of a callsign lookup; `None` if not found or lookup failed.
     LookupResult {
+        generation: u64,
         callsign: String,
         result: Result<Option<CallsignInfo>, String>,
     },
@@ -134,7 +145,7 @@ pub(crate) fn spawn_clock_task(tx: mpsc::UnboundedSender<AppEvent>) {
 /// Watches for callsign changes on `lookup_rx`, debounces by 250 ms, then fires a
 /// gRPC lookup and sends [`AppEvent::LookupResult`] to `event_tx`.
 pub(crate) fn spawn_lookup_task(
-    lookup_rx: watch::Receiver<String>,
+    lookup_rx: LookupReceiver,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     channel: Channel,
 ) {
@@ -149,7 +160,7 @@ pub(crate) fn spawn_lookup_task(
 }
 
 fn spawn_lookup_task_with<F, Fut>(
-    mut lookup_rx: watch::Receiver<String>,
+    mut lookup_rx: LookupReceiver,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     lookup: F,
 ) where
@@ -162,17 +173,14 @@ fn spawn_lookup_task_with<F, Fut>(
                 break;
             }
             loop {
-                let callsign = lookup_rx.borrow_and_update().clone();
+                let Some(LookupTarget {
+                    callsign,
+                    generation,
+                }) = lookup_rx.borrow_and_update().clone()
+                else {
+                    break;
+                };
                 if callsign.len() < 3 {
-                    if event_tx
-                        .send(AppEvent::LookupResult {
-                            callsign,
-                            result: Ok(None),
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
                     break;
                 }
                 tokio::select! {
@@ -191,7 +199,11 @@ fn spawn_lookup_task_with<F, Fut>(
                     result = lookup(callsign.clone()) => result,
                 };
                 if event_tx
-                    .send(AppEvent::LookupResult { callsign, result })
+                    .send(AppEvent::LookupResult {
+                        callsign,
+                        generation,
+                        result,
+                    })
                     .is_err()
                 {
                     return;
@@ -303,7 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_lookup_does_not_block_a_new_callsign() -> Result<(), Box<dyn std::error::Error>> {
-        let (callsigns, receiver) = watch::channel(String::new());
+        let (callsigns, receiver) = watch::channel(None);
         let (events, mut results) = mpsc::unbounded_channel();
         let (started, mut requests) = mpsc::unbounded_channel();
         spawn_lookup_task_with(receiver, events, move |callsign| {
@@ -317,14 +329,20 @@ mod tests {
             }
         });
 
-        callsigns.send("W1AAA".into())?;
+        callsigns.send(Some(LookupTarget {
+            callsign: "W1AAA".into(),
+            generation: 1,
+        }))?;
         assert_eq!(
             time::timeout(Duration::from_secs(2), requests.recv())
                 .await?
                 .ok_or("lookup task stopped")?,
             "W1AAA"
         );
-        callsigns.send("W1BBB".into())?;
+        callsigns.send(Some(LookupTarget {
+            callsign: "W1BBB".into(),
+            generation: 2,
+        }))?;
         assert_eq!(
             time::timeout(Duration::from_secs(2), requests.recv())
                 .await?
@@ -335,7 +353,7 @@ mod tests {
             .await?
             .ok_or("lookup task stopped")?;
         assert!(
-            matches!(result, AppEvent::LookupResult { callsign, result: Ok(None) } if callsign == "W1BBB")
+            matches!(result, AppEvent::LookupResult { callsign, generation: 2, result: Ok(None) } if callsign == "W1BBB")
         );
         Ok(())
     }

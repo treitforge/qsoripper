@@ -12,9 +12,18 @@ use crate::app::App;
 
 /// Render the lookup result panel into `area`.
 pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
+    let hint = if app.lookup_pending {
+        format!("Looking up {}...", app.form.callsign)
+    } else if app.form.callsign.trim().len() < 3 || app.qso_list_focused || app.search_focused {
+        String::new()
+    } else if app.editing_local_id.is_some() {
+        "Ctrl+L Lookup   Results do not change this QSO.".into()
+    } else {
+        "Ctrl+L Lookup".into()
+    };
     if area.height == 1 {
         let summary = app.lookup_result.as_ref().map_or_else(
-            || " Lookup".to_string(),
+            || format!(" {hint}"),
             |info| {
                 format!(
                     " Lookup: {}  {}  {}  {}  {}",
@@ -26,10 +35,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
                 )
             },
         );
-        frame.render_widget(
-            Paragraph::new(summary).style(Style::default().fg(Color::Cyan)),
-            area,
-        );
+        frame.render_widget(Paragraph::new(summary), area);
         return;
     }
     let title = if let Some(info) = &app.lookup_result {
@@ -46,15 +52,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     frame.render_widget(block, area);
 
     let Some(info) = &app.lookup_result else {
-        if app.form.callsign.len() >= 3 {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    "Looking up\u{2026}",
-                    Style::default().fg(Color::DarkGray),
-                ))),
-                inner,
-            );
-        }
+        frame.render_widget(Paragraph::new(hint), inner);
         return;
     };
 

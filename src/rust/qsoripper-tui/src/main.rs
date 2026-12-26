@@ -29,7 +29,7 @@ mod safe_create_tests {
     #[tokio::test]
     async fn uncertain_create_retains_frozen_request_and_newer_draft() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let mut app = App::new(String::new());
@@ -56,7 +56,7 @@ mod safe_create_tests {
     #[tokio::test]
     async fn normal_save_cannot_repeat_an_unknown_draft_even_after_restart() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
@@ -338,7 +338,7 @@ mod safe_create_tests {
     #[tokio::test]
     async fn unknown_update_keeps_draft_and_persistent_notice() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let mut app = App::new(String::new());
@@ -368,7 +368,7 @@ mod safe_create_tests {
     async fn reconciliation_preserves_draft_and_ignores_results_from_an_older_session() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let mut app = App::new(String::new());
@@ -421,7 +421,7 @@ mod safe_create_tests {
             LogQsoOnceDisposition, LogQsoOnceRequest, LogQsoOnceResponse,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
         let pending_dir = temp.path().join("pending");
@@ -568,7 +568,7 @@ mod safe_create_tests {
     async fn restoring_rejected_draft_requires_confirmation_before_replacing_another() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
@@ -627,7 +627,7 @@ mod safe_create_tests {
 
     #[tokio::test]
     async fn restored_rejection_is_retained_across_restart_and_replacement() {
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let temp = private_tempdir();
         let mut form = LogForm::new();
         form.callsign = "K1SAVED".into();
@@ -656,7 +656,7 @@ mod safe_create_tests {
     async fn recovered_ft4_and_precise_end_time_survive_unchanged_create() {
         use qsoripper_core::proto::qsoripper::domain::Mode;
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
         let rejected_dir = temp.path().join("rejected");
@@ -772,7 +772,7 @@ mod safe_create_tests {
     #[tokio::test]
     async fn recovered_draft_is_not_staged_in_a_different_logbook() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
         let rejected_dir = temp.path().join("rejected");
@@ -806,7 +806,7 @@ mod safe_create_tests {
     async fn discarding_rejected_draft_requires_confirmation() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
@@ -899,7 +899,7 @@ mod safe_create_tests {
             LogQsoOnceSyncState,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
@@ -1152,7 +1152,7 @@ async fn run<B: ratatui::backend::Backend>(
     endpoint: String,
 ) -> anyhow::Result<()> {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
-    let (lookup_tx, lookup_rx) = watch::channel(String::new());
+    let (lookup_tx, lookup_rx) = watch::channel(None);
     let (rig_enabled_tx, rig_enabled_rx) = watch::channel(true);
 
     let mut app = App::new(endpoint);
@@ -1222,7 +1222,7 @@ fn handle_event_with_channel(
     event: AppEvent,
     channel: &tonic::transport::Channel,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
     rig_enabled_tx: &watch::Sender<bool>,
 ) {
     match event {
@@ -1235,13 +1235,19 @@ fn handle_event_with_channel(
                 refresh_logbook(app, event_tx, channel);
             }
         }
-        AppEvent::LookupResult { callsign, result } => {
-            if app
-                .form
-                .callsign
-                .trim()
-                .eq_ignore_ascii_case(callsign.trim())
+        AppEvent::LookupResult {
+            callsign,
+            generation,
+            result,
+        } => {
+            if generation == app.lookup_generation
+                && app
+                    .form
+                    .callsign
+                    .trim()
+                    .eq_ignore_ascii_case(callsign.trim())
             {
+                app.lookup_pending = false;
                 match result {
                     Ok(Some(info)) => {
                         if let (Some(id), Some(name)) =
@@ -1584,6 +1590,8 @@ fn reset_saved_form(app: &mut App) {
         app.last_rig_split = None;
     }
     app.lookup_result = None;
+    app.lookup_pending = false;
+    app.lookup_generation = app.lookup_generation.wrapping_add(1);
     app.lookup_owned_fields.clear();
     app.lookup_manual_fields.clear();
     app.editing_local_id = None;
@@ -1597,7 +1605,7 @@ fn handle_event(
     app: &mut App,
     event: AppEvent,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
     rig_enabled_tx: &watch::Sender<bool>,
     endpoint: &str,
 ) {
@@ -1679,7 +1687,7 @@ fn handle_key_with_channel(
     key: crossterm::event::KeyEvent,
     channel: &tonic::transport::Channel,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
     rig_enabled_tx: &watch::Sender<bool>,
 ) {
     let field = app.form.focused;
@@ -1701,6 +1709,7 @@ fn handle_key_with_channel(
         && !app.qso_list_focused
         && !app.search_focused;
     let old_callsign = app.form.callsign.clone();
+    let old_session = app.draft_session;
     let old_editing_id = app.editing_local_id.clone();
     let old_report = if manual_edit && old_editing_id.is_none() {
         match field {
@@ -1755,9 +1764,11 @@ fn handle_key_with_channel(
     }
     if !app.form.callsign.eq_ignore_ascii_case(&old_callsign)
         && app.editing_local_id == old_editing_id
+        && app.draft_session == old_session
     {
         clear_lookup_owned_fields(app);
         app.lookup_manual_fields.clear();
+        request_lookup(app, lookup_tx);
     }
     if let Some((form, editing_id, timer_active, started_at)) = before {
         if !app.form.has_same_values(&form)
@@ -1779,7 +1790,7 @@ fn handle_key_inner(
     key: crossterm::event::KeyEvent,
     channel: &tonic::transport::Channel,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
     rig_enabled_tx: &watch::Sender<bool>,
 ) {
     use crossterm::event::{KeyCode, KeyModifiers};
@@ -1998,6 +2009,15 @@ fn handle_key_inner(
         return;
     }
 
+    if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('l' | 'L')) {
+        if app.form.callsign.trim().len() < 3 {
+            app.set_error("Enter at least three callsign characters");
+        } else if !app.lookup_pending {
+            request_lookup(app, lookup_tx);
+        }
+        return;
+    }
+
     if matches!(app.view, app::View::Advanced)
         && is_engine_owned_field(app.form.focused)
         && (matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
@@ -2108,7 +2128,7 @@ fn handle_key_inner(
                 app.form = LogForm::new();
                 app.last_rig_split = None;
                 app.last_auto_rig_tx_power = None;
-                app.lookup_result = None;
+                cancel_lookup(app, lookup_tx);
                 app.lookup_owned_fields.clear();
                 app.lookup_manual_fields.clear();
                 app.editing_local_id = None;
@@ -2121,33 +2141,19 @@ fn handle_key_inner(
         KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('h' | 'H')
             if key.modifiers.contains(KeyModifiers::CONTROL) =>
         {
-            clear_focused_field(app, lookup_tx);
+            app.form.clear_focused_text_field();
         }
         KeyCode::Left if app.form.is_cycle_field() => cycle_left(app),
         KeyCode::Right if app.form.is_cycle_field() => cycle_right(app),
         KeyCode::Left => app.form.move_cursor_left(),
         KeyCode::Right => app.form.move_cursor_right(),
-        KeyCode::Backspace => {
-            let focused = app.form.focused;
-            app.form.backspace_at_cursor();
-            if focused == Field::Callsign {
-                let callsign = app.form.callsign.clone();
-                let _ = lookup_tx.send(callsign);
-            }
-        }
-        KeyCode::Delete => {
-            let focused = app.form.focused;
-            app.form.delete_at_cursor();
-            if focused == Field::Callsign {
-                let callsign = app.form.callsign.clone();
-                let _ = lookup_tx.send(callsign);
-            }
-        }
+        KeyCode::Backspace => app.form.backspace_at_cursor(),
+        KeyCode::Delete => app.form.delete_at_cursor(),
         KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {}
         KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => {
             jump_to_field(app, c);
         }
-        KeyCode::Char(c) => handle_char_key(app, c, lookup_tx),
+        KeyCode::Char(c) => handle_char_key(app, c),
         _ => {}
     }
 }
@@ -2177,11 +2183,27 @@ fn is_engine_owned_field(field: Field) -> bool {
     )
 }
 
-fn clear_focused_field(app: &mut App, lookup_tx: &watch::Sender<String>) {
-    let focused = app.form.focused;
-    app.form.clear_focused_text_field();
-    if focused == Field::Callsign {
-        let _ = lookup_tx.send(app.form.callsign.clone());
+fn cancel_lookup(app: &mut App, lookup_tx: &events::LookupSender) {
+    app.lookup_generation = app.lookup_generation.wrapping_add(1);
+    app.lookup_pending = false;
+    app.lookup_result = None;
+    lookup_tx.send_if_modified(|target| target.take().is_some());
+}
+
+fn request_lookup(app: &mut App, lookup_tx: &events::LookupSender) {
+    if app.form.callsign.trim().len() < 3 {
+        cancel_lookup(app, lookup_tx);
+        return;
+    }
+    app.lookup_generation = app.lookup_generation.wrapping_add(1);
+    app.lookup_result = None;
+    let target = events::LookupTarget {
+        callsign: app.form.callsign.trim().to_string(),
+        generation: app.lookup_generation,
+    };
+    app.lookup_pending = lookup_tx.send(Some(target)).is_ok();
+    if !app.lookup_pending {
+        app.set_error("Callsign lookup unavailable");
     }
 }
 
@@ -2190,7 +2212,7 @@ fn handle_key(
     app: &mut App,
     key: crossterm::event::KeyEvent,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
     rig_enabled_tx: &watch::Sender<bool>,
     endpoint: &str,
 ) {
@@ -2273,7 +2295,7 @@ fn search_byte_index(text: &str, cursor: usize) -> usize {
 fn handle_qso_list_key(
     app: &mut App,
     key: crossterm::event::KeyEvent,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
 ) {
     use crossterm::event::KeyCode;
     let (max, selected_id, delete_id) = {
@@ -2427,7 +2449,7 @@ fn spawn_purge_deleted_qsos(
 }
 
 /// Handle a plain character key press — type-selects Band/Mode, or appends to text fields.
-fn handle_char_key(app: &mut App, c: char, lookup_tx: &watch::Sender<String>) {
+fn handle_char_key(app: &mut App, c: char) {
     let focused = app.form.focused;
     if focused == Field::Callsign
         && (app.form.callsign.is_empty() || app.form.field_selected)
@@ -2453,10 +2475,6 @@ fn handle_char_key(app: &mut App, c: char, lookup_tx: &watch::Sender<String>) {
                 c
             };
             app.form.insert_char_at_cursor(ch);
-            if focused == Field::Callsign {
-                let callsign = app.form.callsign.clone();
-                let _ = lookup_tx.send(callsign);
-            }
         }
     }
 }
@@ -2640,7 +2658,12 @@ fn sync_status_label(status: i32) -> &'static str {
     }
 }
 
-fn request_qso_load(app: &mut App, id: String, advanced: bool, lookup_tx: &watch::Sender<String>) {
+fn request_qso_load(
+    app: &mut App,
+    id: String,
+    advanced: bool,
+    lookup_tx: &crate::events::LookupSender,
+) {
     if has_unsaved_draft(app) {
         app.pending_load = Some((id, advanced));
     } else {
@@ -2681,7 +2704,7 @@ fn has_unsaved_draft(app: &App) -> bool {
 }
 
 /// Load the complete QSO into the edit form.
-fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<String>) {
+fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &crate::events::LookupSender) {
     let Some(qso) = app
         .recent_qsos
         .iter()
@@ -2702,7 +2725,7 @@ fn load_record_into_form(
     app: &mut App,
     qso: &app::RecentQso,
     local_id: &str,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
 ) {
     let advanced_tab = app.form.advanced_tab;
     app.draft_generation = app.draft_generation.wrapping_add(1);
@@ -2867,13 +2890,12 @@ fn load_record_into_form(
     app.editing_local_id = Some(local_id.to_string());
     app.lookup_owned_fields.clear();
     app.lookup_manual_fields.clear();
-    app.lookup_result = None;
+    cancel_lookup(app, lookup_tx);
     app.editing_initial_form = Some(app.form.clone());
     app.editing_source_record = Some(qso.source_record.clone());
     if matches!(app.view, app::View::Advanced) {
         app.view = app::View::LogEntry;
     }
-    let _ = lookup_tx.send(app.form.callsign.clone());
 }
 
 /// Spawn a task to save the current form contents.
@@ -3386,7 +3408,7 @@ fn handle_rejected_create(app: &mut App, pending: safe_create::PendingCreate) {
     }
 }
 
-fn restore_rejected_create(app: &mut App, lookup_tx: &watch::Sender<String>) {
+fn restore_rejected_create(app: &mut App, lookup_tx: &crate::events::LookupSender) {
     let Some(request) = app.rejected_creates.first().cloned() else {
         return;
     };
@@ -4337,6 +4359,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: "K1ABC/P".into(),
                 result: Ok(Some(info)),
             },
@@ -4783,6 +4806,7 @@ mod tests {
 
     fn name_lookup(callsign: &str, name: &str) -> AppEvent {
         AppEvent::LookupResult {
+            generation: 0,
             callsign: callsign.into(),
             result: Ok(Some(app::CallsignInfo {
                 callsign: callsign.into(),
@@ -4818,8 +4842,8 @@ mod tests {
         App::new("http://localhost:50051".to_string())
     }
 
-    fn make_watch() -> (watch::Sender<String>, watch::Receiver<String>) {
-        watch::channel(String::new())
+    fn make_watch() -> (crate::events::LookupSender, crate::events::LookupReceiver) {
+        watch::channel(None)
     }
 
     fn make_rig_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
@@ -5673,6 +5697,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: "K7ABC".into(),
                 result: Ok(Some(info)),
             },
@@ -5706,6 +5731,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: "K7ABC".into(),
                 result: Ok(Some(info)),
             },
@@ -5738,6 +5764,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: "K7ABC".into(),
                 result: Ok(Some(stale_info)),
             },
@@ -5773,6 +5800,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: "K7ABC".into(),
                 result: Ok(Some(info)),
             },
@@ -5794,6 +5822,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: String::new(),
                 result: Ok(None),
             },
@@ -6234,7 +6263,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn historical_lookup_starts_when_opened_not_when_list_refreshes() {
+    async fn loading_same_callsign_cancels_previous_lookup_and_ignores_late_reply() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, mut lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.callsign = "K1TEST".into();
+        request_lookup(&mut app, &lookup_tx);
+        let previous = app.lookup_generation;
+        assert!(app.lookup_pending);
+        app.recent_qsos.push(make_qso("q1", "K1TEST"));
+        load_qso_into_form(&mut app, "q1", &lookup_tx);
+        assert!(lookup_rx.borrow_and_update().is_none());
+        assert!(!app.lookup_pending);
+        app.view = View::Advanced;
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.lookup_pending);
+        let mut result = name_lookup("K1TEST", "Old response");
+        if let AppEvent::LookupResult { generation, .. } = &mut result {
+            *generation = previous;
+        }
+        handle_event(&mut app, result, &tx, &lookup_tx, &rig_tx, "");
+        assert!(app.lookup_result.is_none());
+        assert!(app.lookup_pending);
+        let mut result = name_lookup("K1TEST", "Current response");
+        if let AppEvent::LookupResult { generation, .. } = &mut result {
+            *generation = app.lookup_generation;
+        }
+        handle_event(&mut app, result, &tx, &lookup_tx, &rig_tx, "");
+        assert_eq!(
+            app.lookup_result.as_ref().unwrap().name.as_deref(),
+            Some("Current response")
+        );
+        assert!(app.form.worked_name.is_empty());
+        assert!(!app.lookup_pending);
+    }
+
+    #[tokio::test]
+    async fn historical_lookup_requires_a_command_or_a_callsign_edit() {
         let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
         let (lookup_tx, mut lookup_rx) = make_watch();
         let (rig_tx, _rig_rx) = make_rig_watch();
@@ -6251,8 +6324,46 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(!lookup_rx.has_changed().unwrap());
         load_qso_into_form(&mut app, "q1", &lookup_tx);
+        assert!(!lookup_rx.has_changed().unwrap());
+        let lookup = make_key_with_mod(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        handle_key(&mut app, lookup, &tx, &lookup_tx, &rig_tx, "");
         assert!(lookup_rx.has_changed().unwrap());
-        assert_eq!(&*lookup_rx.borrow_and_update(), "K1TEST");
+        assert_eq!(
+            lookup_rx.borrow_and_update().as_ref().unwrap().callsign,
+            "K1TEST"
+        );
+        handle_key(&mut app, lookup, &tx, &lookup_tx, &rig_tx, "");
+        assert!(!lookup_rx.has_changed().unwrap());
+        app.form.field_selected = false;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::End),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Delete),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(!lookup_rx.has_changed().unwrap());
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('x')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(
+            lookup_rx.borrow_and_update().as_ref().unwrap().callsign,
+            "K1TESTX"
+        );
     }
 
     #[test]

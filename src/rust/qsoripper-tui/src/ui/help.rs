@@ -97,6 +97,10 @@ fn help_lines() -> Vec<Line<'static>> {
     ));
     lines.push(binding("Esc              ", "Clear the current QSO"));
     lines.push(binding("Ctrl+Backspace   ", "Clear the focused field"));
+    lines.push(binding(
+        "Ctrl+L           ",
+        "Look up this call. Keep saved fields unchanged.",
+    ));
     lines.push(binding("Ctrl+Q           ", "Quit"));
     lines.push(Line::raw(""));
 

@@ -35,6 +35,34 @@ For radio-style values, the digits after the second period give the fractional k
 For example, `14.225.1` is 14.225100 MHz, `14.225.12` is 14.225120 MHz,
 and `14.225.123` is 14.225123 MHz.
 
+### TUI contact workflow
+
+The TUI requests recent contacts every 30 seconds.
+A list refresh keeps your draft.
+The TUI asks before it replaces an unsaved draft with a saved QSO.
+An entered end time takes priority over the timer.
+After a save, the next contact keeps the band, mode, and frequency.
+A connected rig can update these values during entry of a new callsign.
+
+Use F4 to search.
+Use Left, Right, Home, and End to move the search cursor.
+The list marks a callsign that is too long for its column.
+Open the QSO to see the full callsign.
+
+### Callsign lookup for a saved QSO
+
+The TUI shows stored fields when you open a QSO.
+List refresh, selection, and opening do not request provider data.
+Press Ctrl+L in the entry form or advanced card to request a lookup.
+A callsign change also requests a lookup after 250 milliseconds without further changes.
+The callsign must have at least three characters.
+
+The engine can use cached data.
+The TUI ignores repeat requests while a lookup is in progress for that callsign.
+The lookup panel shows the result.
+The list can show a missing operator name until the next refresh.
+The result does not change the saved QSO or its edit fields.
+
 ## Grid / QSO List
 
 | Action | GUI | TUI | Win32 | Notes |
@@ -43,7 +71,7 @@ and `14.225.123` is 14.225123 MHz.
 | Save pending edits | Ctrl+S | - | - | GUI only (commit grid edits) |
 | Delete selected QSO | Ctrl+D or Delete | D or Delete | D or Delete | GUI requires Ctrl+D or Delete key |
 | Refresh | F5 | - | - | GUI only |
-| Callsign lookup card | F8 | - | - | GUI only (side panel with QRZ data) |
+| Callsign lookup | F8 | Ctrl+L | - | Use the entry form or advanced card in the TUI. |
 | Toggle inspector | Alt+Enter | - | - | GUI only (detail panel) |
 | Zoom in | Ctrl++ | - | - | GUI only |
 | Zoom out | Ctrl+- | - | - | GUI only |

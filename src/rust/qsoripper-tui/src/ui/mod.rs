@@ -402,6 +402,25 @@ mod tests {
     }
 
     #[test]
+    fn historical_lookup_prompt_is_visible_at_both_sizes() {
+        for (width, height) in [(80, 24), (120, 36)] {
+            for view in [View::LogEntry, View::Advanced] {
+                let mut app = make_app();
+                app.view = view;
+                app.form.callsign = "W1AW".into();
+                app.editing_local_id = Some("saved".into());
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| super::render_ui(&app, frame))
+                    .unwrap();
+                let text = screen_text(&terminal);
+                assert!(text.contains("Ctrl+L"), "{width}: {text}");
+                assert!(!text.contains("Looking up"));
+            }
+        }
+    }
+
+    #[test]
     fn render_log_entry_view() {
         let mut terminal = make_terminal();
         let app = make_app();

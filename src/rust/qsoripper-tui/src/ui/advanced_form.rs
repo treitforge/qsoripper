@@ -65,7 +65,12 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
                 })
         }),
     );
-    render_footer(frame, layout.get(3).copied().unwrap_or(inner));
+    let hint = layout.get(3).copied().unwrap_or(inner);
+    if app.editing_local_id.is_some() || app.lookup_pending || app.lookup_result.is_some() {
+        super::lookup_panel::render(app, frame, hint);
+    } else {
+        render_footer(frame, hint);
+    }
 }
 
 fn render_header(app: &App, frame: &mut Frame, area: Rect) {

@@ -205,8 +205,10 @@ pub(crate) struct App {
     pub(crate) extra_fields_editor: Option<crate::extra_fields::ExtraFieldsEditor>,
     /// Current UTC date+time string for the clock display (`YYYY-MM-DD HH:MM:SS`).
     pub(crate) utc_now: String,
-    /// Most recent callsign lookup result (used for field auto-population; not displayed).
+    /// Lookup results for an existing QSO only appear in the lookup panel and list.
     pub(crate) lookup_result: Option<CallsignInfo>,
+    pub(crate) lookup_generation: u64,
+    pub(crate) lookup_pending: bool,
     /// All QSOs loaded from the engine (unfiltered source of truth).
     pub(crate) recent_qsos: Vec<RecentQso>,
     pub(crate) trash: crate::trash::Trash,
@@ -306,6 +308,8 @@ impl App {
             extra_fields_editor: None,
             utc_now: qsoripper_core::utc::format_datetime(now),
             lookup_result: None,
+            lookup_generation: 0,
+            lookup_pending: false,
             recent_qsos: Vec::new(),
             trash: crate::trash::Trash::default(),
             refresh_inflight: false,

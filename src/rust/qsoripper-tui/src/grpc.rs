@@ -336,6 +336,8 @@ pub(crate) async fn lookup_callsign(
         skip_cache: false,
     };
 
+    let mut request = tonic::Request::new(request);
+    request.set_timeout(std::time::Duration::from_secs(15));
     let response = client.lookup(request).await?.into_inner();
     parse_lookup_response(callsign, response)
 }

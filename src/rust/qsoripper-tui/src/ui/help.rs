@@ -125,7 +125,11 @@ fn help_lines() -> Vec<Line<'static>> {
         "Navigate QSO entries",
     ));
     lines.push(binding("Enter            ", "Load selected QSO into form"));
-    lines.push(binding("D / Delete       ", "Delete selected QSO"));
+    lines.push(binding("D / Delete       ", "Move selected QSO to trash"));
+    lines.push(binding(
+        "Ctrl+T           ",
+        "Open trash. R restores a QSO after confirmation.",
+    ));
     lines.push(binding("P                ", "Purge all trashed QSOs"));
     lines.push(binding("Esc / F3         ", "Return focus to form"));
     lines.push(Line::raw(""));

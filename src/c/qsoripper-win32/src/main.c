@@ -5400,7 +5400,7 @@ static void PaintHelp(HDC hdc, int w, int h)
     int ch = g_state.char_h;
 
     int ow = cw * 52;
-    int oh = ch * 24;
+    int oh = ch * 27;
     int ox = (w - ow) / 2;
     int oy = (h - oh) / 2;
 
@@ -5423,7 +5423,7 @@ static void PaintHelp(HDC hdc, int w, int h)
     /* Outer border */
     DrawBox(hdc, ox, oy, ow, oh, CLR_CYAN);
 
-    int y = oy + header_h + ch;
+    int y = oy + header_h + ch / 2;
     const char *lines[] = {
         "Ctrl+Q          Quit application",
         "F1              Toggle this help",
@@ -5443,14 +5443,16 @@ static void PaintHelp(HDC hdc, int w, int h)
         "Alt+O/N/Z/D/T   Jump to field",
         "Up / Down       Navigate QSO list",
         "Enter           Load selected QSO",
-        "D / Delete      Delete selected QSO",
-        "",
+        "D / Delete      Move QSO to trash",
+        "Use the CLI to restore before purge",
+        "  list --deleted --show-id",
+        "  restore <local-id>  (cancels pending delete)",
         "      Press F1 or Esc to close",
         NULL
     };
     for (int i = 0; lines[i]; i++) {
         DrawText_A(hdc, ox + cw * 2, y, CLR_TEXT, lines[i]);
-        y += ch + 2;
+        y += ch;
     }
 }
 

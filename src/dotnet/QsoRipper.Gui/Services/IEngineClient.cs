@@ -32,6 +32,12 @@ internal interface IEngineClient
 
     Task<IReadOnlyList<QsoRecord>> ListQsosAsync(CancellationToken ct = default);
 
+    Task<IReadOnlyList<QsoRecord>> ListDeletedQsosAsync(CancellationToken ct = default) =>
+        Task.FromException<IReadOnlyList<QsoRecord>>(new RpcException(new Status(StatusCode.Unimplemented, "Trash is unavailable.")));
+
+    Task<RestoreQsoResponse> RestoreQsoAsync(string localId, CancellationToken ct = default) =>
+        Task.FromException<RestoreQsoResponse>(new RpcException(new Status(StatusCode.Unimplemented, "Restore is unavailable.")));
+
     Task<UpdateQsoResponse> UpdateQsoAsync(
         QsoRecord qso,
         bool syncToQrz = false,

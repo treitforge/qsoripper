@@ -27,7 +27,8 @@ internal static class UxCaptureRunner
     public static MainWindow CreateWindow(IClassicDesktopStyleApplicationLifetime desktop, UxCaptureOptions options)
     {
         var fixture = UxCaptureFixture.Load(options.FixturePath);
-        var viewModel = new MainWindowViewModel(new UxFixtureEngineClient(fixture));
+        var engine = new UxFixtureEngineClient(fixture);
+        var viewModel = new MainWindowViewModel(engine);
         var window = new MainWindow
         {
             IsInspectionMode = true,
@@ -39,6 +40,23 @@ internal static class UxCaptureRunner
             try
             {
                 await viewModel.CheckFirstRunAsync(focusSearch: false);
+
+                if (string.Equals(options.Scenario, "trash", StringComparison.Ordinal))
+                {
+                    foreach (var qso in (await engine.ListQsosAsync()).Take(3))
+                    {
+                        bool linked = qso.WorkedCallsign == "W1AW";
+                        if (linked)
+                        {
+                            qso.QrzLogid = "fixture";
+                            await engine.UpdateQsoAsync(qso);
+                        }
+                        await engine.DeleteQsoAsync(qso.LocalId, linked);
+                    }
+                    await viewModel.RecentQsos.RefreshAsync();
+                    var trash = new TrashWindow { DataContext = viewModel.RecentQsos.Trash };
+                    trash.Show(window);
+                }
 
                 if (string.Equals(options.Scenario, "pending-qso", StringComparison.Ordinal)
                     || string.Equals(options.Scenario, "rejected-qso", StringComparison.Ordinal))
@@ -207,6 +225,10 @@ internal static class UxCaptureRunner
 
     private static Visual ResolveTarget(MainWindow window, string targetName)
     {
+        if (string.Equals(targetName, "TrashWindow", StringComparison.OrdinalIgnoreCase))
+        {
+            return window.OwnedWindows.OfType<TrashWindow>().Single();
+        }
         if (string.Equals(targetName, "MainWindow", StringComparison.OrdinalIgnoreCase))
         {
             return window;

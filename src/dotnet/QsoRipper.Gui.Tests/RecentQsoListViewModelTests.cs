@@ -9,6 +9,83 @@ namespace QsoRipper.Gui.Tests;
 
 public class RecentQsoListViewModelTests
 {
+    [Fact]
+    public async Task TrashIgnoresStaleRepliesAndBlocksRepeatedRestore()
+    {
+        var active = CreateQso("active", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var deleted = active.Clone();
+        deleted.LocalId = "deleted";
+        deleted.DeletedAt = Timestamp.FromDateTime(DateTime.UnixEpoch);
+        deleted.PendingRemoteDelete = true;
+        var stale = new TaskCompletionSource<IReadOnlyList<QsoRecord>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var restore = new TaskCompletionSource<RestoreQsoResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var engine = new FakeEngineClient { RecentQsos = [active], DeletedList = stale.Task, RestoreResult = restore.Task };
+        var vm = new RecentQsoListViewModel(engine);
+        var trash = vm.Trash;
+        var first = trash.RefreshAsync();
+        Assert.True(trash.IsLoading);
+        engine.DeletedList = Task.FromResult<IReadOnlyList<QsoRecord>>([active, deleted]);
+        await vm.RefreshAsync();
+        stale.SetResult([]);
+        await first;
+
+        Assert.Equal("deleted", Assert.Single(trash.Rows).LocalId);
+        Assert.Equal("Delete pending", trash.Selected!.QrzStatus);
+        Assert.Contains("1 pending QRZ delete", trash.Summary, StringComparison.Ordinal);
+        var draft = Assert.Single(vm.VisibleItems);
+        draft.BeginEdit();
+        draft.Note = "unsaved";
+        draft.EndEdit();
+        var pending = trash.RestoreAsync();
+        Assert.False(trash.RestoreCommand.CanExecute(null));
+        Assert.False(trash.RefreshCommand.CanExecute(null));
+        await trash.RestoreAsync();
+        Assert.Equal(["deleted"], engine.RestoreRequests);
+
+        engine.DeletedList = Task.FromResult<IReadOnlyList<QsoRecord>>([]);
+        restore.SetResult(new RestoreQsoResponse { Success = true, Restored = new QsoRecord { LocalId = "deleted" } });
+        await pending;
+        Assert.Equal("Trash (0)", trash.CountLabel);
+        Assert.Null(trash.Selected);
+        Assert.Contains("Restored", trash.Message, StringComparison.Ordinal);
+        Assert.Same(draft, Assert.Single(vm.VisibleItems));
+        Assert.Equal("unsaved", draft.Note);
+    }
+
+    [Fact]
+    public async Task FailedTrashRequestDoesNotDisableTheActiveLogOrLeakDetails()
+    {
+        var active = CreateQso("active", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");
+        var deleted = active.Clone();
+        deleted.LocalId = "other";
+        deleted.DeletedAt = Timestamp.FromDateTime(DateTime.UnixEpoch);
+        var engine = new FakeEngineClient
+        {
+            RecentQsos = [active],
+            DeletedList = Task.FromResult<IReadOnlyList<QsoRecord>>([deleted]),
+            RestoreResult = Task.FromException<RestoreQsoResponse>(new RpcException(new Status(StatusCode.Aborted, "internal detail"))),
+        };
+        var vm = new RecentQsoListViewModel(engine);
+        await vm.RefreshAsync();
+        await vm.Trash.RestoreAsync();
+        Assert.Contains("busy", vm.Trash.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("internal", vm.Trash.Message, StringComparison.Ordinal);
+        Assert.Single(vm.Trash.Rows);
+        engine.RestoreResult = Task.FromResult(new RestoreQsoResponse { Error = "internal detail" });
+        await vm.Trash.RestoreAsync();
+        Assert.StartsWith("Restore failed", vm.Trash.Message, StringComparison.Ordinal);
+        engine.RestoreResult = Task.FromResult(new RestoreQsoResponse { Success = true, Restored = active });
+        await vm.Trash.RestoreAsync();
+        Assert.StartsWith("Could not confirm", vm.Trash.Message, StringComparison.Ordinal);
+        engine.DeletedList = Task.FromException<IReadOnlyList<QsoRecord>>(new OperationCanceledException());
+        await vm.RefreshAsync();
+        Assert.Empty(vm.Trash.Rows);
+        Assert.False(vm.Trash.RestoreCommand.CanExecute(null));
+        Assert.Equal("Trash", vm.Trash.CountLabel);
+        Assert.Null(vm.ErrorMessage);
+        Assert.Equal("active", Assert.Single(vm.VisibleItems).LocalId);
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("different-qso")]
@@ -851,6 +928,18 @@ public class RecentQsoListViewModelTests
         }
 
         public int ListQsosCallCount { get; private set; }
+
+        public Task<IReadOnlyList<QsoRecord>> DeletedList { get; set; } = Task.FromResult<IReadOnlyList<QsoRecord>>([]);
+        public Task<RestoreQsoResponse>? RestoreResult { get; set; }
+        public List<string> RestoreRequests { get; } = [];
+
+        public Task<IReadOnlyList<QsoRecord>> ListDeletedQsosAsync(CancellationToken ct = default) => DeletedList;
+
+        public Task<RestoreQsoResponse> RestoreQsoAsync(string localId, CancellationToken ct = default)
+        {
+            RestoreRequests.Add(localId);
+            return RestoreResult ?? throw new InvalidOperationException();
+        }
 
         public TaskCompletionSource<IReadOnlyList<QsoRecord>>? PendingList { get; set; }
 

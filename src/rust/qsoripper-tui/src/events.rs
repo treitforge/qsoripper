@@ -74,6 +74,8 @@ pub(crate) enum AppEvent {
     QsoDeleted(String),
     /// A QSO deletion attempt failed; value is the human-readable error message.
     QsoDeleteFailed(String),
+    TrashListed(u64, Option<Vec<crate::trash::Row>>),
+    RestoreFinished(bool),
     /// All soft-deleted QSOs were permanently purged; value is the purged count.
     PurgeComplete(u32),
     /// A purge attempt failed; value is the human-readable error message.

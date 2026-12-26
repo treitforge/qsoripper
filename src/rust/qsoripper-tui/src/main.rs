@@ -8,6 +8,7 @@ mod form;
 mod grpc;
 mod reconciliation;
 mod safe_create;
+mod trash;
 mod ui;
 
 #[cfg(test)]
@@ -1183,7 +1184,7 @@ async fn run<B: ratatui::backend::Backend>(
     spawn_engine_health_task(channel.clone(), event_tx.clone());
 
     // Prefetch recent QSOs on startup.
-    refresh_recent_qsos(&mut app, &event_tx, &channel);
+    refresh_logbook(&mut app, &event_tx, &channel);
 
     terminal.draw(|f| ui::render_ui(&app, f))?;
 
@@ -1231,7 +1232,7 @@ fn handle_event_with_channel(
         AppEvent::Tick => {
             app.utc_now = qsoripper_core::utc::format_datetime(time::OffsetDateTime::now_utc());
             if app.last_refresh.elapsed() >= std::time::Duration::from_secs(30) {
-                refresh_recent_qsos(app, event_tx, channel);
+                refresh_logbook(app, event_tx, channel);
             }
         }
         AppEvent::LookupResult { callsign, result } => {
@@ -1383,13 +1384,18 @@ fn handle_event_with_channel(
                 }
             }
         }
+        AppEvent::TrashListed(generation, rows) => app.trash.listed(generation, rows),
+        AppEvent::RestoreFinished(success) => {
+            app.trash.restored(success);
+            refresh_logbook(app, event_tx, channel);
+        }
         AppEvent::QsoDeleted(local_id) => {
-            app.set_status(format!("QSO {local_id} deleted"));
+            app.set_status(format!("QSO {local_id} moved to trash"));
             app.delete_candidate_id = None;
             app.view = app::View::LogEntry;
             app.qso_list_focused = false;
             app.qso_selected = None;
-            refresh_recent_qsos(app, event_tx, channel);
+            refresh_logbook(app, event_tx, channel);
         }
         AppEvent::QsoDeleteFailed(err) => {
             app.set_error(format!("Delete failed: {err}"));
@@ -1401,7 +1407,7 @@ fn handle_event_with_channel(
             app.view = app::View::LogEntry;
             app.qso_list_focused = false;
             app.qso_selected = None;
-            refresh_recent_qsos(app, event_tx, channel);
+            refresh_logbook(app, event_tx, channel);
         }
         AppEvent::PurgeFailed(err) => {
             app.set_error(format!("Purge failed: {err}"));
@@ -1679,6 +1685,7 @@ fn handle_key_with_channel(
     let field = app.form.focused;
     let manual_edit = matches!(app.view, app::View::LogEntry | app::View::Advanced)
         && !app.terminal_too_small
+        && !app.trash.open
         && (matches!(
             key.code,
             crossterm::event::KeyCode::Backspace | crossterm::event::KeyCode::Delete
@@ -1811,6 +1818,10 @@ fn handle_key_inner(
 
     if app.conflict_review.is_some() {
         handle_conflict_key(app, key, channel, event_tx);
+        return;
+    }
+    if app.trash.open {
+        app.trash.handle_key(key, event_tx, channel);
         return;
     }
     if app.pending_load.is_some() {
@@ -1963,6 +1974,12 @@ fn handle_key_inner(
 
     if matches!(app.view, app::View::ConfirmPurge) {
         handle_confirm_purge_key(app, key, event_tx, channel);
+        return;
+    }
+
+    if trash::toggle(key) {
+        app.trash.open = true;
+        app.trash.refresh(event_tx, channel);
         return;
     }
 
@@ -3462,6 +3479,15 @@ fn cycle_right(app: &mut App) {
 }
 
 /// Spawn a task to refresh the recent QSOs list and forward the result to the event channel.
+fn refresh_logbook(
+    app: &mut App,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    channel: &tonic::transport::Channel,
+) {
+    app.trash.refresh(event_tx, channel);
+    refresh_recent_qsos(app, event_tx, channel);
+}
+
 fn refresh_recent_qsos(
     app: &mut App,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
@@ -6168,6 +6194,43 @@ mod tests {
             "",
         );
         assert!(app.recent_qsos.first().unwrap().name.is_none());
+    }
+
+    #[tokio::test]
+    async fn trash_is_accessible_without_active_rows_and_does_not_change_the_draft() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup, _lookup_rx) = make_watch();
+        let (rig, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.callsign = "K1DRAFT".into();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let press = |app: &mut App, key| handle_key(app, key, &tx, &lookup, &rig, "");
+        press(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        );
+        terminal.draw(|f| ui::render_ui(&app, f)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(text.contains("Restore"));
+        for code in [
+            KeyCode::Delete,
+            KeyCode::Char('d'),
+            KeyCode::Char('p'),
+            KeyCode::F(10),
+            KeyCode::Esc,
+        ] {
+            press(&mut app, make_key(code));
+        }
+        assert!(matches!(app.view, View::LogEntry));
+        assert_eq!(app.form.callsign, "K1DRAFT");
+        assert!(app.pending_create.is_none());
     }
 
     #[tokio::test]

@@ -209,6 +209,7 @@ pub(crate) struct App {
     pub(crate) lookup_result: Option<CallsignInfo>,
     /// All QSOs loaded from the engine (unfiltered source of truth).
     pub(crate) recent_qsos: Vec<RecentQso>,
+    pub(crate) trash: crate::trash::Trash,
     pub(crate) refresh_inflight: bool,
     pub(crate) refresh_again: bool,
     pub(crate) last_refresh: Instant,
@@ -306,6 +307,7 @@ impl App {
             utc_now: qsoripper_core::utc::format_datetime(now),
             lookup_result: None,
             recent_qsos: Vec::new(),
+            trash: crate::trash::Trash::default(),
             refresh_inflight: false,
             refresh_again: false,
             last_refresh: Instant::now(),

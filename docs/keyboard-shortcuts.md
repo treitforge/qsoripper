@@ -49,6 +49,24 @@ and `14.225.123` is 14.225123 MHz.
 | Zoom out | Ctrl+- | - | - | GUI only |
 | Reset zoom | Ctrl+0 | - | - | GUI only |
 
+### Restore a deleted QSO
+
+Press Ctrl+T in the GUI or TUI to open Trash.
+Use the arrow keys to select a QSO.
+Press R to restore the QSO.
+In the TUI, press Y to confirm or N to cancel.
+Press F5 to refresh Trash.
+Press Esc to return to the log.
+
+The active log excludes deleted QSOs.
+Trash shows the deletion time and pending QRZ deletes.
+Restore cancels a pending delete.
+You cannot restore a QSO after a purge.
+
+Win32 users can use the CLI.
+Run `qsoripper-cli qso list --deleted --show-id` to find the local ID.
+Run `qsoripper-cli qso restore <local-id>` to restore the QSO.
+
 ## System
 
 | Action | GUI | TUI | Win32 | Notes |

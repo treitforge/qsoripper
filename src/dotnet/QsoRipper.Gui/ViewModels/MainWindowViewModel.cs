@@ -1517,7 +1517,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
     {
         try
         {
-            await RecentQsos.RefreshAsync();
+            await RecentQsos.RefreshActiveAsync();
             MarkEngineReachable();
         }
         catch (Grpc.Core.RpcException)

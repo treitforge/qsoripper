@@ -18,6 +18,7 @@ public sealed class ProtectedSaveDeadlineTests
         using var engine = new EngineGrpcService(channel);
         var qso = new QsoRecord { LocalId = "id" };
         await CheckAsync(() => engine.GetLogbookIdentityAsync());
+        await CheckAsync(() => engine.RestoreQsoAsync("id"));
         await CheckAsync(() => engine.LogQsoOnceAsync(new LogQsoOnceRequest { Qso = qso }));
         await CheckAsync(() => engine.MergeQsoUpdateAsync(qso, qso));
         await CheckAsync(() => engine.ResolveQsoUpdateAsync(qso, qso, qso, []));

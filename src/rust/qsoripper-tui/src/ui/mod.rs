@@ -59,6 +59,11 @@ pub(crate) fn render_ui(app: &App, frame: &mut Frame) {
         return;
     }
 
+    if app.trash.open {
+        app.trash.render(frame, area);
+        return;
+    }
+
     let chunks = Layout::vertical([
         Constraint::Length(3), // header (title + space weather + clock)
         Constraint::Length(3), // status bar
@@ -181,6 +186,7 @@ fn save_status(app: &App) -> Option<Line<'static>> {
 fn render_status_bar(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) {
     let mut block = Block::bordered()
         .title(" Status ")
+        .title_bottom(Line::from(app.trash.indicator()).right_aligned())
         .border_style(Style::default().fg(Color::Cyan));
 
     let save = save_status(app);

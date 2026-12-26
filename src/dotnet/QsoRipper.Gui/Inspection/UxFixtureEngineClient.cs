@@ -15,6 +15,7 @@ internal sealed class UxFixtureEngineClient : IEngineClient
 {
     private readonly object _gate = new();
     private readonly List<QsoRecord> _recentQsos;
+    private readonly List<QsoRecord> _deletedQsos = [];
     private StationProfile _stationProfile;
     private SyncConfig _syncConfig;
     private string _configPath;
@@ -438,8 +439,38 @@ internal sealed class UxFixtureEngineClient : IEngineClient
                 return Task.FromResult(new DeleteQsoResponse { Success = false, Error = "QSO not found." });
             }
 
+            var record = _recentQsos[index];
+            record.DeletedAt = Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 5, 1, 10, 30, 0, TimeSpan.Zero).AddMinutes(_deletedQsos.Count));
+            record.PendingRemoteDelete = deleteFromQrz && !string.IsNullOrEmpty(record.QrzLogid);
+            _deletedQsos.Add(record);
             _recentQsos.RemoveAt(index);
-            return Task.FromResult(new DeleteQsoResponse { Success = true });
+            return Task.FromResult(new DeleteQsoResponse { Success = true, RemoteDeleteQueued = record.PendingRemoteDelete });
+        }
+    }
+
+    public Task<IReadOnlyList<QsoRecord>> ListDeletedQsosAsync(CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            return Task.FromResult<IReadOnlyList<QsoRecord>>(_deletedQsos.Select(qso => qso.Clone()).ToArray());
+        }
+    }
+
+    public Task<RestoreQsoResponse> RestoreQsoAsync(string localId, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var record = _deletedQsos.Find(qso => qso.LocalId == localId);
+            if (record is null)
+            {
+                return Task.FromResult(new RestoreQsoResponse { Error = "QSO not found in trash." });
+            }
+
+            _deletedQsos.Remove(record);
+            record.DeletedAt = null;
+            record.PendingRemoteDelete = false;
+            _recentQsos.Add(record);
+            return Task.FromResult(new RestoreQsoResponse { Success = true, Restored = record.Clone() });
         }
     }
 

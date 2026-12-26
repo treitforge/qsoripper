@@ -17,6 +17,8 @@ internal static class CliHelpText
               update <local-id> [fields]       Update a QSO (--grid, --freq, --enrich, etc.)
               delete <local-id>                Soft-delete a QSO (recoverable via restore)
               restore <local-id>               Restore a soft-deleted QSO
+              qso list --deleted --show-id     Show trash and pending QRZ deletes
+              qso restore <local-id>           Restore a QSO from trash
               purge [options]                  Permanently delete soft-deleted QSOs
 
             ADIF:

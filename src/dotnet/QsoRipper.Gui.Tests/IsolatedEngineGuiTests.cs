@@ -226,6 +226,23 @@ public sealed class IsolatedEngineGuiTests
             Assert.Equal(" original\nvalue=1 ", resolved.ExtraFields["APP_TEST"]);
             Assert.Equal(original.UtcTimestamp, resolved.UtcTimestamp);
             Assert.Equal(original.FrequencyHz, resolved.FrequencyHz);
+
+            Assert.True((await client.DeleteQsoAsync(original.LocalId)).Success);
+            Assert.DoesNotContain(await client.ListQsosAsync(), qso => qso.LocalId == original.LocalId);
+            var trash = vm!.RecentQsos.Trash;
+            await Dispatcher.UIThread.InvokeAsync(trash.RefreshAsync);
+            var deleted = Assert.Single(trash.Rows);
+            Assert.Equal(original.LocalId, deleted.LocalId);
+            Assert.False(deleted.PendingRemoteDelete);
+            Assert.NotEqual("-", deleted.DeletedUtc);
+            await Dispatcher.UIThread.InvokeAsync(trash.RestoreAsync);
+            Assert.Empty(trash.Rows);
+            Assert.Empty(await client.ListDeletedQsosAsync());
+            var restored = (await client.ListQsosAsync()).Single(qso => qso.LocalId == original.LocalId);
+            Assert.Null(restored.DeletedAt);
+            Assert.Equal(resolved.ExtraFields, restored.ExtraFields);
+            Assert.Equal(resolved.Comment, restored.Comment);
+            Assert.Contains(vm.RecentQsos.VisibleItems, row => row.LocalId == original.LocalId);
         }
         finally
         {

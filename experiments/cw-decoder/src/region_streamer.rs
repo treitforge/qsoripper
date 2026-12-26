@@ -176,10 +176,23 @@ impl RegionStreamer {
     /// path's "ResetLock" stdin-control message so the operator can
     /// start a new session without restarting the decoder process.
     pub fn reset(&mut self) {
+        self.clear_audio();
+        self.committed_text.clear();
+    }
+
+    fn clear_audio(&mut self) {
         self.buffer.clear();
         self.last_committed_end_s = 0.0;
         self.head_s = 0.0;
-        self.committed_text.clear();
+    }
+
+    /// Finish the prefix and retain every sample after the selected gap.
+    pub(crate) fn finish_window(&mut self, tail_samples: usize) {
+        let tail = self.buffer.split_off(self.buffer.len() - tail_samples);
+        self.head_s = self.buffer.len() as f32 / self.sample_rate.max(1) as f32;
+        self.flush();
+        self.clear_audio();
+        self.ingest(&tail);
     }
 
     /// Drop everything in the buffer that ends more than `keep_back_s`
@@ -203,13 +216,20 @@ impl RegionStreamer {
         self.head_s = self.buffer.len() as f32 / sr;
     }
 
+    fn already_committed(&self, end_s: f32) -> bool {
+        // Trimming moves the detection frames relative to the audio. A small
+        // shift in the measured end must not repeat the last few characters.
+        self.last_committed_end_s > 0.0
+            && end_s <= self.last_committed_end_s + self.cfg.region.frame_len_s
+    }
+
     fn first_uncommitted_region_text(&self) -> Option<String> {
         if self.buffer.is_empty() {
             return None;
         }
         let result = decode_region_stream(&self.buffer, self.sample_rate, &self.cfg.region);
         result.regions.into_iter().find_map(|region| {
-            if region.end_s <= self.last_committed_end_s {
+            if self.already_committed(region.end_s) {
                 return None;
             }
             if self.committed_text.is_empty() && !has_transcript_start_anchor(&region.text) {
@@ -232,7 +252,7 @@ impl RegionStreamer {
 
         let mut newly = Vec::new();
         for region in &result.regions {
-            if region.end_s <= self.last_committed_end_s {
+            if self.already_committed(region.end_s) {
                 continue; // already committed in an earlier cycle
             }
             if region.end_s > stability_threshold {
@@ -329,6 +349,63 @@ mod tests {
             "active region should be visible as provisional copy, got {provisional:?}"
         );
         assert_eq!(s.transcript(), "");
+    }
+
+    #[test]
+    fn live_copy_advances_to_the_next_station_after_a_cq() {
+        use crate::region_transcript::RegionTranscript;
+
+        let sr = 8000;
+        let mut transcript = RegionTranscript::new(sr, None, 0.6, 2000, Some(5.0));
+        transcript.ingest(&synthesize_silence(sr, 0.35));
+        transcript.ingest(&synth_morse(sr, 700.0, 20.0, "CQ CQ DE W7ABC W7ABC K", 0.3));
+        let (first, _) = transcript.update("", "");
+        assert!(first.contains("CQ DE W7ABC"), "{first}");
+
+        transcript.ingest(&synthesize_silence(sr, 2.0));
+        transcript.ingest(&synth_morse(sr, 595.0, 22.0, "BK DE K1ABC UR 579", 0.1));
+        let (second, _) = transcript.update("", "");
+        assert!(
+            second.contains("K1ABC"),
+            "stuck on the first station: {second}"
+        );
+        assert_eq!(second.matches("W7ABC").count(), 2, "{second}");
+    }
+
+    #[test]
+    fn a_frame_shift_does_not_repeat_a_committed_callsign() {
+        let sr = 8000;
+        let mut s = RegionStreamer::new(sr);
+        s.ingest(&synthesize_silence(sr, 0.35));
+        s.ingest(&synth_morse(sr, 700.0, 20.0, "K1ABC DE W7XYZ K", 0.3));
+        s.ingest(&synthesize_silence(sr, 1.0));
+        assert_eq!(s.try_commit().len(), 1);
+        let first = s.transcript().to_owned();
+        s.trim_committed(5.0);
+        s.last_committed_end_s -= s.cfg.region.frame_step_s;
+        assert_eq!(s.transcript_with_provisional(), first);
+        assert!(s.try_commit().is_empty());
+        assert_eq!(s.transcript(), first);
+    }
+
+    #[test]
+    fn finishing_a_window_preserves_copy_and_accepts_more_audio() {
+        let sr = 12_000;
+        let mut s = RegionStreamer::new(sr);
+        let mut audio = synthesize_silence(sr, 0.6);
+        audio.extend(synth_morse(sr, 700.0, 24.0, "BK DE W1AW", 0.55));
+        let mut next = synthesize_silence(sr, 0.6);
+        next.extend(synth_morse(sr, 700.0, 24.0, "CQ CQ TEST", 0.55));
+        s.ingest(&audio);
+        s.ingest(&next);
+        s.finish_window(next.len());
+        let first = s.transcript().to_owned();
+        assert!(first.contains("DE"));
+        assert_eq!(s.buffer(), next);
+
+        s.flush();
+        assert!(s.transcript().starts_with(&first));
+        assert!(s.transcript()[first.len()..].contains("CQ"));
     }
 
     #[test]

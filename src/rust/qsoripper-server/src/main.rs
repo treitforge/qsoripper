@@ -3309,32 +3309,24 @@ mod tests {
     async fn grpc_logbook_client(
         service: DeveloperLogbookService,
     ) -> (LogbookServiceClient<Channel>, tokio::task::JoinHandle<()>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        // Keep the port reserved so parallel imports cannot connect to another test's logbook.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
         let address = listener.local_addr().expect("listener address");
-        drop(listener);
 
         let handle = tokio::spawn(async move {
             Server::builder()
                 .add_service(LogbookServiceServer::new(service))
-                .serve(address)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .expect("serve test gRPC server");
         });
 
-        let endpoint = format!("http://{address}");
-        for attempt in 0..20 {
-            match LogbookServiceClient::connect(endpoint.clone()).await {
-                Ok(client) => return (client, handle),
-                Err(error) => {
-                    assert!(
-                        attempt < 19,
-                        "failed to connect to test gRPC server at {endpoint}: {error}"
-                    );
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
-        }
-        unreachable!("connection loop should have returned or asserted");
+        let client = LogbookServiceClient::connect(format!("http://{address}"))
+            .await
+            .expect("connect to test gRPC server");
+        (client, handle)
     }
 
     async fn import_adif_payload(

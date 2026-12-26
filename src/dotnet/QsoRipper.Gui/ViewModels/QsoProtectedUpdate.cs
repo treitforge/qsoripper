@@ -11,6 +11,8 @@ internal delegate Task<QsoConflictResolutionResult?> QsoConflictPresenter(
 
 internal static class QsoProtectedUpdate
 {
+    internal const string UnknownOutcome = "QSO update UNKNOWN. Your edits are still here. Check the current QSO before you retry.";
+
     public static async Task<MergeQsoUpdateResponse> SaveAsync(
         IEngineClient engine,
         QsoRecord original,

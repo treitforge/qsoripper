@@ -65,6 +65,7 @@ int qsr_test_upload_logid_frame(const char *logid, unsigned char **frame, size_t
 void qsr_test_set_report_exports(fn_qsr_log_qso_hz_reports log_fn, fn_qsr_update_qso_hz_reports update_fn);
 int qsr_test_dispatch_report_save(int is_update, uint64_t hz, const char *sent, const char *received, uint32_t changes);
 int qsr_test_unchanged_extra_dispatch(void);
+int qsr_test_append_conflict_field(char *text, size_t capacity, size_t *offset, const QsrExtraField *field);
 void qsr_test_set_log_in_progress(int active);
 void qsr_test_set_backend_ffi_get_delete_weather(struct QsrClient *client, fn_qsr_get_qso get_qso_fn, fn_qsr_delete_qso delete_qso_fn, fn_qsr_get_space_weather get_space_weather_fn);
 void qsr_test_set_form_basics(const char *callsign, const char *date, const char *time_str);
@@ -1158,9 +1159,9 @@ static int test_new_callsign_refreshes_automatic_timestamp(void)
 {
     SYSTEMTIME before;
     SYSTEMTIME after;
-    char before_date[16];
+    char before_date[32];
     char before_time[16];
-    char after_date[16];
+    char after_date[32];
     char after_time[16];
 
     qsr_test_reset_state();
@@ -1493,6 +1494,38 @@ static int test_cli_json_contracts(void)
     return 0;
 }
 
+static int test_cli_numeric_fields(void)
+{
+    const char *reports = "{\"localId\":\"id-1\",\"workedCallsign\":\"N0TST\","
+        "\"rstSent\":{\"readability\":5,\"strength\":9,\"tone\":9},"
+        "\"rstReceived\":{\"readability\":4,\"strength\":8}}";
+    QsrQsoSummary row = {0};
+    if (!qsr_test_cli_parse_summary(reports, &row) ||
+        strcmp((char *)row.rst_sent, "599") || strcmp((char *)row.rst_rcvd, "48"))
+        return fail("CLI numeric reports did not round trip");
+    const char *invalid = "{\"localId\":\"id-1\",\"workedCallsign\":\"N0TST\","
+        "\"rstSent\":{\"readability\":2147483647,\"strength\":9},"
+        "\"rstReceived\":{\"readability\":5,\"strength\":9,\"tone\":10}}";
+    if (!qsr_test_cli_parse_summary(invalid, &row) || row.rst_sent[0] || row.rst_rcvd[0])
+        return fail("CLI displayed a partial numeric report");
+
+    qsr_test_cli_prepare_new_qso();
+    if (!qsr_test_cli_load_qso_json("{\"qso\":{\"localId\":\"id-1\",\"workedCallsign\":\"N0TST\","
+                                    "\"frequencyKhz\":14225}}") ||
+        strcmp(qsr_test_get_freq_field(), "14.225.000"))
+        return fail("CLI lost the legacy kHz frequency");
+    if (!qsr_test_cli_load_qso_json("{\"qso\":{\"localId\":\"id-1\",\"workedCallsign\":\"N0TST\","
+                                    "\"frequencyHz\":\"12345678123456\"}}") ||
+        strcmp(qsr_test_get_freq_field(), "12345678.123456"))
+        return fail("CLI truncated a frequency that fits in decimal MHz");
+    if (qsr_test_cli_load_qso_json("{\"qso\":{\"localId\":\"id-1\",\"workedCallsign\":\"N0TST\","
+                                   "\"frequencyHz\":\"18446744073709551615\"}}") ||
+        qsr_test_cli_load_qso_json("{\"qso\":{\"localId\":\"id-1\",\"workedCallsign\":\"N0TST\","
+                                   "\"frequencyKhz\":\"18446744073709552\"}}"))
+        return fail("CLI accepted a frequency that does not fit");
+    return 0;
+}
+
 static int test_imported_grid_marker(void)
 {
     const char *json = "{\"qso\":{\"localId\":\"test-id\",\"workedCallsign\":\"W1AW/8\","
@@ -1506,9 +1539,39 @@ static int test_imported_grid_marker(void)
     return 0;
 }
 
+static int test_conflict_field_bounds(void)
+{
+    QsrExtraField field = { (const uint8_t *)"key", 3, (const uint8_t *)"value", 5 };
+    char text[14] = "ABCDEFGHIJKLM";
+    size_t length = 1;
+    if (!qsr_test_append_conflict_field(NULL, sizeof(text), &length, &field) || length != 13)
+        return fail("Wrong length for conflict text");
+
+    size_t offset = 1;
+    if (qsr_test_append_conflict_field(text, length - 1, &offset, &field) ||
+        offset != 1 || strcmp(text, "ABCDEFGHIJKLM"))
+        return fail("Conflict text exceeded its remaining space");
+    if (!qsr_test_append_conflict_field(text, length, &offset, &field) ||
+        offset != length || strcmp(text, "Akey: value\r\n"))
+        return fail("Conflict text did not fit its measured length");
+
+    field.value_len = SIZE_MAX;
+    offset = 0;
+    if (qsr_test_append_conflict_field(text, length, &offset, &field) || offset != 0)
+        return fail("Invalid conflict value length was accepted");
+    field.value_len = 0;
+    field.key_len = 0;
+    if (!qsr_test_append_conflict_field(text, 4, &offset, &field) ||
+        offset != 4 || memcmp(text, ": \r\n", 4))
+        return fail("Empty conflict field lost its separators");
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
+    failures += test_cli_numeric_fields();
+    failures += test_conflict_field_bounds();
     failures += test_imported_grid_marker();
     if (!qsr_test_unchanged_extra_dispatch()) failures += fail("unchanged structured fields were sent as a replacement");
     if (test_cli_command_contract_and_preservation() != 0) failures++;

@@ -727,12 +727,18 @@ static int qso_duration_seconds(const char *time_on, const char *time_off)
 /* Convert raw MHz decimal string to radio-style: "14.225000" -> "14.225.000" */
 static void freq_to_radio_style(const char *mhz_str, char *out, size_t outsz)
 {
+    if (outsz == 0) return;
     double mhz = atof(mhz_str);
+    if (!(mhz >= 0.0 && mhz <= 1000000000.0)) { out[0] = 0; return; }
     unsigned long long hz = (unsigned long long)(mhz * 1000000.0 + 0.5);
     unsigned long long whole_mhz = hz / 1000000;
     unsigned long long khz = (hz % 1000000) / 1000;
     unsigned long long fractional_hz = hz % 1000;
-    snprintf(out, outsz, "%llu.%03llu.%03llu", whole_mhz, khz, fractional_hz);
+    int written = snprintf(out, outsz, "%llu.%03llu.%03llu", whole_mhz, khz, fractional_hz);
+    if (written < 0 || (size_t)written >= outsz) {
+        /* Decimal MHz needs one fewer separator and preserves the exact Hz. */
+        safe_strcpy(out, outsz, strlen(mhz_str) < outsz ? mhz_str : "");
+    }
 }
 
 /* Parse radio-style freq "14.225.000" to raw MHz double (14.225000).
@@ -1878,9 +1884,9 @@ static void SetCurrentDateTime(void)
 {
     SYSTEMTIME st;
     GetSystemTime(&st);
-    snprintf(g_state.date, sizeof(g_state.date),
-              "%04d-%02d-%02d",
-              (int)st.wYear, (int)st.wMonth, (int)st.wDay);
+    int length = snprintf(g_state.date, sizeof(g_state.date), "%04d-%02d-%02d",
+                          (int)st.wYear, (int)st.wMonth, (int)st.wDay);
+    if (length != 10) g_state.date[0] = 0;
     snprintf(g_state.time_str, sizeof(g_state.time_str),
               "%02d:%02d",
               (int)st.wHour, (int)st.wMinute);
@@ -2238,6 +2244,32 @@ static int FormMatchesSubmitted(AppState *submitted)
     return FormMatchesSnapshot(submitted, g_submitted_extra_revision);
 }
 
+/* The FFI supplies the lengths again on the copy pass. Check both passes. */
+static int AppendConflictField(char *text, size_t capacity, size_t *offset, const QsrExtraField *field)
+{
+    if (*offset > capacity || capacity - *offset < 4) return 0;
+    size_t available = capacity - *offset - 4;
+    if (field->key_len > available || field->value_len > available - field->key_len ||
+        (field->key_len && !field->key) || (field->value_len && !field->value)) return 0;
+    if (text) {
+        char *key = text + *offset;
+        if (field->key_len) memcpy(key, field->key, field->key_len);
+        memcpy(key + field->key_len, ": ", 2);
+        char *value = key + field->key_len + 2;
+        if (field->value_len) memcpy(value, field->value, field->value_len);
+        memcpy(value + field->value_len, "\r\n", 2);
+    }
+    *offset += field->key_len + field->value_len + 4;
+    return 1;
+}
+
+#ifdef QSORIPPER_WIN32_TESTING
+int qsr_test_append_conflict_field(char *text, size_t capacity, size_t *offset, const QsrExtraField *field)
+{
+    return AppendConflictField(text, capacity, offset, field);
+}
+#endif
+
 static wchar_t *ConflictSideText(const struct QsrMergeConflict *conflict, size_t index, uint32_t side)
 {
     struct QsrExtraFields *fields = g_backend.pf_merge_conflict_fields(conflict, index, side);
@@ -2246,31 +2278,22 @@ static wchar_t *ConflictSideText(const struct QsrMergeConflict *conflict, size_t
     for (size_t i = 0; i < count; ++i) {
         QsrExtraField field = {0};
         if (g_backend.pf_extra_fields_get(fields, i, &field) != 0 ||
-            field.key_len > 16u * 1024u * 1024u - length ||
-            field.value_len > 16u * 1024u * 1024u - length - field.key_len ||
-            length + field.key_len + field.value_len > 16u * 1024u * 1024u - 4) {
+            !AppendConflictField(NULL, 16u * 1024u * 1024u, &length, &field)) {
             g_backend.pf_extra_fields_free(fields); return NULL;
         }
-        length += field.key_len + field.value_len + 4;
     }
     char *text = (char *)malloc(length + 1);
     if (!text) { g_backend.pf_extra_fields_free(fields); return NULL; }
     size_t offset = 0;
     for (size_t i = 0; i < count; ++i) {
         QsrExtraField field = {0};
-        if (g_backend.pf_extra_fields_get(fields, i, &field) != 0) {
+        if (g_backend.pf_extra_fields_get(fields, i, &field) != 0 ||
+            !AppendConflictField(text, length, &offset, &field)) {
             free(text); g_backend.pf_extra_fields_free(fields); return NULL;
         }
-        if (field.key_len) memcpy(text + offset, field.key, field.key_len);
-        offset += field.key_len;
-        memcpy(text + offset, ": ", 2); offset += 2;
-        if (field.value_len) memcpy(text + offset, field.value, field.value_len);
-        offset += field.value_len;
-        memcpy(text + offset, "\r\n", 2); offset += 2;
     }
-    text[offset] = 0;
     g_backend.pf_extra_fields_free(fields);
-    if (offset > INT_MAX || memchr(text, 0, offset)) { free(text); return NULL; }
+    if (offset != length || offset > INT_MAX || memchr(text, 0, offset)) { free(text); return NULL; }
     int chars = offset ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)offset, NULL, 0) : 0;
     if (offset && !chars) { free(text); return NULL; }
     wchar_t *wide = (wchar_t *)calloc((size_t)chars + 1, sizeof(*wide));
@@ -2282,15 +2305,18 @@ static wchar_t *ConflictSideText(const struct QsrMergeConflict *conflict, size_t
     return wide;
 }
 
+static void FreeConflictGroup(ConflictGroup *group)
+{
+    free((void *)group->label);
+    free((void *)group->original);
+    free((void *)group->current);
+    free((void *)group->draft);
+}
+
 static void FreeConflictGroups(ConflictGroup *groups, size_t count)
 {
     if (!groups) return;
-    for (size_t i = 0; i < count; ++i) {
-        free((void *)groups[i].label);
-        free((void *)groups[i].original);
-        free((void *)groups[i].current);
-        free((void *)groups[i].draft);
-    }
+    for (size_t i = 0; i < count; ++i) FreeConflictGroup(&groups[i]);
     free(groups);
 }
 
@@ -2559,10 +2585,13 @@ static int SaveQsoWithFfi(struct QsrClient *ffi_client, const LogQsoThreadArg *a
 }
 
 #ifdef QSORIPPER_WIN32_TESTING
+static struct QsrClient { int unused; } test_client;
+static struct QsrEditSession { int unused; } test_edit_session;
+
 int qsr_test_safe_dispatch(void)
 {
     LogQsoThreadArg arg = {0};
-    return SaveQsoWithFfi((struct QsrClient *)1, &arg, NULL, NULL, NULL);
+    return SaveQsoWithFfi(&test_client, &arg, NULL, NULL, NULL);
 }
 int qsr_test_dispatch_report_save(int is_update, uint64_t hz, const char *sent, const char *received, uint32_t changes)
 {
@@ -2575,7 +2604,7 @@ int qsr_test_dispatch_report_save(int is_update, uint64_t hz, const char *sent, 
     safe_strcpy(arg.rst_rcvd, sizeof(arg.rst_rcvd), received);
     fn_qsr_log_qso_once_structured previous = g_backend.pf_log_qso_once_structured;
     g_backend.pf_log_qso_once_structured = NULL;
-    int result = SaveQsoWithFfi((struct QsrClient *)1, &arg, NULL, NULL, NULL);
+    int result = SaveQsoWithFfi(&test_client, &arg, NULL, NULL, NULL);
     g_backend.pf_log_qso_once_structured = previous;
     return result;
 }
@@ -2593,11 +2622,11 @@ int qsr_test_unchanged_extra_dispatch(void)
 {
     LogQsoThreadArg arg = {0};
     arg.is_update = 1;
-    arg.edit_session = (struct QsrEditSession *)1;
+    arg.edit_session = &test_edit_session;
     if (!extra_map_append(&arg.extra_fields, "OLD KEY=1", 9, "value", 5)) return 0;
     fn_qsr_edit_save_structured previous = g_backend.pf_edit_save_structured;
     g_backend.pf_edit_save_structured = test_structured_save;
-    int result = SaveQsoWithFfi((struct QsrClient *)1, &arg, NULL, NULL, NULL);
+    int result = SaveQsoWithFfi(&test_client, &arg, NULL, NULL, NULL);
     g_backend.pf_edit_save_structured = previous;
     extra_map_free(&arg.extra_fields);
     return result == 1;
@@ -2993,12 +3022,18 @@ static wchar_t *UploadLabelToWide(const char *value)
     return copy;
 }
 
+static void FreeUploadRow(UploadRow *row)
+{
+    free(row->logbook_id);
+    free(row->local_id);
+    free(row->revision);
+    free(row->label);
+}
+
 static void FreeUploadRows(UploadRow *rows, size_t count)
 {
     if (!rows) return;
-    for (size_t i = 0; i < count; ++i) {
-        free(rows[i].logbook_id); free(rows[i].local_id); free(rows[i].revision); free(rows[i].label);
-    }
+    for (size_t i = 0; i < count; ++i) FreeUploadRow(&rows[i]);
     free(rows);
 }
 
@@ -3534,7 +3569,8 @@ static void CopyJsonReport(const char *json, const char *key, void *destination,
         int readability = json_get_int(report, "readability", 0);
         int strength = json_get_int(report, "strength", 0);
         int tone = json_get_int(report, "tone", 0);
-        if (readability > 0 && strength > 0) {
+        if (readability >= 1 && readability <= 5 && strength >= 1 && strength <= 9 &&
+            tone >= 0 && tone <= 9) {
             if (tone > 0) snprintf((char *)destination, size, "%d%d%d", readability, strength, tone);
             else snprintf((char *)destination, size, "%d%d", readability, strength);
         }
@@ -3590,18 +3626,23 @@ static int ParseCliQso(const char *json, QsrQsoDetail *detail)
     CopyJsonEnum(json, "mode", "MODE_", detail->mode, sizeof(detail->mode));
     CopyJsonTimestamp(json, "utcTimestamp", detail->date, sizeof(detail->date), detail->time, sizeof(detail->time));
     CopyJsonTimestamp(json, "utcEndTimestamp", NULL, 0, detail->time_off, sizeof(detail->time_off));
-    char *hz = json_get_string(json, "frequencyHz");
-    if (!hz) {
-        hz = json_get_string(json, "frequencyKhz");
-        if (hz) {
-            unsigned long long value = strtoull(hz, NULL, 10) * 1000ULL;
-            snprintf((char *)detail->freq_mhz, sizeof(detail->freq_mhz), "%llu.%06llu", value / 1000000ULL, value % 1000000ULL);
-        }
-    } else {
-        unsigned long long value = strtoull(hz, NULL, 10);
-        snprintf((char *)detail->freq_mhz, sizeof(detail->freq_mhz), "%llu.%06llu", value / 1000000ULL, value % 1000000ULL);
+    char *frequency = json_get_string(json, "frequencyHz");
+    unsigned long long scale = 1;
+    if (!frequency) {
+        frequency = json_get_string(json, "frequencyKhz");
+        scale = 1000;
     }
-    free(hz);
+    if (frequency) {
+        unsigned long long value = strtoull(frequency, NULL, 10);
+        int valid = *frequency && strspn(frequency, "0123456789") == strlen(frequency) &&
+                    value <= ULLONG_MAX / scale;
+        free(frequency);
+        if (!valid) return 0;
+        value *= scale;
+        int written = snprintf((char *)detail->freq_mhz, sizeof(detail->freq_mhz),
+                               "%llu.%06llu", value / 1000000ULL, value % 1000000ULL);
+        if (written < 0 || (size_t)written >= sizeof(detail->freq_mhz)) return 0;
+    }
     CopyJsonReport(json, "rstSent", detail->rst_sent, sizeof(detail->rst_sent));
     CopyJsonReport(json, "rstReceived", detail->rst_rcvd, sizeof(detail->rst_rcvd));
     COPY_QSO("stationCallsign", station_callsign); COPY_QSO("comment", comment); COPY_QSO("notes", notes);
@@ -3645,7 +3686,7 @@ static int ParseCliQso(const char *json, QsrQsoDetail *detail)
 
 static int ParseCliSummary(const char *json, RecentQso *summary)
 {
-    char date[16] = {0}, time[16] = {0};
+    char date[11] = {0}, time[6] = {0};
     CopyJsonField(json, "localId", summary->local_id, sizeof(summary->local_id));
     CopyJsonField(json, "workedCallsign", summary->callsign, sizeof(summary->callsign));
     if (!summary->local_id[0] || !summary->callsign[0]) return 0;
@@ -5291,12 +5332,12 @@ static int PaintRecentQsos(HDC hdc, int y_start, int w, int bottom)
             FillRect_Color(hdc, pad, y, w - pad * 2, list_row_h, CLR_HIGHLIGHT);
             DrawText_A_BG(hdc, pad + lcw, y + 2, CLR_HILITE_FG, CLR_HIGHLIGHT, row);
         } else {
-            char utc_part[24];
+            char utc_part[sizeof(q->utc) + 1];
             snprintf(utc_part, sizeof(utc_part), "%-19s ", q->utc);
             DrawText_A(hdc, pad + lcw, y + 2, CLR_TEXT, utc_part);
 
             int call_x = pad + lcw + 20 * lcw;
-            char call_part[16];
+            char call_part[sizeof(q->callsign) + 1];
             snprintf(call_part, sizeof(call_part), "%-10s ", q->callsign);
             SelectObject(hdc, g_state.hFontMedBold);
             DrawText_A(hdc, call_x, y + 2, CLR_HIGHLIGHT, call_part);

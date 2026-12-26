@@ -70,6 +70,9 @@ static void test_basic_fields(void)
     v = json_get_string(LOOKUP_JSON, "country");
     ASSERT_STR_EQ("United States", v); free(v);
 
+    v = json_get_string(RIG_STATUS_JSON, "freqDisplay");
+    ASSERT_STR_EQ("14.074.500", v); free(v);
+
     ASSERT_INT_EQ(5, json_get_int(LOOKUP_JSON, "cqZone", 0));
     ASSERT_INT_EQ(291, json_get_int(LOOKUP_JSON, "dxcc", 0));
     ASSERT_DOUBLE_EQ(41.714775, json_get_double(LOOKUP_JSON, "latitude", 0), 0.0001);

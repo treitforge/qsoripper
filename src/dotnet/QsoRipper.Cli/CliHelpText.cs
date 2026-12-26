@@ -126,6 +126,8 @@ internal static class CliHelpText
                 Usage: update <local-id> [options]
 
                 Update fields on an existing QSO.
+                The engine must support MergeQsoUpdate. A conflict returns exit code 2.
+                Use get to check the current QSO before you try again.
 
                   --call <call>        Change the worked callsign
                   --at <time>          Change timestamp. Relative (30.minutes) or absolute.
@@ -135,11 +137,12 @@ internal static class CliHelpText
                   --state <abbr>       Set state (e.g., WA)
                   --freq <mhz>         Set frequency in MHz
                   --band <band>        Change band
-                  --mode <mode>        Change mode
+                  --mode <mode>        A mode change clears the old submode.
+                  --submode <name>     Set the submode for this contact.
                   --rst-sent <rst>     Update RST sent
                   --rst-rcvd <rst>     Update RST received
                   --comment <text>     Set comment/notes
-                  --enrich             Re-run QRZ lookup enrichment
+                  --enrich             Fill missing fields from QRZ. Keep explicit values.
 
                 Examples:
                   update abc123 --grid CN87 --freq 14.074

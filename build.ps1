@@ -50,6 +50,19 @@ function Write-Step([string]$Message) {
     Write-Host "`n=== $Message ===" -ForegroundColor Cyan
 }
 
+function Find-Cppcheck {
+    $command = Get-Command cppcheck -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { return $command.Source }
+
+    if ($IsWindows) {
+        foreach ($root in $env:ProgramFiles, ${env:ProgramFiles(x86)}) {
+            if (-not $root) { continue }
+            $exe = Join-Path $root 'Cppcheck' 'cppcheck.exe'
+            if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+        }
+    }
+}
+
 function Get-CppcheckInstallHint {
     if ($IsWindows) {
         return 'Install with: winget install Cppcheck.Cppcheck'
@@ -155,8 +168,6 @@ function Write-BuildSummary {
 
 $Win32SourceDir = Join-Path $PSScriptRoot 'src' 'c' 'qsoripper-win32'
 $Win32Source = Join-Path $Win32SourceDir 'src' 'main.c'
-$Win32JsonParserSource = Join-Path $Win32SourceDir 'src' 'json_parser.c'
-$Win32FfiGateSource = Join-Path $Win32SourceDir 'src' 'backend_ffi_gate.c'
 $Win32ResourcesDir = Join-Path $Win32SourceDir 'resources'
 $Win32ResourceScript = Join-Path $Win32ResourcesDir 'app.rc'
 $Win32PublishDir = Join-Path $PSScriptRoot 'artifacts' 'publish' | Join-Path -ChildPath 'qsoripper-win32' | Join-Path -ChildPath $Configuration
@@ -499,19 +510,17 @@ function Build-Win32 {
         Write-Host "FFI DLL not found at $ffiDll — Win32 app will run in CLI-only mode." -ForegroundColor Yellow
     }
 
-    # cppcheck static analysis — fails the build on error-severity findings
-    $cppcheckExe = Get-Command cppcheck -ErrorAction SilentlyContinue
+    # Analyze and compile the same application sources.
+    $sources = @(
+        'main.c', 'upload_review.c', 'conflict_editor.c', 'extra_editor.c',
+        'extra_fields.c', 'json_parser.c', 'backend_ffi_gate.c'
+    ) | ForEach-Object { Join-Path $Win32SourceDir 'src' $_ }
+    $cppcheckExe = Find-Cppcheck
     if ($cppcheckExe) {
         Measure-BuildStep 'Win32 static analysis (cppcheck)' {
-            cppcheck --enable=warning,performance,portability `
-                     --error-exitcode=1 `
-                     --std=c11 `
-                     --suppress=missingIncludeSystem `
-                     --suppress=missingInclude `
-                     --inline-suppr `
-                     $Win32Source `
-                     $Win32JsonParserSource `
-                     $Win32FfiGateSource
+            & $cppcheckExe --enable=warning,performance,portability `
+                --error-exitcode=1 --std=c11 --suppress=missingIncludeSystem `
+                --suppress=missingInclude --inline-suppr @sources
         }
     }
     else {
@@ -532,12 +541,13 @@ function Build-Win32 {
     $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -eq 'Arm64') { 'arm64' } else { 'amd64' }
     $win32Res = Join-Path $Win32PublishDir 'app.res'
     $buildScript = Join-Path $Win32PublishDir '_build.cmd'
+    $sourceArgs = ($sources | ForEach-Object { '"{0}"' -f $_ }) -join ' '
     @"
 @echo off
 call "$vcvars" $arch >nul 2>&1
 rc /nologo /I"$Win32ResourcesDir" /fo"$win32Res" "$Win32ResourceScript"
 if errorlevel 1 exit /b %errorlevel%
-cl /W4 /WX /analyze $optFlags /DUNICODE /D_UNICODE /I"$ffiInclude" /I"$Win32ResourcesDir" "$Win32Source" "$Win32JsonParserSource" "$Win32FfiGateSource" /Fe:"$exe" /link "$win32Res" user32.lib gdi32.lib shell32.lib comctl32.lib
+cl /W4 /WX /analyze $optFlags /DUNICODE /D_UNICODE /I"$ffiInclude" /I"$Win32ResourcesDir" $sourceArgs /Fe:"$exe" /link "$win32Res" user32.lib gdi32.lib shell32.lib comctl32.lib
 "@ | Set-Content -LiteralPath $buildScript -Encoding ASCII
 
     Measure-BuildStep "Building qsoripper-win32 ($Configuration)" {

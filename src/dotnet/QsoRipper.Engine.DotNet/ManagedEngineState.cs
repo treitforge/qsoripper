@@ -665,8 +665,7 @@ internal sealed partial class ManagedEngineState
             ApplyStationContextNoLock(qso);
             ManagedQsoParity.NormalizeQsoForPersistence(qso);
             ValidateQsoNoLock(qso);
-            ManagedQsoParity.ValidateClientReports(qso, null);
-            ManagedQsoParity.ValidateClientCoordinates(qso, null);
+            ManagedQsoParity.ValidateClientFields(qso, null);
 
             var response = new LogQsoResponse
             {
@@ -740,8 +739,7 @@ internal sealed partial class ManagedEngineState
             try
             {
                 ValidateQsoNoLock(qso);
-                ManagedQsoParity.ValidateClientReports(qso, null);
-                ManagedQsoParity.ValidateClientCoordinates(qso, null);
+                ManagedQsoParity.ValidateClientFields(qso, null);
             }
             catch (InvalidOperationException)
             {
@@ -907,8 +905,7 @@ internal sealed partial class ManagedEngineState
                 && qso.HasWorkedGrid == existing.HasWorkedGrid
                 && string.Equals(qso.WorkedGrid, existing.WorkedGrid, StringComparison.Ordinal);
             ValidateQsoNoLock(qso);
-            ManagedQsoParity.ValidateClientReports(qso, existing);
-            ManagedQsoParity.ValidateClientCoordinates(qso, existing);
+            ManagedQsoParity.ValidateClientFields(qso, existing);
             FinalizeQsoForWrite(qso, isNew: false);
 
             var response = new UpdateQsoResponse { Success = true };
@@ -973,8 +970,7 @@ internal sealed partial class ManagedEngineState
                     && qso.HasWorkedGrid == existing.HasWorkedGrid
                     && string.Equals(qso.WorkedGrid, existing.WorkedGrid, StringComparison.Ordinal);
                 ValidateQsoNoLock(qso);
-                ManagedQsoParity.ValidateClientReports(qso, existing);
-                ManagedQsoParity.ValidateClientCoordinates(qso, existing);
+                ManagedQsoParity.ValidateClientFields(qso, existing);
                 FinalizeQsoForWrite(qso, isNew: false);
                 if (!Sync(_storage.Logbook.UpdateQsoIfUnchangedAsync(existing, qso)))
                 {

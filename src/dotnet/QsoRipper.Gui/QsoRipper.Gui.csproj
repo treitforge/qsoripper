@@ -51,4 +51,9 @@
              Link="Shared\Formatting\%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\Validation\*.cs"
+             Link="Shared\Validation\%(Filename)%(Extension)" />
+  </ItemGroup>
+
 </Project>

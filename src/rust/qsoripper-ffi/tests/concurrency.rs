@@ -53,7 +53,7 @@ impl LookupService for LookupFixture {
                 Ok(Response::new(LookupResponse::default()))
             }
             "ERROR_A" => Err(Status::invalid_argument("error from call A")),
-            "ERROR_B" => Err(Status::invalid_argument("error from call B")),
+            "ERROR_B" => Err(Status::unavailable("error from call B")),
             _ => Err(Status::invalid_argument("unexpected call")),
         }
     }
@@ -1233,14 +1233,11 @@ fn concurrent_errors_remain_local_to_each_calling_thread() {
     unsafe { qsr_disconnect(client) };
     assert_eq!(results[0].0, -1);
     assert_eq!(results[1].0, -1);
-    assert!(
-        results[0].1.contains("error from call A"),
-        "{}",
-        results[0].1
-    );
-    assert!(
-        results[1].1.contains("error from call B"),
-        "{}",
-        results[1].1
-    );
+    for ((_, message), code) in results
+        .iter()
+        .zip([tonic::Code::InvalidArgument, tonic::Code::Unavailable])
+    {
+        assert_eq!(message, &format!("Lookup failed: {code}"));
+        assert!(!message.contains("error from call"));
+    }
 }

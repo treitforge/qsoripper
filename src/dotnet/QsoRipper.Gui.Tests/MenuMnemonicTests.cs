@@ -94,6 +94,16 @@ public sealed class MenuMnemonicTests
                 window.KeyTextInput("579");
                 vm.Logger.SelectedModeIndex = OperatorOptions.FindModeIndex(Mode.Cw, null);
                 Assert.Equal("579", vm.Logger.RstSent);
+                Assert.Equal("599", vm.Logger.RstRcvd);
+
+                var received = window.FindControl<TextBox>("LoggerRstRcvdBox")!;
+                received.Focus();
+                received.SelectAll();
+                window.KeyPressQwerty(PhysicalKey.Delete, RawInputModifiers.None);
+                window.KeyReleaseQwerty(PhysicalKey.Delete, RawInputModifiers.None);
+                vm.Logger.SelectedModeIndex = OperatorOptions.FindModeIndex(Mode.Ssb, null);
+                Assert.Equal("579", vm.Logger.RstSent);
+                Assert.Empty(vm.Logger.RstRcvd);
             }
             finally
             {

@@ -4,6 +4,7 @@ using Grpc.Net.Client;
 using QsoRipper.Domain;
 using QsoRipper.Services;
 using QsoRipper.Shared.Formatting;
+using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Cli.Commands;
 
@@ -190,7 +191,12 @@ internal static class LogQsoCommand
             qso.Mode = mode.Value;
         }
 
-        return TryApplyOptionalArgs(args, qso, optionalArgsStart, ref noEnrich, out error);
+        if (!TryApplyOptionalArgs(args, qso, optionalArgsStart, ref noEnrich, out error))
+        {
+            return false;
+        }
+        error = fromRig ? null : ContactValidation.GetError(qso);
+        return error is null;
     }
 
     private static bool HasFromRigArgument(ReadOnlySpan<string> args)
@@ -264,7 +270,7 @@ internal static class LogQsoCommand
                 case "--rst-sent" when i < args.Length - 1:
                     if (!TryParseRst(args[++i], out var rstSent))
                     {
-                        error = $"Invalid value for --rst-sent: {args[i]}. Expected 2 or 3 digits.";
+                        error = $"Invalid value for --rst-sent: {args[i]}. Use 2 or 3 digits or a signed digital report.";
                         return false;
                     }
 
@@ -276,7 +282,7 @@ internal static class LogQsoCommand
                 case "--rst-rcvd" when i < args.Length - 1:
                     if (!TryParseRst(args[++i], out var rstReceived))
                     {
-                        error = $"Invalid value for --rst-rcvd: {args[i]}. Expected 2 or 3 digits.";
+                        error = $"Invalid value for --rst-rcvd: {args[i]}. Use 2 or 3 digits or a signed digital report.";
                         return false;
                     }
 
@@ -296,7 +302,7 @@ internal static class LogQsoCommand
                     {
                         qso.FrequencyHz = hz;
 #pragma warning disable CS0612
-                        qso.FrequencyKhz = (hz + 500) / 1000;
+                        qso.FrequencyKhz = FrequencyFormatter.RoundToKhz(hz);
 #pragma warning restore CS0612
                     }
 
@@ -499,26 +505,8 @@ internal static class LogQsoCommand
             && zone is >= 1 and <= 40;
     }
 
-    internal static bool TryParseRst(string value, out RstReport report)
-    {
-        report = new RstReport();
-
-        if (value.Length is not (2 or 3) || value.Any(static c => !char.IsAsciiDigit(c)))
-        {
-            return false;
-        }
-
-        report.Readability = (uint)(value[0] - '0');
-        report.Strength = (uint)(value[1] - '0');
-        report.Raw = value;
-
-        if (value.Length == 3)
-        {
-            report.Tone = (uint)(value[2] - '0');
-        }
-
-        return true;
-    }
+    internal static bool TryParseRst(string value, out RstReport report) =>
+        SignalReportFormatter.TryParse(value, out report);
 
     private static async Task<bool> ApplyRigSnapshotFromEngine(GrpcChannel channel, QsoRecord qso)
     {
@@ -536,6 +524,11 @@ internal static class LogQsoCommand
             }
 
             ApplyRigSnapshot(qso, snapshot);
+            if (ContactValidation.GetError(qso) is { } validationError)
+            {
+                Console.Error.WriteLine(validationError);
+                return false;
+            }
 
             var freq = snapshot.FrequencyHz > 0 ? FrequencyFormatter.FormatMhzWithUnit(snapshot.FrequencyHz) : "unknown";
             var rawMode = snapshot.HasRawMode ? snapshot.RawMode : "unknown";
@@ -568,7 +561,7 @@ internal static class LogQsoCommand
         {
             qso.FrequencyHz = snapshot.FrequencyHz;
 #pragma warning disable CS0612
-            qso.FrequencyKhz = (snapshot.FrequencyHz + 500) / 1000;
+            qso.FrequencyKhz = FrequencyFormatter.RoundToKhz(snapshot.FrequencyHz);
 #pragma warning restore CS0612
         }
 
@@ -581,7 +574,7 @@ internal static class LogQsoCommand
         {
             qso.FrequencyRxHz = snapshot.FrequencyRxHz;
 #pragma warning disable CS0612
-            qso.FrequencyRxKhz = (snapshot.FrequencyRxHz + 500) / 1000;
+            qso.FrequencyRxKhz = FrequencyFormatter.RoundToKhz(snapshot.FrequencyRxHz);
 #pragma warning restore CS0612
         }
 
@@ -599,7 +592,19 @@ internal static class LogQsoCommand
         }
     }
 
-    private static async Task EnrichFromLookup(GrpcChannel channel, QsoRecord qso)
+    internal static bool TryFillLookupGrid(QsoRecord qso, CallsignRecord record)
+    {
+        if (qso.HasWorkedGrid || qso.WorkedCallsign.Contains('/', StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(record.GridSquare))
+        {
+            return false;
+        }
+
+        qso.WorkedGrid = record.GridSquare.Trim();
+        return true;
+    }
+
+    internal static async Task EnrichFromLookup(GrpcChannel channel, QsoRecord qso)
     {
         try
         {
@@ -608,27 +613,20 @@ internal static class LogQsoCommand
             {
                 Callsign = qso.WorkedCallsign,
                 SkipCache = false,
-            });
+            }, deadline: DateTime.UtcNow.AddSeconds(15));
 
             var result = response.Result;
-            if (result is null || result.State != LookupState.Found || result.Record is null)
+            if (result is null || !LookupValidation.MatchesQuery(result, qso.WorkedCallsign)
+                || result.State != LookupState.Found || result.Record is null)
             {
-                var reason = result?.State switch
-                {
-                    LookupState.NotFound => "callsign not found",
-                    LookupState.Error => result.HasErrorMessage ? result.ErrorMessage : "lookup error",
-                    _ => "no result",
-                };
-                Console.Error.WriteLine($"  \u26a0 Lookup skipped for {qso.WorkedCallsign}: {reason}");
+                var reason = result?.State == LookupState.NotFound ? "callsign not found" : "lookup error";
+                Console.Error.WriteLine($"Lookup skipped for {qso.WorkedCallsign}: {reason}");
                 return;
             }
 
             var record = result.Record;
 
-            if (record.HasGridSquare && !qso.HasWorkedGrid)
-            {
-                qso.WorkedGrid = record.GridSquare;
-            }
+            TryFillLookupGrid(qso, record);
 
             if (record.HasCountry && !qso.HasWorkedCountry)
             {
@@ -640,16 +638,14 @@ internal static class LogQsoCommand
                 qso.WorkedState = record.State;
             }
 
-            if (record.DxccEntityId != 0 && qso.WorkedDxcc == 0)
+            if (record.DxccEntityId != 0 && !qso.HasWorkedDxcc)
             {
                 qso.WorkedDxcc = record.DxccEntityId;
             }
         }
         catch (Grpc.Core.RpcException ex)
         {
-            var detail = ex.Status.Detail;
-            var message = string.IsNullOrEmpty(detail) ? ex.StatusCode.ToString() : detail;
-            Console.Error.WriteLine($"  \u26a0 Lookup unavailable for {qso.WorkedCallsign}: {message}");
+            Console.Error.WriteLine($"Lookup unavailable for {qso.WorkedCallsign}: {ex.StatusCode}");
         }
     }
 }

@@ -248,7 +248,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         _engineHealthTimer.Tick += OnEngineHealthTimerTick;
     }
 
-    internal MainWindowViewModel(IEngineClient engine)
+    internal MainWindowViewModel(IEngineClient engine, PendingQsoOperations? pendingOperations = null)
     {
         ArgumentNullException.ThrowIfNull(engine);
 
@@ -256,7 +256,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         _engine = engine;
         RecentQsos = new RecentQsoListViewModel(engine);
         RecentQsos.PropertyChanged += OnRecentQsosPropertyChanged;
-        Logger = new QsoLoggerViewModel(engine);
+        Logger = new QsoLoggerViewModel(engine, cwWpmAggregator: null, pendingOperations: pendingOperations);
         Logger.RestoreRejectedDraft = OpenRejectedQsoCard;
         Logger.QsoLogged += OnQsoLogged;
         Logger.LoggerFocusRequested += OnLoggerFocusRequested;

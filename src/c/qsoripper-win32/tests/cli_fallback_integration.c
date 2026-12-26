@@ -12,6 +12,7 @@ char *qsr_test_run_qr_command_input(const char *args, const unsigned char *bytes
 void qsr_test_cli_prepare_new_qso(void);
 int qsr_test_cli_set_field(const char *name, const char *value);
 int qsr_test_cli_build(char *cmd, size_t size, int is_update);
+int qsr_test_cli_saved_operation(const char *json, const char *expected);
 int qsr_test_cli_load_qso_json(const char *json);
 int qsr_test_cli_parse_list(const char *json, const char *local_id);
 
@@ -167,7 +168,7 @@ static int round_trip(void)
     char command[4096];
     char *initial = NULL, *saved = NULL, *list = NULL, *row = NULL, *id = NULL;
     char *get = NULL, *edited = NULL, *updated = NULL, *qso = NULL, *deleted = NULL, *final = NULL;
-    char *base = NULL;
+    char *base = NULL, *operation = NULL, *ack = NULL;
     unsigned char *frame = NULL;
     size_t frame_len = 0;
     ExtraMap fields = {0};
@@ -183,14 +184,24 @@ static int round_trip(void)
     CHECK(qsr_test_cli_set_field("country", "United States"), "Cannot set the test country.");
     CHECK(qsr_test_cli_set_field("cq_zone", "3"), "Cannot set the test CQ zone.");
     CHECK(qsr_test_cli_build(command, sizeof(command), 0), "Cannot build the fallback log command.");
-    saved = run_cli(command);
-    CHECK(saved, "Fallback log command failed.");
+    CHECK(extra_frame_encode("", 0, 1, &fields, &frame, &frame_len), "Cannot prepare the protected create.");
+    saved = run_cli_input(command, frame, frame_len);
+    free(frame);
+    frame = NULL;
+    CHECK(qsr_test_cli_saved_operation(saved, NULL), "Fallback log command failed.");
+    operation = json_get_string(saved, "operationId");
+    CHECK(operation, "Missing create operation ID.");
+    snprintf(command, sizeof(command), "pending-ack %s", operation);
+    ack = run_cli(command);
+    CHECK(ack && value_equals(ack, "status", "acknowledged") &&
+          value_equals(ack, "operationId", operation), "Could not acknowledge the protected create.");
 
     list = run_cli("list --limit 2 --json");
     CHECK(list && !json_array_nth(list, 1), "Expected one synthetic test record.");
     row = json_extract_object(json_array_nth(list, 0));
     id = json_get_string(row, "localId");
     CHECK(id && *id && strspn(id, "0123456789abcdefABCDEF-") == strlen(id), "Expected a valid test record ID.");
+    CHECK(value_equals(saved, "localId", id), "The saved ID does not match the listed record.");
     CHECK(value_equals(row, "comment", comment), "The original comment did not round trip.");
     CHECK(qsr_test_cli_parse_list(list, id), "The fallback did not parse the synthetic list row.");
     snprintf(command, sizeof(command), "get %s --json", id);
@@ -225,7 +236,7 @@ static int round_trip(void)
     result = 0;
 
 cleanup:
-    free(frame); free(base); extra_map_free(&fields);
+    free(ack); free(operation); free(frame); free(base); extra_map_free(&fields);
     free(final); free(deleted); free(qso); free(updated); free(edited); free(get);
     free(id); free(row); free(list); free(saved); free(initial);
     return result;
@@ -247,6 +258,12 @@ int main(void)
     qsr_test_set_cli_path(cli);
     if (!safe_engine(config)) {
         fputs("The engine did not pass isolation checks. No test records were written.\n", stderr);
+        return 1;
+    }
+    /* Keep the protected create journal in the marked test directory. */
+    wcsrchr(config, L'\\')[1] = L'\0';
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", config)) {
+        fputs("Cannot isolate the pending QSO journal.\n", stderr);
         return 1;
     }
     return round_trip();

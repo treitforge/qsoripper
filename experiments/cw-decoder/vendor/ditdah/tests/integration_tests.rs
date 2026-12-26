@@ -151,7 +151,7 @@ fn run_comprehensive_test_suite() -> Result<()> {
                 )?;
             }
             Err(e) => {
-                println!("  ✗ FAILED - {}", e);
+                println!("  ✗ FAILED - {e}");
                 writeln!(
                     report_file,
                     "TEST: {} - FAILED\n  Expected: '{}'\n  Error: {}\n  WPM: {}, Freq: {}Hz, SR: {}Hz\n",
@@ -171,16 +171,16 @@ fn run_comprehensive_test_suite() -> Result<()> {
     // Summary
     let pass_rate = (passed_tests as f32 / total_tests as f32) * 100.0;
     println!("\nTest Summary:");
-    println!("  Total tests: {}", total_tests);
-    println!("  Passed: {}", passed_tests);
+    println!("  Total tests: {total_tests}");
+    println!("  Passed: {passed_tests}");
     println!("  Failed: {}", total_tests - passed_tests);
-    println!("  Pass rate: {:.1}%", pass_rate);
+    println!("  Pass rate: {pass_rate:.1}%");
 
     writeln!(report_file, "\nSUMMARY:")?;
-    writeln!(report_file, "  Total tests: {}", total_tests)?;
-    writeln!(report_file, "  Passed: {}", passed_tests)?;
+    writeln!(report_file, "  Total tests: {total_tests}")?;
+    writeln!(report_file, "  Passed: {passed_tests}")?;
     writeln!(report_file, "  Failed: {}", total_tests - passed_tests)?;
-    writeln!(report_file, "  Pass rate: {:.1}%", pass_rate)?;
+    writeln!(report_file, "  Pass rate: {pass_rate:.1}%")?;
 
     // Analyze failure patterns
     let failed_tests: Vec<_> = results.iter().filter(|(_, r)| r.is_err()).collect();
@@ -201,7 +201,7 @@ fn run_comprehensive_test_suite() -> Result<()> {
 
     // If overall pass rate is too low, fail the test
     if pass_rate < 50.0 {
-        panic!("Test suite failed with pass rate of {:.1}%.", pass_rate);
+        panic!("Test suite failed with pass rate of {pass_rate:.1}%.");
     }
 
     Ok(())
@@ -309,7 +309,7 @@ fn baseline_decoder_test() -> Result<()> {
     for (i, (test_text, description)) in test_cases.iter().enumerate() {
         println!("\n--- Test {}: {} ({}) ---", i + 1, test_text, description);
 
-        let temp_file = format!("baseline_test_{}.wav", i);
+        let temp_file = format!("baseline_test_{i}.wav");
         generator.generate_wav_file(test_text, &temp_file)?;
         let decoded = decode_test_wav_file(&temp_file)?;
         println!(

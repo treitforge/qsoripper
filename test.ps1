@@ -195,11 +195,15 @@ function Get-DotnetTestCounts([string[]]$Lines) {
 }
 
 function Get-CtestCounts([string[]]$Lines) {
+    $skipped = 0
     foreach ($line in $Lines) {
-        if ($line -match '(?<failed>\d+) tests failed out of (?<total>\d+)') {
+        if ($line -match '^\s*\d+/\d+\s+Test\s+#\d+:.*\*\*\*Skipped\b') {
+            $skipped++
+        }
+        if ($line -match '(?:100% tests passed|(?<failed>\d+) tests failed) out of (?<total>\d+)') {
             $failed = [int]$Matches.failed
             $total = [int]$Matches.total
-            return New-TestCounts -Passed ($total - $failed) -Failed $failed
+            return New-TestCounts -Passed ($total - $failed - $skipped) -Failed $failed -Skipped $skipped
         }
     }
     New-TestCounts

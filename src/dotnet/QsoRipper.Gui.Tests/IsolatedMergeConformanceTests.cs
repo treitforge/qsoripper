@@ -1,5 +1,6 @@
 using System.Net;
 using Google.Protobuf.WellKnownTypes;
+using Grpc.Core;
 using Grpc.Net.Client;
 using QsoRipper.Domain;
 using QsoRipper.Services;
@@ -63,6 +64,7 @@ public sealed class IsolatedMergeConformanceTests
             },
         });
         var original = (await first.GetQsoAsync(new GetQsoRequest { LocalId = logged.LocalId })).Qso;
+        await CheckContactValidation(first, original);
 
         var commentEdit = original.Clone();
         commentEdit.Comment = "first comment";
@@ -173,6 +175,30 @@ public sealed class IsolatedMergeConformanceTests
         legacy.Comment = "legacy update";
         await first.UpdateQsoAsync(new UpdateQsoRequest { Qso = legacy });
         Assert.Equal("legacy update", (await first.GetQsoAsync(new GetQsoRequest { LocalId = logged.LocalId })).Qso.Comment);
+    }
+
+    private static async Task CheckContactValidation(LogbookService.LogbookServiceClient client, QsoRecord original)
+    {
+        var invalid = original.Clone();
+        invalid.BandRx = Band._2M;
+        invalid.FrequencyRxHz = 435_000_000;
+        var failure = await Assert.ThrowsAsync<RpcException>(() =>
+            client.LogQsoAsync(new LogQsoRequest { Qso = invalid }).ResponseAsync);
+        Assert.Equal(StatusCode.InvalidArgument, failure.StatusCode);
+        Assert.Contains("frequency_rx_hz", failure.Status.Detail, StringComparison.Ordinal);
+        invalid.FrequencyRxHz = 145_900_000;
+        invalid.UtcEndTimestamp = invalid.UtcTimestamp.Clone();
+        invalid.UtcEndTimestamp.Seconds--;
+        failure = await Assert.ThrowsAsync<RpcException>(() =>
+            client.UpdateQsoAsync(new UpdateQsoRequest { Qso = invalid }).ResponseAsync);
+        Assert.Equal(StatusCode.InvalidArgument, failure.StatusCode);
+        Assert.Contains("utc_end_timestamp", failure.Status.Detail, StringComparison.Ordinal);
+        invalid.UtcEndTimestamp = invalid.UtcTimestamp.Clone();
+        invalid.FrequencyHz = 7_100_001;
+        failure = await Assert.ThrowsAsync<RpcException>(() => Merge(client, original, invalid));
+        Assert.Equal(StatusCode.InvalidArgument, failure.StatusCode);
+        Assert.Contains("frequency_hz", failure.Status.Detail, StringComparison.Ordinal);
+        Assert.Equal(original, (await client.GetQsoAsync(new GetQsoRequest { LocalId = original.LocalId })).Qso);
     }
 
     private static async Task<QsoRecord> Merge(LogbookService.LogbookServiceClient client, QsoRecord baseline, QsoRecord desired)

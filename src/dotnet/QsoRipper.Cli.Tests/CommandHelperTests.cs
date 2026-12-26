@@ -9,6 +9,18 @@ namespace QsoRipper.Cli.Tests;
 public sealed class CommandHelperTests
 {
     [Fact]
+    public void Logging_and_editing_reject_a_frequency_on_another_band()
+    {
+        Assert.False(LogQsoCommand.TryBuildQso("W1AW", ["20m", "FT8", "--freq", "7.100"], out _, out _, out var error));
+        Assert.Contains("band", error, StringComparison.OrdinalIgnoreCase);
+        var legacy = new QsoRecord { Band = Band._20M, FrequencyHz = 7_100_000 };
+        var enrich = false;
+        Assert.True(UpdateQsoCommand.TryApplyUpdates(["--comment", "test"], legacy, ref enrich, out _));
+        Assert.False(UpdateQsoCommand.TryApplyUpdates(["--freq", "7.100.123"], legacy, ref enrich, out error));
+        Assert.Contains("band", error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void TryBuildQso_populates_expected_fields()
     {
         var success = LogQsoCommand.TryBuildQso(
@@ -55,8 +67,8 @@ public sealed class CommandHelperTests
 
     [Theory]
     [InlineData("--freq", "nope", "Invalid value for --freq: nope. Use MHz such as 14.074 or 14.074.123.")]
-    [InlineData("--rst-sent", "ab", "Invalid value for --rst-sent: ab. Expected 2 or 3 digits.")]
-    [InlineData("--rst-rcvd", "1", "Invalid value for --rst-rcvd: 1. Expected 2 or 3 digits.")]
+    [InlineData("--rst-sent", "ab", "Invalid value for --rst-sent: ab. Use 2 or 3 digits or a signed digital report.")]
+    [InlineData("--rst-rcvd", "1", "Invalid value for --rst-rcvd: 1. Use 2 or 3 digits or a signed digital report.")]
     public void TryBuildQso_rejects_invalid_optional_values(string option, string value, string expectedError)
     {
         var success = LogQsoCommand.TryBuildQso(
@@ -133,6 +145,38 @@ public sealed class CommandHelperTests
 
         Assert.False(success);
         Assert.Equal("Invalid CQ zone. Use a number from 1 through 40.", error);
+    }
+
+    [Fact]
+    public void RoundingToLegacyKhzDoesNotWrapAtTheUpperHzLimit()
+    {
+        Assert.True(LogQsoCommand.TryBuildQso("W1AW", ["20m", "CW", "--freq", "18446744073709.551.615"], out var qso, out _, out var error), error);
+        Assert.Equal(ulong.MaxValue, qso!.FrequencyHz);
+#pragma warning disable CS0612
+        Assert.Equal(18_446_744_073_709_552ul, qso.FrequencyKhz);
+#pragma warning restore CS0612
+    }
+
+    [Fact]
+    public void Changed_report_components_must_fit_their_ranges()
+    {
+        Assert.False(LogQsoCommand.TryBuildQso("W1AW", ["20m", "CW", "--rst-sent", "590"], out _, out _, out var error));
+        Assert.Contains("rst_sent.tone", error, StringComparison.Ordinal);
+        var qso = new QsoRecord { RstReceived = new RstReport { Readability = 9, Strength = 8 } };
+        var enrich = false;
+        Assert.True(UpdateQsoCommand.TryApplyUpdates(["--comment", "detail"], qso, ref enrich, out error, qso.Clone()), error);
+        Assert.False(UpdateQsoCommand.TryApplyUpdates(["--rst-rcvd", "50"], qso, ref enrich, out error, qso.Clone()));
+        Assert.Contains("rst_received.strength", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Signed_digital_reports_remain_raw_on_create_and_update()
+    {
+        Assert.True(LogQsoCommand.TryBuildQso("W1AW", ["20m", "FT8", "--rst-sent", "-10"], out var qso, out _, out var error), error);
+        Assert.Equal(new RstReport { Raw = "-10" }, qso!.RstSent);
+        var enrich = false;
+        Assert.True(UpdateQsoCommand.TryApplyUpdates(["--rst-rcvd", "+11"], qso, ref enrich, out error), error);
+        Assert.Equal(new RstReport { Raw = "+11" }, qso.RstReceived);
     }
 
     [Fact]

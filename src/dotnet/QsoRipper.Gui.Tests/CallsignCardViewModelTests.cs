@@ -24,6 +24,18 @@ public sealed class CallsignCardViewModelTests
     }
 
     [Fact]
+    public async Task AnotherCallsignsResponseCannotEnrichTheLogger()
+    {
+        var card = new CallsignCardViewModel(new LookupEngineClient("K1OTHER"));
+        CallsignRecord? applied = null;
+        card.RecordLoaded += (_, record) => applied = record;
+        await card.LoadAsync("W1AW");
+        Assert.True(card.IsError);
+        Assert.False(card.IsLoaded);
+        Assert.Null(applied);
+    }
+
+    [Fact]
     public async Task LoadAsyncSetsQrzPageUrlFromCallsign()
     {
         var engine = new LookupEngineClient("k7abc");

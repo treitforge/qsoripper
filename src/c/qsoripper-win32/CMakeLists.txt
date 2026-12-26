@@ -4,6 +4,12 @@ project(qsoripper-win32 C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+if(MSVC)
+    add_compile_options(/WX)
+else()
+    add_compile_options(-Werror)
+endif()
+
 add_executable(qsoripper-win32 WIN32
     src/main.c
     src/upload_review.c
@@ -44,7 +50,7 @@ endif()
 if(MSVC)
     target_compile_options(qsoripper-win32 PRIVATE
         /W4
-        /analyze            # MSVC static analysis; /WX already promotes analysis warnings to errors
+        /analyze
     )
 else()
     target_compile_options(qsoripper-win32 PRIVATE -Wall -Wextra)
@@ -63,7 +69,7 @@ target_link_libraries(qsoripper-win32-backend-lifetime-tests PRIVATE
     user32
 )
 if(MSVC)
-    target_compile_options(qsoripper-win32-backend-lifetime-tests PRIVATE /W4 /WX)
+    target_compile_options(qsoripper-win32-backend-lifetime-tests PRIVATE /W4)
 else()
     target_compile_options(qsoripper-win32-backend-lifetime-tests PRIVATE -Wall -Wextra)
 endif()
@@ -80,7 +86,7 @@ target_include_directories(qsoripper-win32-json-parser-tests PRIVATE
     ${FFI_INCLUDE}
 )
 if(MSVC)
-    target_compile_options(qsoripper-win32-json-parser-tests PRIVATE /W4 /WX)
+    target_compile_options(qsoripper-win32-json-parser-tests PRIVATE /W4)
 else()
     target_compile_options(qsoripper-win32-json-parser-tests PRIVATE -Wall -Wextra)
 endif()
@@ -90,7 +96,7 @@ add_test(
 )
 
 # cppcheck static analysis
-find_program(CPPCHECK_EXE NAMES cppcheck)
+find_program(CPPCHECK_EXE NAMES cppcheck PATH_SUFFIXES Cppcheck)
 if(CPPCHECK_EXE)
     message(STATUS "cppcheck found: ${CPPCHECK_EXE}")
     set(CPPCHECK_ARGS

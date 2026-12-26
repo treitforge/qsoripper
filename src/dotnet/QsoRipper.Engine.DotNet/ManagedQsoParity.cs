@@ -1,5 +1,6 @@
 using Google.Protobuf.WellKnownTypes;
 using QsoRipper.Domain;
+using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Engine.DotNet;
 
@@ -153,14 +154,12 @@ internal static class ManagedQsoParity
         qso.WorkedCallsign = qso.WorkedCallsign.Trim().ToUpperInvariant();
     }
 
-    public static void ValidateClientReports(QsoRecord qso, QsoRecord? previous)
+    public static void ValidateClientFields(QsoRecord qso, QsoRecord? previous)
     {
-        ValidateReport("rst_sent", qso.RstSent, previous?.RstSent);
-        ValidateReport("rst_received", qso.RstReceived, previous?.RstReceived);
-    }
-
-    public static void ValidateClientCoordinates(QsoRecord qso, QsoRecord? previous)
-    {
+        if (ContactValidation.GetError(qso, previous) is { } error)
+        {
+            throw new InvalidOperationException(error);
+        }
         ValidateCoordinate("worked_latitude", qso.HasWorkedLatitude ? qso.WorkedLatitude : null,
             previous is { HasWorkedLatitude: true } ? previous.WorkedLatitude : null);
         ValidateCoordinate("worked_longitude", qso.HasWorkedLongitude ? qso.WorkedLongitude : null,
@@ -175,29 +174,6 @@ internal static class ManagedQsoParity
             (previous is null || BitConverter.DoubleToInt64Bits(current) != BitConverter.DoubleToInt64Bits(previous.Value)))
         {
             throw new InvalidOperationException($"{field} must be finite.");
-        }
-    }
-
-    private static void ValidateReport(string name, RstReport? report, RstReport? previous)
-    {
-        if (report is null)
-        {
-            return;
-        }
-
-        ValidateReportComponent(name, "readability", report.HasReadability ? report.Readability : null,
-            previous is { HasReadability: true } ? previous.Readability : null, 5);
-        ValidateReportComponent(name, "strength", report.HasStrength ? report.Strength : null,
-            previous is { HasStrength: true } ? previous.Strength : null, 9);
-        ValidateReportComponent(name, "tone", report.HasTone ? report.Tone : null,
-            previous is { HasTone: true } ? previous.Tone : null, 9);
-    }
-
-    private static void ValidateReportComponent(string name, string field, uint? value, uint? previous, uint maximum)
-    {
-        if (value != previous && value is { } current && (current == 0 || current > maximum))
-        {
-            throw new InvalidOperationException($"{name}.{field} must be between 1 and {maximum}.");
         }
     }
 

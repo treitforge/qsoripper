@@ -35,6 +35,22 @@ pub fn normalize_callsign_for_history(callsign: &str) -> Option<String> {
     }
 }
 
+/// Match the echoed query before the primary callsign so a valid alias can resolve.
+#[must_use]
+pub fn matches_lookup_query(result: &LookupResult, requested: &str) -> bool {
+    let requested = requested.trim();
+    let matches = |name: &str| !requested.is_empty() && name.trim().eq_ignore_ascii_case(requested);
+    if !result.queried_callsign.trim().is_empty() {
+        return matches(&result.queried_callsign);
+    }
+    result.state() != LookupState::Found
+        || result.record.as_ref().is_some_and(|record| {
+            matches(&record.callsign)
+                || matches(&record.cross_ref)
+                || record.aliases.iter().any(|alias| matches(alias))
+        })
+}
+
 /// Build the current developer placeholder error result for a callsign lookup.
 #[must_use]
 pub fn placeholder_lookup_error(callsign: &str) -> LookupResult {
@@ -114,8 +130,27 @@ pub fn placeholder_lookup_error(callsign: &str) -> LookupResult {
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod tests {
-    use super::{normalize_callsign, placeholder_lookup_error};
-    use crate::proto::qsoripper::domain::LookupState;
+    use super::{matches_lookup_query, normalize_callsign, placeholder_lookup_error};
+    use crate::proto::qsoripper::domain::{CallsignRecord, LookupResult, LookupState};
+
+    #[test]
+    fn missing_query_needs_a_matching_record_or_alias() {
+        let result = LookupResult {
+            state: LookupState::Found as i32,
+            record: Some(CallsignRecord {
+                callsign: "W1AW".into(),
+                cross_ref: "OLD1AW".into(),
+                aliases: vec!["K1TEST".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for name in [" w1aw ", "old1aw", "K1TEST"] {
+            assert!(matches_lookup_query(&result, name));
+        }
+        assert!(!matches_lookup_query(&result, "K1OTHER"));
+        assert!(!matches_lookup_query(&result, ""));
+    }
 
     #[test]
     fn normalize_callsign_preserves_slash_forms() {

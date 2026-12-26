@@ -12,4 +12,9 @@
     <InternalsVisibleTo Include="QsoRipper.Engine.RigControl.Tests" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\Validation\BandRanges.cs"
+             Link="Shared\Validation\%(Filename)%(Extension)" />
+  </ItemGroup>
+
 </Project>

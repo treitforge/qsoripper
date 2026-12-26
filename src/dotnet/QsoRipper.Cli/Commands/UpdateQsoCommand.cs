@@ -8,6 +8,7 @@ using QsoRipper.Cli;
 using QsoRipper.Domain;
 using QsoRipper.Services;
 using QsoRipper.Shared.Formatting;
+using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Cli.Commands;
 
@@ -27,31 +28,37 @@ internal static class UpdateQsoCommand
             return await RunProtectedAsync(channel, client, localId, args[1..]);
         }
 
-        var getResponse = await client.GetQsoAsync(new GetQsoRequest { LocalId = localId });
-        if (getResponse.Qso is not { } qso)
+        var getResponse = await client.GetQsoAsync(
+            new GetQsoRequest { LocalId = localId }, deadline: DateTime.UtcNow.AddSeconds(5));
+        if (getResponse.Qso is not { } baseline)
         {
             Console.Error.WriteLine($"QSO not found: {localId}");
             return 1;
         }
 
         var enrich = false;
+        var qso = baseline.Clone();
 
-        if (!TryApplyUpdates(args, qso, ref enrich, out var error))
+        if (!TryApplyUpdates(args, qso, ref enrich, out var error, baseline))
         {
             Console.Error.WriteLine(error);
             return 1;
         }
 
-        if (enrich)
+        return await SubmitAsync(channel, client, new MergeQsoUpdateRequest { BaseQso = baseline, Qso = qso },
+            enrich, structured: false);
+    }
+
+    private static int ReportUpdate(string localId, MergeQsoUpdateResponse response)
+    {
+        if (response.Conflict is not null)
         {
-            await EnrichFromLookup(channel, qso);
+            Console.Error.WriteLine("Another client changed this QSO. Review the current record before you retry the update.");
+            return 2;
         }
-
-        var response = await client.UpdateQsoAsync(new UpdateQsoRequest { Qso = qso });
-
-        if (!response.Success)
+        if (response.Qso is not { } qso || !string.Equals(qso.LocalId, localId, StringComparison.Ordinal))
         {
-            Console.Error.WriteLine($"Update failed: {response.Error}");
+            Console.Error.WriteLine("The engine did not return the updated QSO.");
             return 1;
         }
 
@@ -95,17 +102,32 @@ internal static class UpdateQsoCommand
             Console.Error.WriteLine(error);
             return 1;
         }
+        return await SubmitAsync(channel, client, request!, enrich, structured: true);
+    }
+
+    private static async Task<int> SubmitAsync(GrpcChannel channel, LogbookService.LogbookServiceClient client,
+        MergeQsoUpdateRequest request, bool enrich, bool structured)
+    {
         if (enrich)
-        { await EnrichFromLookup(channel, request!.Qso); }
+        {
+            await LogQsoCommand.EnrichFromLookup(channel, request.Qso);
+        }
         try
         {
-            var response = await client.MergeQsoUpdateAsync(request!);
-            return ReportProtectedResult(localId, response, Console.Out, Console.Error, request!.BaseQso, request.Qso);
+            var response = await client.MergeQsoUpdateAsync(request, deadline: DateTime.UtcNow.AddSeconds(15));
+            return structured
+                ? ReportProtectedResult(request.BaseQso.LocalId, response, Console.Out, Console.Error, request.BaseQso, request.Qso)
+                : ReportUpdate(request.BaseQso.LocalId, response);
         }
         catch (RpcException ex) when (ex.StatusCode == StatusCode.Aborted)
         {
             Console.Error.WriteLine("The QSO could not be saved because it changed. Try again.");
             return 2;
+        }
+        catch (RpcException ex) when (ex.StatusCode is StatusCode.DeadlineExceeded or StatusCode.Unavailable)
+        {
+            Console.Error.WriteLine("QSO update UNKNOWN. Check the current QSO before you retry.");
+            return 1;
         }
         catch (RpcException ex) when (ex.StatusCode == StatusCode.Unimplemented)
         {
@@ -202,7 +224,7 @@ internal static class UpdateQsoCommand
             return false;
         }
         var desired = baseline.Clone();
-        if (!TryApplyUpdates(args, desired, ref enrich, out error))
+        if (!TryApplyUpdates(args, desired, ref enrich, out error, baseline))
         { return false; }
         if (input.ReplaceExtraFields)
         {
@@ -229,8 +251,10 @@ internal static class UpdateQsoCommand
         return true;
     }
 
-    internal static bool TryApplyUpdates(string[] args, QsoRecord qso, ref bool enrich, out string? error)
+    internal static bool TryApplyUpdates(string[] args, QsoRecord qso, ref bool enrich, out string? error, QsoRecord? previous = null)
     {
+        previous ??= qso.Clone();
+        var explicitSubmode = false;
         error = null;
 
         for (var i = 0; i < args.Length; i++)
@@ -292,7 +316,7 @@ internal static class UpdateQsoCommand
                     {
                         qso.FrequencyHz = hz;
 #pragma warning disable CS0612
-                        qso.FrequencyKhz = (hz + 500) / 1000;
+                        qso.FrequencyKhz = FrequencyFormatter.RoundToKhz(hz);
 #pragma warning restore CS0612
                     }
 
@@ -339,7 +363,7 @@ internal static class UpdateQsoCommand
                 case "--rst-sent" when i < args.Length - 1:
                     if (!LogQsoCommand.TryParseRst(args[++i], out var rstSent))
                     {
-                        error = $"Invalid value for --rst-sent: {args[i]}. Expected 2 or 3 digits.";
+                        error = $"Invalid value for --rst-sent: {args[i]}. Use 2 or 3 digits or a signed digital report.";
                         return false;
                     }
 
@@ -351,7 +375,7 @@ internal static class UpdateQsoCommand
                 case "--rst-rcvd" when i < args.Length - 1:
                     if (!LogQsoCommand.TryParseRst(args[++i], out var rstReceived))
                     {
-                        error = $"Invalid value for --rst-rcvd: {args[i]}. Expected 2 or 3 digits.";
+                        error = $"Invalid value for --rst-rcvd: {args[i]}. Use 2 or 3 digits or a signed digital report.";
                         return false;
                     }
 
@@ -407,6 +431,7 @@ internal static class UpdateQsoCommand
                     error = "Missing value for --tx-power.";
                     return false;
                 case "--submode" when i < args.Length - 1:
+                    explicitSubmode = true;
                     qso.Submode = args[++i];
                     break;
                 case "--submode":
@@ -490,62 +515,11 @@ internal static class UpdateQsoCommand
             }
         }
 
-        return true;
-    }
-
-    private static async Task EnrichFromLookup(GrpcChannel channel, QsoRecord qso)
-    {
-        try
+        if (qso.Mode != previous.Mode && !explicitSubmode)
         {
-            var lookupClient = new LookupService.LookupServiceClient(channel);
-            var response = await lookupClient.LookupAsync(new LookupRequest
-            {
-                Callsign = qso.WorkedCallsign,
-                SkipCache = false,
-            });
-
-            var result = response.Result;
-            if (result is null || result.State != LookupState.Found || result.Record is null)
-            {
-                var reason = result?.State switch
-                {
-                    LookupState.NotFound => "callsign not found",
-                    LookupState.Error => result.HasErrorMessage ? result.ErrorMessage : "lookup error",
-                    _ => "no result",
-                };
-                Console.Error.WriteLine($"  \u26a0 Lookup skipped for {qso.WorkedCallsign}: {reason}");
-                return;
-            }
-
-            var record = result.Record;
-
-            if (record.HasGridSquare)
-            {
-                qso.WorkedGrid = record.GridSquare;
-            }
-
-            if (record.HasCountry)
-            {
-                qso.WorkedCountry = record.Country;
-            }
-
-            if (record.HasState)
-            {
-                qso.WorkedState = record.State;
-            }
-
-            if (record.DxccEntityId != 0)
-            {
-                qso.WorkedDxcc = record.DxccEntityId;
-            }
-
-            Console.WriteLine($"  Enriched from QRZ lookup");
+            qso.ClearSubmode();
         }
-        catch (Grpc.Core.RpcException ex)
-        {
-            var detail = ex.Status.Detail;
-            var message = string.IsNullOrEmpty(detail) ? ex.StatusCode.ToString() : detail;
-            Console.Error.WriteLine($"  \u26a0 Lookup unavailable for {qso.WorkedCallsign}: {message}");
-        }
+        error = ContactValidation.GetError(qso, previous);
+        return error is null;
     }
 }

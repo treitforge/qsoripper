@@ -73,17 +73,21 @@ fn ensure_directory(dir: &Path) -> anyhow::Result<()> {
             .context("pending QSO directory has no parent")?;
     }
     for path in missing.into_iter().rev() {
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let created = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(path) {
-            Ok(()) => sync_directory(
-                path.parent()
-                    .context("pending QSO directory has no parent")?,
-            )?,
+            fs::DirBuilder::new().mode(0o700).create(path)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(path);
+        match created {
+            Ok(()) => {
+                #[cfg(unix)]
+                sync_directory(
+                    path.parent()
+                        .context("pending QSO directory has no parent")?,
+                )?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
             Err(error) => return Err(error).context("cannot create pending QSO directory"),
         }
@@ -129,11 +133,6 @@ fn sync_directory(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn sync_directory(_dir: &Path) -> anyhow::Result<()> {
-    Ok(())
-}
-
 pub(crate) fn persist(dir: &Path, request: &LogQsoOnceRequest) -> anyhow::Result<()> {
     validate(request)?;
     if request.encoded_len() > MAX_REQUEST_BYTES {
@@ -151,6 +150,7 @@ pub(crate) fn persist(dir: &Path, request: &LogQsoOnceRequest) -> anyhow::Result
     temp.write_all(&request.encode_to_vec())?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
     sync_directory(dir)?;
     Ok(())
 }
@@ -236,6 +236,7 @@ pub(crate) fn load(dir: &Path) -> anyhow::Result<Vec<LogQsoOnceRequest>> {
 pub(crate) fn remove(dir: &Path, request: &LogQsoOnceRequest) -> anyhow::Result<()> {
     validate_directories(dir)?;
     fs::remove_file(operation_path(dir, &request.operation_id)?)?;
+    #[cfg(unix)]
     sync_directory(dir)?;
     Ok(())
 }
@@ -256,7 +257,7 @@ mod tests {
     #[test]
     fn pending_requests_round_trip_without_overwriting_other_files() {
         let temp = private_tempdir();
-        let dir = temp.path().join("pending");
+        let dir = temp.path().join("nested").join("pending");
         let request = LogQsoOnceRequest {
             operation_id: uuid::Uuid::new_v4().to_string(),
             expected_logbook_id: uuid::Uuid::new_v4().to_string(),
@@ -270,6 +271,12 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            for path in [&dir, &temp.path().join("nested")] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
             assert_eq!(
                 fs::metadata(operation_path(&dir, &request.operation_id).unwrap())
                     .unwrap()

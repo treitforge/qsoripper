@@ -1241,23 +1241,29 @@ mod tests {
     }
 
     #[test]
-    fn w1aw_harvest_produces_real_candidates_without_needles() {
+    fn harvest_produces_real_candidates_without_needles() {
+        // The W1AW capture is operator data and is absent in a clean checkout.
+        let example = crate::synthetic_qso::generate_qso_suite(11_025, 0, 1)
+            .pop()
+            .expect("one contest exchange");
+        assert_real_candidates(&example.samples, example.sample_rate);
+
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("data")
             .join("cw-samples")
             .join("W1AW_de_W5WZ_DX_CW_20180623_000422Z_14MHz.mp3");
-        assert!(
-            path.exists(),
-            "expected regression sample at {}",
-            path.display()
-        );
+        if path.try_exists().expect("check W1AW sample") {
+            let decoded = audio::decode_file(&path).expect("decode W1AW sample");
+            assert_real_candidates(&decoded.samples, decoded.sample_rate);
+        }
+    }
 
-        let decoded = audio::decode_file(&path).expect("decode W1AW sample");
+    fn assert_real_candidates(samples: &[f32], sample_rate: u32) {
         let candidates = harvest_candidates(
-            &decoded.samples,
-            decoded.sample_rate,
+            samples,
+            sample_rate,
             &DitdahLogCapture::new(false),
             DecoderConfig::default(),
             &HarvestConfig {
@@ -1269,7 +1275,7 @@ mod tests {
                 needles: Vec::new(),
             },
         )
-        .expect("harvest W1AW sample");
+        .expect("harvest sample");
 
         assert!(
             candidates.iter().any(|candidate| !candidate.is_fallback),

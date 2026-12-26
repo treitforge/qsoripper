@@ -9,6 +9,7 @@ use tonic::transport::{Channel, Endpoint};
 use qsoripper_core::domain::band::{band_from_adif, band_to_adif};
 use qsoripper_core::domain::mode::{mode_from_adif, mode_to_adif};
 use qsoripper_core::domain::qso::{qsl_status_from_adif, qsl_status_to_adif};
+use qsoripper_core::domain::validation::ContactFields;
 use qsoripper_core::proto::qsoripper::domain::{
     Band, LookupState, Mode, QslStatus, QsoRecord, RstReport, StationSnapshot,
 };
@@ -209,6 +210,9 @@ pub(crate) fn build_new_qso(form: &LogForm, lookup: LookupEnrichment) -> anyhow:
         ..Default::default()
     };
 
+    ContactFields::from(&qso)
+        .validate(None)
+        .map_err(anyhow::Error::msg)?;
     Ok(qso)
 }
 
@@ -306,13 +310,17 @@ pub(crate) async fn lookup_callsign(
     };
 
     let response = client.lookup(request).await?.into_inner();
-    parse_lookup_response(response)
+    parse_lookup_response(callsign, response)
 }
 
 fn parse_lookup_response(
+    callsign: &str,
     response: qsoripper_core::proto::qsoripper::services::LookupResponse,
 ) -> anyhow::Result<Option<CallsignInfo>> {
     let result = response.result.context("lookup returned no result")?;
+    if !qsoripper_core::domain::lookup::matches_lookup_query(&result, callsign) {
+        bail!("lookup returned data for another callsign");
+    }
     if result.state == LookupState::NotFound as i32 {
         return Ok(None);
     }
@@ -579,6 +587,7 @@ fn build_updated_qso(
         lookup.unwrap_or((None, None, None, None));
 
     // Preserve fields that the operator did not change.
+    let previous = base.as_ref().map(ContactFields::from);
     let mut qso = base.unwrap_or_default();
     qso.local_id = local_id.to_string();
     if changed!(callsign) {
@@ -605,9 +614,17 @@ fn build_updated_qso(
     }
     if changed!(frequency_mhz) {
         qso.frequency_hz = parse_optional_frequency(&form.frequency_mhz)?;
+        #[allow(deprecated)]
+        {
+            qso.frequency_khz = None;
+        }
     }
     if changed!(rig_frequency_rx_hz) {
         qso.frequency_rx_hz = form.rig_frequency_rx_hz;
+        #[allow(deprecated)]
+        {
+            qso.frequency_rx_khz = None;
+        }
     }
     if changed!(rig_band_rx) {
         qso.band_rx = form
@@ -766,6 +783,13 @@ fn build_updated_qso(
         qso.cw_decode_transcript = opt_string(&form.cw_decode_transcript);
     }
 
+    ContactFields::from(&qso)
+        .validate(if local_id.is_empty() {
+            None
+        } else {
+            previous.as_ref()
+        })
+        .map_err(anyhow::Error::msg)?;
     Ok(qso)
 }
 
@@ -1217,12 +1241,38 @@ mod tests {
                 ..Default::default()
             }),
         };
-        assert!(parse_lookup_response(response(LookupState::Error)).is_err());
-        assert!(parse_lookup_response(response(LookupState::NotFound))
+        assert!(parse_lookup_response("W1AW", response(LookupState::Error)).is_err());
+        assert!(
+            parse_lookup_response("W1AW", response(LookupState::NotFound))
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_lookup_response("W1AW", LookupResponse::default()).is_err());
+        assert!(parse_lookup_response("W1AW", response(LookupState::Found)).is_err());
+    }
+
+    #[test]
+    fn lookup_matches_the_query_even_when_an_alias_returns_a_different_record() {
+        use qsoripper_core::proto::qsoripper::{
+            domain::{CallsignRecord, LookupResult},
+            services::LookupResponse,
+        };
+        let response = LookupResponse {
+            result: Some(LookupResult {
+                state: LookupState::Found as i32,
+                queried_callsign: "OLD1CALL".into(),
+                record: Some(CallsignRecord {
+                    callsign: "NEW1CALL".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        assert!(parse_lookup_response("W1AW", response.clone()).is_err());
+        let info = parse_lookup_response(" old1call ", response)
             .unwrap()
-            .is_none());
-        assert!(parse_lookup_response(LookupResponse::default()).is_err());
-        assert!(parse_lookup_response(response(LookupState::Found)).is_err());
+            .unwrap();
+        assert_eq!(info.callsign, "NEW1CALL");
     }
 
     #[test]
@@ -1242,9 +1292,25 @@ mod tests {
     }
 
     #[test]
+    fn wrong_band_keeps_draft_out_of_the_save_queue() {
+        let mut form = LogForm::new();
+        form.band_idx = BANDS.iter().position(|&name| name == "20M").unwrap();
+        form.frequency_mhz = "7.100.123".into();
+        let error = build_new_qso(&form, None).unwrap_err();
+        assert!(error.to_string().contains("band"));
+        form.frequency_mhz = "14.100.123".into();
+        assert_eq!(
+            build_new_qso(&form, None).unwrap().frequency_hz,
+            Some(14_100_123)
+        );
+    }
+
+    #[test]
     fn new_qso_rejects_invalid_optional_fields() {
         type InvalidField = (&'static str, fn(&mut LogForm));
-        let invalid: [InvalidField; 9] = [
+        let invalid: [InvalidField; 11] = [
+            ("rst_sent.readability", |f| f.rst_sent = "99".into()),
+            ("rst_received.tone", |f| f.rst_rcvd = "590".into()),
             ("frequency", |f| f.frequency_mhz = "not a frequency".into()),
             ("frequency", |f| f.frequency_mhz = "NaN".into()),
             ("frequency", |f| f.frequency_mhz = "inf".into()),
@@ -1261,6 +1327,29 @@ mod tests {
             let error = build_new_qso(&form, None).unwrap_err();
             assert!(error.to_string().contains(field), "{field}: {error}");
         }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn clearing_frequencies_removes_legacy_values_on_both_sides() {
+        let base = QsoRecord {
+            frequency_hz: Some(14_074_001),
+            frequency_khz: Some(14_074),
+            frequency_rx_hz: Some(7_074_123),
+            frequency_rx_khz: Some(7_074),
+            ..Default::default()
+        };
+        let mut initial = LogForm::new();
+        initial.frequency_mhz = "14.074.001".into();
+        initial.rig_frequency_rx_hz = base.frequency_rx_hz;
+        let mut edited = initial.clone();
+        edited.frequency_mhz.clear();
+        edited.rig_frequency_rx_hz = None;
+        let result = build_updated_qso("id", &edited, None, Some(base), Some(&initial)).unwrap();
+        assert_eq!(result.frequency_hz, None);
+        assert_eq!(result.frequency_khz, None);
+        assert_eq!(result.frequency_rx_hz, None);
+        assert_eq!(result.frequency_rx_khz, None);
     }
 
     #[test]
@@ -1287,6 +1376,7 @@ mod tests {
         assert_eq!(qso.frequency_hz, None);
         assert_eq!(qso.utc_end_timestamp, None);
         assert_eq!(qso.worked_cq_zone, None);
+        form.band_idx = BANDS.iter().position(|&name| name == "40M").unwrap();
         form.frequency_mhz = "7.031.250".into();
         form.worked_cq_zone = "5".into();
         form.cw_decode_rx_wpm = "25".into();

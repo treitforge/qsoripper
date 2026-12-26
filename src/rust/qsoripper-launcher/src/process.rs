@@ -1,14 +1,14 @@
-//! Spawn detached child processes and remember their PIDs so we can stop them.
+//! Track each launched child until it exits or the operator stops it.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context, Result};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
 use crate::catalog::{ComponentId, ComponentSpec};
 
@@ -16,20 +16,27 @@ const MINIMUM_CATHUB_VERSION: (u32, u32, u32) = (0, 2, 0);
 const MAXIMUM_CATHUB_VERSION: (u32, u32, u32) = (0, 3, 0);
 const SUPPORTED_CATHUB_RANGE: &str = ">=0.2.0 <0.3.0";
 
-/// A child the launcher started, tracked by OS PID so it survives the launcher
-/// exiting and so a later "stop" can find it again.
-#[derive(Debug, Clone)]
+/// One launch. Unix terminal emulators can hand off to a separate process.
+#[derive(Debug)]
 pub(crate) struct LaunchedProcess {
-    pub(crate) component: ComponentId,
-    pub(crate) pid: u32,
-    #[allow(dead_code)]
-    pub(crate) executable: PathBuf,
+    component: ComponentId,
+    child: Child,
+    #[cfg(unix)]
+    terminal: Option<TerminalLaunch>,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct TerminalLaunch {
+    executable: PathBuf,
+    id: String,
+    started: std::time::Instant,
 }
 
 /// Records launched-process PIDs by component id.
 #[derive(Debug, Default)]
 pub(crate) struct ProcessRegistry {
-    inner: BTreeMap<ComponentId, LaunchedProcess>,
+    inner: Vec<LaunchedProcess>,
 }
 
 impl ProcessRegistry {
@@ -37,21 +44,30 @@ impl ProcessRegistry {
         Self::default()
     }
 
-    pub(crate) fn insert(&mut self, p: LaunchedProcess) {
-        self.inner.insert(p.component, p);
+    fn insert(&mut self, p: LaunchedProcess) {
+        self.inner.push(p);
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn get(&self, id: ComponentId) -> Option<&LaunchedProcess> {
-        self.inner.get(&id)
+    pub(crate) fn latest_pid(&self, id: ComponentId) -> Option<u32> {
+        self.inner
+            .iter()
+            .rev()
+            .find(|p| p.component == id)
+            .map(|p| p.child.id())
     }
 
-    pub(crate) fn remove(&mut self, id: ComponentId) -> Option<LaunchedProcess> {
-        self.inner.remove(&id)
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &LaunchedProcess> {
-        self.inner.values()
+    /// Keep failed entries so a later Stop can retry them.
+    pub(crate) fn stop_with(
+        &mut self,
+        mut stop: impl FnMut(&mut LaunchedProcess) -> bool,
+    ) -> BTreeMap<ComponentId, bool> {
+        let mut results = BTreeMap::new();
+        self.inner.retain_mut(|process| {
+            let stopped = stop(process);
+            *results.entry(process.component).or_insert(true) &= stopped;
+            !stopped
+        });
+        results
     }
 }
 
@@ -71,7 +87,7 @@ where
     V: AsRef<OsStr>,
 {
     if spec.wants_console {
-        return build_console_command(spec, exe, args, env);
+        return build_console_command(exe, args, env);
     }
 
     let mut cmd = Command::new(exe);
@@ -89,28 +105,18 @@ where
 
     apply_detach_flags(&mut cmd);
 
-    // Touch `spec` so unused-warning lints don't fire on platforms where we
-    // don't otherwise read from it; in practice this also keeps the signature
-    // open for future per-component spawn tweaks.
-    let _ = spec.id;
     cmd
 }
 
 /// Spawn a terminal app into its own visible terminal window so its TUI has
 /// somewhere to render. On Windows that means `CREATE_NEW_CONSOLE` and
 /// inherited stdio; on Unix we wrap with the user's terminal emulator.
-fn build_console_command<I, K, V>(
-    spec: &ComponentSpec,
-    exe: &Path,
-    args: &[&OsStr],
-    env: I,
-) -> Command
+fn build_console_command<I, K, V>(exe: &Path, args: &[&OsStr], env: I) -> Command
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<OsStr>,
     V: AsRef<OsStr>,
 {
-    let _ = spec.id;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -118,29 +124,11 @@ where
         const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-        let mut cmd = if let Some(wt) = find_on_path("wt.exe") {
-            // Open in a new Windows Terminal window so the TUI gets a real,
-            // visible terminal with proper input handling. `-w new` forces a
-            // fresh window; `-d` sets the new tab's working directory; the
-            // double dash separates wt's args from the child invocation.
-            let mut c = Command::new(wt);
-            c.arg("-w").arg("new");
-            if let Some(dir) = exe.parent() {
-                c.arg("-d").arg(dir);
-            }
-            let title = format!("QsoRipper - {}", spec.display_name);
-            c.arg("--title").arg(title);
-            c.arg("--").arg(exe);
-            c.args(args);
-            c
-        } else {
-            // Fallback for systems without Windows Terminal: classic conhost
-            // window via CREATE_NEW_CONSOLE.
-            let mut c = Command::new(exe);
-            c.args(args);
-            c.creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
-            c
-        };
+        // Let Windows choose its default console host. An explicit wt.exe
+        // wrapper returns its own short-lived PID instead of the TUI PID.
+        let mut cmd = Command::new(exe);
+        cmd.args(args);
+        cmd.creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
         }
@@ -169,18 +157,6 @@ where
         cmd.process_group(0);
         cmd
     }
-}
-
-#[cfg(windows)]
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 #[cfg(not(windows))]
@@ -290,7 +266,7 @@ pub(crate) fn spawn(
     args: &[&OsStr],
     env: &[(String, String)],
     registry: &mut ProcessRegistry,
-) -> Result<LaunchedProcess> {
+) -> Result<u32> {
     if !exe.exists() {
         bail!(
             "missing artifact for {}: {} (was the build run?)",
@@ -304,19 +280,27 @@ pub(crate) fn spawn(
         args,
         env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
     );
+    #[cfg(unix)]
+    let terminal = spec.wants_console.then(|| {
+        let id = qsoripper_core::domain::qso::new_local_id();
+        cmd.arg("--launcher-id").arg(&id);
+        TerminalLaunch {
+            executable: exe.to_path_buf(),
+            id,
+            started: std::time::Instant::now(),
+        }
+    });
     let child = cmd
         .spawn()
         .with_context(|| format!("spawning {}", exe.display()))?;
-    let entry = LaunchedProcess {
+    let pid = child.id();
+    registry.insert(LaunchedProcess {
         component: spec.id,
-        pid: child.id(),
-        executable: exe.to_path_buf(),
-    };
-    // Drop the Child handle so the launcher does not block on waitpid; the
-    // OS reaps via the new session/process group. Tracking is by PID from here.
-    drop(child);
-    registry.insert(entry.clone());
-    Ok(entry)
+        child,
+        #[cfg(unix)]
+        terminal,
+    });
+    Ok(pid)
 }
 
 /// Read and validate the standalone `CatHub` executable version before launch.
@@ -363,20 +347,68 @@ fn parse_cathub_version(reported: &str) -> Option<&str> {
         .flatten()
 }
 
-/// Ask the OS to terminate the given PID. Uses SIGTERM-equivalent semantics.
-pub(crate) fn stop_pid(pid: u32) -> bool {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
-        true,
-        ProcessRefreshKind::nothing(),
-    );
-    let Some(proc_handle) = sys.process(Pid::from_u32(pid)) else {
+/// Keep the OS child handle so a reused PID cannot target another session.
+pub(crate) fn stop_process(launch: &mut LaunchedProcess) -> bool {
+    let Ok(exit) = launch.child.try_wait() else {
         return false;
     };
-    proc_handle
+    #[cfg(unix)]
+    if let Some(terminal) = &launch.terminal {
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_exe(UpdateKind::Always)
+                .with_cmd(UpdateKind::Always),
+        );
+        let child = sys.processes().values().find(|process| {
+            process.exe().is_some_and(|exe| {
+                matches_terminal_child(exe, process.cmd(), &terminal.executable, &terminal.id)
+            })
+        });
+        if let Some(process) = child {
+            return signal_process(process);
+        }
+        // The terminal may exit before it hands the command to a running host.
+        return exit.is_some() && terminal.started.elapsed() >= std::time::Duration::from_secs(2);
+    }
+    if exit.is_some() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        launch.child.kill().is_ok()
+    }
+    #[cfg(unix)]
+    {
+        let pid = sysinfo::Pid::from_u32(launch.child.id());
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        sys.process(pid).is_some_and(signal_process)
+    }
+}
+
+#[cfg(unix)]
+fn matches_terminal_child(
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    target: &Path,
+    id: &str,
+) -> bool {
+    matches!(args, [.., flag, value] if flag == "--launcher-id" && value == id)
+        && is_managed_published_copy(exe, target)
+}
+
+#[cfg(unix)]
+fn signal_process(process: &sysinfo::Process) -> bool {
+    process
         .kill_with(Signal::Term)
-        .unwrap_or_else(|| proc_handle.kill())
+        .unwrap_or_else(|| process.kill())
 }
 
 /// Decide whether a running process is a stale copy of the published binary at
@@ -548,21 +580,18 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn build_command_for_tui_targets_a_terminal_on_windows() {
+    fn windows_launcher_tracks_the_tui_executable_even_with_windows_terminal_installed() {
         let spec = find(UI_TUI).expect("tui");
         assert!(spec.wants_console, "TUI must request a console");
         let exe = PathBuf::from("C:/no/such/path/qsoripper-tui.exe");
-        let cmd = build_command(&spec, &exe, &[], std::iter::empty::<(&str, &str)>());
-        let program = cmd.get_program().to_string_lossy().to_lowercase();
-        let args: Vec<&OsStr> = cmd.get_args().collect();
-        if program.ends_with("wt.exe") {
-            assert!(
-                args.iter().any(|a| *a == exe.as_os_str()),
-                "wt wrapper must pass the TUI exe as an argument"
-            );
-        } else {
-            assert_eq!(cmd.get_program(), exe.as_os_str());
-        }
+        let args = [OsStr::new("--engine"), OsStr::new("rust")];
+        let cmd = build_command(&spec, &exe, &args, [("QSORIPPER_ENGINE", "rust")]);
+        assert_eq!(cmd.get_program(), exe.as_os_str());
+        assert!(cmd.get_args().eq(args));
+        assert_eq!(cmd.get_current_dir(), exe.parent());
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| key == "QSORIPPER_ENGINE" && value == Some(OsStr::new("rust"))));
     }
 
     #[cfg(not(windows))]
@@ -581,6 +610,28 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn terminal_handoff_requires_the_exact_tui_and_launch_id() {
+        let tui = Path::new("/publish/qsoripper-tui");
+        let args = ["qsoripper-tui", "--launcher-id", "one"].map(OsString::from);
+        assert!(matches_terminal_child(tui, &args, tui, "one"));
+        assert!(!matches_terminal_child(tui, &args, tui, "two"));
+        assert!(!matches_terminal_child(tui, &[], tui, "one"));
+        assert!(!matches_terminal_child(
+            Path::new("/usr/bin/xterm"),
+            &args,
+            tui,
+            "one"
+        ));
+        assert!(!matches_terminal_child(
+            Path::new("/other/qsoripper-tui"),
+            &args,
+            tui,
+            "one"
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn ptyxis_system_alternative_uses_its_argument_separator() {
         let directory = tempfile::tempdir().expect("terminal directory");
         let ptyxis = directory.path().join("ptyxis");
@@ -594,17 +645,67 @@ mod tests {
         assert_eq!(args, ["--standalone", "--new-window", "--"]);
     }
 
+    fn test_launch(component: ComponentId) -> LaunchedProcess {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        LaunchedProcess {
+            component,
+            child,
+            #[cfg(unix)]
+            terminal: None,
+        }
+    }
+
     #[test]
-    fn registry_round_trip() {
+    fn repeated_tui_launches_remain_tracked_for_stop() {
         let mut reg = ProcessRegistry::new();
-        reg.insert(LaunchedProcess {
-            component: ENGINE_RUST,
-            pid: 1234,
-            executable: PathBuf::from("x"),
+        let first = test_launch(UI_TUI);
+        let second = test_launch(UI_TUI);
+        let pids = [first.child.id(), second.child.id()];
+        reg.insert(first);
+        reg.insert(second);
+        assert_eq!(reg.latest_pid(UI_TUI), Some(pids[1]));
+        let mut signaled = Vec::new();
+        let results = reg.stop_with(|p| {
+            signaled.push(p.child.id());
+            p.child.wait().unwrap();
+            p.child.id() != pids[0]
         });
-        assert_eq!(reg.get(ENGINE_RUST).map(|p| p.pid), Some(1234));
-        assert!(reg.remove(ENGINE_RUST).is_some());
-        assert!(reg.get(ENGINE_RUST).is_none());
+        assert_eq!(signaled, pids);
+        assert!(!results[UI_TUI]);
+        assert_eq!(reg.latest_pid(UI_TUI), Some(pids[0]));
+        assert!(reg.stop_with(stop_process)[UI_TUI]);
+        assert!(reg.latest_pid(UI_TUI).is_none());
+    }
+
+    #[test]
+    fn already_exited_child_needs_no_signal() {
+        let mut reg = ProcessRegistry::new();
+        let mut process = test_launch(ENGINE_RUST);
+        process.child.wait().unwrap();
+        let pid = process.child.id();
+        reg.insert(process);
+        assert_eq!(reg.latest_pid(ENGINE_RUST), Some(pid));
+        assert!(reg.stop_with(stop_process)[ENGINE_RUST]);
+        assert!(reg.latest_pid(ENGINE_RUST).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_handoff_retries_during_startup_then_recognizes_an_exited_tui() {
+        let mut launch = test_launch(UI_TUI);
+        launch.child.wait().unwrap();
+        launch.terminal = Some(TerminalLaunch {
+            executable: PathBuf::from("/no/such/tui"),
+            id: qsoripper_core::domain::qso::new_local_id(),
+            started: std::time::Instant::now(),
+        });
+        assert!(!stop_process(&mut launch));
+        launch.terminal.as_mut().unwrap().started -= std::time::Duration::from_secs(3);
+        assert!(stop_process(&mut launch));
     }
 
     #[test]

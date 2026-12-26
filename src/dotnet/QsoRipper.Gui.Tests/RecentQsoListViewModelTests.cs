@@ -70,6 +70,8 @@ public class RecentQsoListViewModelTests
     [Theory]
     [InlineData(StatusCode.Aborted, "conflict")]
     [InlineData(StatusCode.Unimplemented, "does not support")]
+    [InlineData(StatusCode.DeadlineExceeded, "UNKNOWN")]
+    [InlineData(StatusCode.Unavailable, "UNKNOWN")]
     public async Task FailedProtectedSaveRetainsDraftWithoutLegacyFallback(StatusCode status, string errorText)
     {
         var original = CreateQso("qso-1", "W1AW", Band._20M, Mode.Cw, 14_025_000, "CN87", "Original");

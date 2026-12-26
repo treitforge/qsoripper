@@ -155,6 +155,8 @@ public sealed class FullQsoCardViewModelTests
     [Theory]
     [InlineData(Grpc.Core.StatusCode.Aborted, "conflict")]
     [InlineData(Grpc.Core.StatusCode.Unimplemented, "does not support")]
+    [InlineData(Grpc.Core.StatusCode.DeadlineExceeded, "UNKNOWN")]
+    [InlineData(Grpc.Core.StatusCode.Unavailable, "UNKNOWN")]
     public async Task ProtectedUpdateFailureKeepsCardAndDraft(Grpc.Core.StatusCode status, string message)
     {
         var engine = new RecordingEngineClient { MergeException = new Grpc.Core.RpcException(new Grpc.Core.Status(status, "failure")) };
@@ -430,6 +432,22 @@ public sealed class FullQsoCardViewModelTests
         await pending;
 
         Assert.Equal("K2NEXT", logger.Callsign);
+    }
+
+    [Fact]
+    public async Task LookupUsesTheRequestedAliasAndRejectsUnrelatedData()
+    {
+        var engine = new RecordingEngineClient();
+        var lookup = LookupWithGrid("NEW1CALL", "FN31");
+        lookup.Result.QueriedCallsign = "OTHER";
+        engine.LookupResponsesByCallsign["W1AW"] = lookup;
+        var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "W1AW" });
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("Lookup error", card.LookupStatusText);
+        Assert.Empty(card.WorkedGrid);
+        lookup.Result.QueriedCallsign = " w1aw ";
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("FN31", card.WorkedGrid);
     }
 
     [Fact]
@@ -1060,6 +1078,23 @@ public sealed class FullQsoCardViewModelTests
         Assert.NotNull(engine.LastUpdatedQso);
         Assert.Equal(start, engine.LastUpdatedQso.UtcTimestamp);
         Assert.Equal(end, engine.LastUpdatedQso.UtcEndTimestamp);
+    }
+
+    [Fact]
+    public async Task EndBeforeStartKeepsTheCardOpenUntilCorrected()
+    {
+        var engine = new RecordingEngineClient();
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TEST" };
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+        card.UtcStartText = "2026-07-11 23:58:00";
+        card.UtcEndText = "2026-07-11 00:02:00";
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.Null(engine.LastLoggedQso);
+        Assert.Contains("end", card.StatusText, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("2026-07-11 00:02:00", card.UtcEndText);
+        card.UtcEndText = "2026-07-12 00:02:00";
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.NotNull(engine.LastLoggedQso);
     }
 
     [Fact]

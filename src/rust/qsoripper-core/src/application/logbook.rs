@@ -4,6 +4,7 @@ use crate::domain::qso::new_local_id;
 use crate::domain::station::{
     materialize_station_snapshot_for_create, station_snapshot_has_values,
 };
+use crate::domain::validation::ContactFields;
 use crate::proto::qsoripper::domain::{
     Band, LotwSyncStatus, Mode, QslStatus, QsoRecord, StationProfile, SyncStatus,
 };
@@ -122,8 +123,10 @@ impl LogbookEngine {
         materialize_station_snapshot_for_create(&mut qso, Some(active_station_profile));
         normalize_qso_for_persistence(&mut qso);
         validate_qso_for_persistence(&qso)?;
-        validate_client_reports(&qso, None)?;
         validate_client_coordinates(&qso, None)?;
+        ContactFields::from(&qso)
+            .validate(None)
+            .map_err(LogbookError::Validation)?;
 
         let now = now_timestamp();
         qso.created_at = Some(now);
@@ -147,7 +150,7 @@ impl LogbookEngine {
     async fn update_qso_inner(
         &self,
         mut qso: QsoRecord,
-        validate_reports: bool,
+        validate_client_fields: bool,
     ) -> Result<QsoRecord, LogbookError> {
         let local_id = qso.local_id.trim().to_string();
         if local_id.is_empty() {
@@ -162,7 +165,7 @@ impl LogbookEngine {
         if existing.deleted_at.is_some() {
             return Err(LogbookError::AlreadyDeleted(qso.local_id));
         }
-        let qso = prepare_qso_update(qso, &existing, validate_reports)?;
+        let qso = prepare_qso_update(qso, &existing, validate_client_fields)?;
 
         let updated = self.storage.logbook().update_qso(&qso).await?;
         if updated {
@@ -800,7 +803,7 @@ impl LogbookSyncStatus {
 fn prepare_qso_update(
     mut qso: QsoRecord,
     existing: &QsoRecord,
-    validate_reports: bool,
+    validate_client_fields: bool,
 ) -> Result<QsoRecord, LogbookError> {
     qso.local_id.clone_from(&existing.local_id);
     qso.station_callsign.clone_from(&existing.station_callsign);
@@ -823,14 +826,16 @@ fn prepare_qso_update(
         existing.lotw_sync_status
     };
     normalize_qso_for_persistence(&mut qso);
-    if validate_reports {
+    if validate_client_fields {
         qso.worked_grid_unverified =
             qso.worked_grid == existing.worked_grid && existing.worked_grid_unverified;
     }
     validate_qso_for_persistence(&qso)?;
-    if validate_reports {
-        validate_client_reports(&qso, Some(existing))?;
+    if validate_client_fields {
         validate_client_coordinates(&qso, Some(existing))?;
+        ContactFields::from(&qso)
+            .validate(Some(&ContactFields::from(existing)))
+            .map_err(LogbookError::Validation)?;
     }
     qso.created_at = existing.created_at.or_else(|| Some(now_timestamp()));
     qso.updated_at = Some(now_timestamp());
@@ -963,48 +968,6 @@ fn validate_client_coordinates(
             && !optional_double_semantically_equal(value, previous)
         {
             return Err(LogbookError::Validation(format!("{name} must be finite.")));
-        }
-    }
-    Ok(())
-}
-
-fn validate_client_reports(
-    qso: &QsoRecord,
-    existing: Option<&QsoRecord>,
-) -> Result<(), LogbookError> {
-    for (name, report, previous) in [
-        (
-            "rst_sent",
-            qso.rst_sent.as_ref(),
-            existing.and_then(|q| q.rst_sent.as_ref()),
-        ),
-        (
-            "rst_received",
-            qso.rst_received.as_ref(),
-            existing.and_then(|q| q.rst_received.as_ref()),
-        ),
-    ] {
-        let Some(report) = report else { continue };
-        for (field, value, old_value, max) in [
-            (
-                "readability",
-                report.readability,
-                previous.and_then(|r| r.readability),
-                5,
-            ),
-            (
-                "strength",
-                report.strength,
-                previous.and_then(|r| r.strength),
-                9,
-            ),
-            ("tone", report.tone, previous.and_then(|r| r.tone), 9),
-        ] {
-            if value != old_value && value.is_some_and(|value| value == 0 || value > max) {
-                return Err(LogbookError::Validation(format!(
-                    "{name}.{field} must be between 1 and {max}."
-                )));
-            }
         }
     }
     Ok(())

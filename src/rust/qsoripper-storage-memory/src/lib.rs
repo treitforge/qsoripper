@@ -1202,7 +1202,7 @@ mod tests {
     use qsoripper_core::application::logbook::LogbookEngine;
     use qsoripper_core::domain::qso::QsoRecordBuilder;
     use qsoripper_core::proto::qsoripper::domain::{
-        Band, LookupResult, LookupState, Mode, RstReport, StationProfile, SyncStatus,
+        Band, LookupResult, LookupState, Mode, QsoRecord, RstReport, StationProfile, SyncStatus,
     };
     use qsoripper_core::storage::{
         DeletedRecordsFilter, EngineStorage, LogbookStore, LookupSnapshot, LookupSnapshotStore,
@@ -1344,6 +1344,106 @@ mod tests {
                 rejected_first
             );
         }
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn client_writes_check_band_pairs_and_exact_end_time() {
+        let storage = Arc::new(MemoryStorage::new());
+        let engine = LogbookEngine::new(storage.clone());
+        let profile = StationProfile {
+            station_callsign: "W1AW".into(),
+            ..Default::default()
+        };
+        let start = Timestamp {
+            seconds: 1_767_225_599,
+            nanos: 1,
+        };
+        let mut qso = QsoRecordBuilder::new("W1AW", "K7ABC")
+            .band(Band::Band20m)
+            .mode(Mode::Ft8)
+            .timestamp(start)
+            .build();
+        qso.band_rx = Band::Band2m as i32;
+        let invalid = [
+            (
+                "frequency_hz",
+                QsoRecord {
+                    frequency_hz: Some(7_100_000),
+                    ..qso.clone()
+                },
+            ),
+            (
+                "frequency_rx_hz",
+                QsoRecord {
+                    frequency_rx_hz: Some(435_000_000),
+                    ..qso.clone()
+                },
+            ),
+            (
+                "frequency_khz",
+                QsoRecord {
+                    frequency_khz: Some(7_100),
+                    ..qso.clone()
+                },
+            ),
+            (
+                "frequency_rx_khz",
+                QsoRecord {
+                    frequency_rx_khz: Some(435_000),
+                    ..qso.clone()
+                },
+            ),
+            (
+                "utc_end_timestamp",
+                QsoRecord {
+                    utc_end_timestamp: Some(Timestamp { nanos: 0, ..start }),
+                    ..qso.clone()
+                },
+            ),
+        ];
+        for (field, draft) in invalid {
+            let error = engine
+                .log_qso_with_station_profile(draft, Some(&profile))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
+
+        qso.prop_mode = Some("SAT".into());
+        qso.band = Band::Band2m as i32;
+        qso.frequency_hz = Some(145_900_001);
+        qso.band_rx = Band::Band70cm as i32;
+        qso.frequency_rx_hz = Some(435_100_002);
+        qso.utc_end_timestamp = Some(Timestamp {
+            seconds: start.seconds + 1,
+            nanos: 0,
+        });
+        let mut legacy = engine
+            .log_qso_with_station_profile(qso, Some(&profile))
+            .await
+            .unwrap();
+        legacy.frequency_hz = Some(7_100_000);
+        legacy.utc_end_timestamp = Some(Timestamp {
+            seconds: start.seconds - 60,
+            nanos: 0,
+        });
+        storage.logbook().update_qso(&legacy).await.unwrap();
+        let mut edit = legacy.clone();
+        edit.comment = Some("corrected".into());
+        let saved = engine
+            .merge_qso_update(legacy.clone(), edit.clone())
+            .await
+            .unwrap();
+        assert_eq!(saved.utc_end_timestamp, legacy.utc_end_timestamp);
+        assert_eq!(saved.frequency_hz, legacy.frequency_hz);
+        edit.frequency_hz = Some(7_100_001);
+        assert!(engine.update_qso(edit.clone()).await.is_err());
+        edit.frequency_hz = Some(145_900_001);
+        edit.utc_end_timestamp.as_mut().unwrap().seconds += 1;
+        assert!(engine.merge_qso_update(saved, edit.clone()).await.is_err());
+        edit.utc_end_timestamp = Some(start);
+        assert!(engine.update_qso(edit).await.is_ok());
     }
 
     #[tokio::test]

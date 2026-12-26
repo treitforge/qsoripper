@@ -2,6 +2,7 @@ using Grpc.Net.Client;
 using QsoRipper.Cli;
 using QsoRipper.Domain;
 using QsoRipper.Services;
+using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Cli.Commands;
 
@@ -15,7 +16,14 @@ internal static class LookupCommand
             Callsign = callsign,
             SkipCache = skipCache,
         });
-        var result = response.Result ?? new LookupResult();
+        if (response.Result is null || !LookupValidation.MatchesQuery(response.Result, callsign))
+        {
+            response = new LookupResponse
+            {
+                Result = new LookupResult { State = LookupState.Error, QueriedCallsign = callsign, ErrorMessage = "Lookup error" },
+            };
+        }
+        var result = response.Result;
 
         if (jsonOutput)
         {

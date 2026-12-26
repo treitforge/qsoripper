@@ -12,6 +12,10 @@ path = "src/main.rs"
 name = "eval"
 path = "src/bin/eval.rs"
 
+[[bin]]
+name = "cw-comparer"
+path = "src/comparer.rs"
+
 [lib]
 name = "cw_decoder_poc"
 path = "src/lib.rs"

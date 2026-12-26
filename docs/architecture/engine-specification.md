@@ -1638,6 +1638,12 @@ The engine must support at least two storage backends, selectable at startup:
 
 Selection is controlled by the `QSORIPPER_STORAGE_BACKEND` environment variable. If unset, the engine defaults to `memory`.
 
+The engine must keep the open logbook when the operator changes settings without changing the storage target.
+This rule includes station profile changes, session overrides, and runtime configuration resets.
+Keep the logbook identity, contacts, trash, lookup snapshots, and pending operations.
+The storage target changes when the backend changes or the active SQLite database path changes.
+An unused SQLite path does not change the memory logbook.
+
 ### 4.2 In-Memory Backend
 
 - The memory backend stores all data in process data structures (maps and vectors).

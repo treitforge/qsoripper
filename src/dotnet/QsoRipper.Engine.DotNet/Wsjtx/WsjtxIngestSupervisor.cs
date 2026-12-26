@@ -471,7 +471,14 @@ internal sealed class WsjtxIngestSupervisor : IHostedService, IDisposable
                 status.LastImportedLocalId = last.LocalId;
             }
 
-            status.ClearLastError();
+            if (response.Warnings.Any(static w => w.EndsWith(ManagedEngineState.ImportConflict, StringComparison.Ordinal)))
+            {
+                status.LastError = ManagedEngineState.ImportConflict;
+            }
+            else
+            {
+                status.ClearLastError();
+            }
         });
     }
 

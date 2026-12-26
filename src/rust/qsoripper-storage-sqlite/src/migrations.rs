@@ -3,6 +3,9 @@
 /// Initial schema for QSO, sync metadata, and lookup snapshot persistence.
 pub(crate) const INITIAL_SCHEMA: &str = include_str!("migrations/0001_initial.sql");
 
+/// Index the ADIF identity and prevent new collisions after backfill.
+pub(crate) const IMPORT_KEYS: &str = include_str!("migrations/0005_import_keys.sql");
+
 /// Adds soft-delete columns (`deleted_at_ms`, `pending_remote_delete`) and
 /// supporting index. Applied only when the columns are missing — see
 /// `builder::apply_soft_delete_migration` for the conditional execution.

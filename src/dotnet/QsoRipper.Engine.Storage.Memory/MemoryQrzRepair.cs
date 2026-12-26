@@ -24,8 +24,7 @@ public sealed partial class MemoryStorage
                     return ValueTask.FromResult(false);
                 }
             }
-            _qsos[mergedKeeper.LocalId] = mergedKeeper.Clone();
-            UpdateQrzLogidIndexCore(mergedKeeper.LocalId, mergedKeeper);
+            PutQsoCore(mergedKeeper);
             foreach (var qso in expected)
             {
                 if (qso.LocalId == mergedKeeper.LocalId)
@@ -33,8 +32,7 @@ public sealed partial class MemoryStorage
                     continue;
                 }
                 ScrubUploadAuditCore(qso.LocalId);
-                UpdateQrzLogidIndexCore(qso.LocalId, null);
-                _qsos.Remove(qso.LocalId);
+                RemoveQsoCore(qso.LocalId);
             }
             return ValueTask.FromResult(true);
         }

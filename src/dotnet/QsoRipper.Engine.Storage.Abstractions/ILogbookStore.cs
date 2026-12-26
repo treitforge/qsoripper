@@ -124,6 +124,13 @@ public interface ILogbookStore
     /// <summary>Queries QSO records with optional filters, sorting, and pagination.</summary>
     ValueTask<IReadOnlyList<QsoRecord>> ListQsosAsync(QsoListQuery query);
 
+    /// <summary>Include deleted rows. Two matches identify an ambiguous legacy key.</summary>
+    async ValueTask<IReadOnlyList<QsoRecord>> FindImportKeyAsync(QsoImportKey key)
+    {
+        var rows = await ListQsosAsync(new QsoListQuery { DeletedFilter = DeletedRecordsFilter.All }).ConfigureAwait(false);
+        return rows.Where(q => QsoImportKey.Keys(q).Contains(key)).Take(2).ToArray();
+    }
+
     /// <summary>
     /// Returns prior QSOs with a worked callsign (exact match, case-insensitive),
     /// excluding soft-deleted rows. Results are ordered most-recent-first and

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use prost_types::Timestamp;
-use qsoripper_core::application::logbook::AdifImportSummary;
+use qsoripper_core::application::logbook::{AdifImportSummary, IMPORT_IDENTITY_CONFLICT};
 use qsoripper_core::proto::qsoripper::services::WsjtxIngestStatus;
 use qsoripper_core::qrz_logbook::{QrzLogbookClient, QrzLogbookConfig};
 use qsoripper_core::wsjtx::{ingest_wsjtx_adif_tail, ingest_wsjtx_logged_adif_datagram};
@@ -412,7 +412,11 @@ async fn record_import_summary(
         guard.last_imported_callsign = Some(qso.worked_callsign.clone());
         guard.last_imported_local_id = Some(qso.local_id.clone());
     }
-    guard.last_error = None;
+    guard.last_error = summary
+        .warnings
+        .iter()
+        .any(|warning| warning.ends_with(IMPORT_IDENTITY_CONFLICT))
+        .then(|| IMPORT_IDENTITY_CONFLICT.to_string());
 }
 
 fn count_duplicate_warnings(summary: &AdifImportSummary) -> u32 {
@@ -609,6 +613,23 @@ mod tests {
 
         supervisor.stop();
         assert!(imported, "WSJT-X UDP datagram was not imported");
+    }
+
+    #[tokio::test]
+    async fn import_collision_has_a_safe_live_diagnostic() {
+        let status = Arc::new(tokio::sync::Mutex::new(WsjtxIngestStatus::default()));
+        let summary = AdifImportSummary {
+            records_skipped: 1,
+            warnings: vec![format!("Record 1: {}", super::IMPORT_IDENTITY_CONFLICT)],
+            ..AdifImportSummary::default()
+        };
+        record_import_summary(&status, &summary).await;
+        let guard = status.lock().await;
+        assert_eq!(
+            guard.last_error.as_deref(),
+            Some(super::IMPORT_IDENTITY_CONFLICT)
+        );
+        assert_eq!(guard.duplicates_skipped, 0);
     }
 
     #[tokio::test]

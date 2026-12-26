@@ -495,11 +495,6 @@ internal static class ManagedQsoParity
             merged.UtcEndTimestamp = import.UtcEndTimestamp.Clone();
         }
 
-        if (import.StationSnapshot is not null)
-        {
-            merged.StationSnapshot = import.StationSnapshot.Clone();
-        }
-
         if (import.RstSent is not null)
         {
             merged.RstSent = import.RstSent.Clone();

@@ -1,6 +1,7 @@
 //! In-memory storage adapter for `QsoRipper` engine services.
 
 use qsoripper_core::application::logbook::is_pending_sync_status;
+use qsoripper_core::domain::import::ImportKey;
 use qsoripper_core::domain::lookup::normalize_callsign;
 use qsoripper_core::proto::qsoripper::domain::{QsoRecord, SyncStatus};
 use qsoripper_core::storage::{
@@ -37,6 +38,7 @@ struct MemoryState {
     upload_reconciliations: Vec<UploadReconciliationAudit>,
     qrz_delete_attempts: BTreeMap<String, String>,
     qsos: BTreeMap<String, QsoRecord>,
+    import_keys: BTreeMap<ImportKey, BTreeSet<String>>,
     qrz_logid_owners: BTreeMap<String, BTreeSet<String>>,
     sync_metadata: SyncMetadata,
     lookup_snapshots: BTreeMap<String, LookupSnapshot>,
@@ -62,6 +64,7 @@ impl Default for MemoryState {
             upload_reconciliations: Vec::new(),
             qrz_delete_attempts: BTreeMap::new(),
             qsos: BTreeMap::new(),
+            import_keys: BTreeMap::new(),
             qrz_logid_owners: BTreeMap::new(),
             sync_metadata: SyncMetadata::default(),
             lookup_snapshots: BTreeMap::new(),
@@ -101,7 +104,7 @@ impl MemoryState {
                 claim,
                 qrz_logid.as_deref(),
             )?;
-            self.put_qso(current);
+            self.put_qso(current)?;
         } else if *completion == UploadCompletion::NotSent
             && claim.provider == CreateSyncProvider::Qrz
         {
@@ -111,7 +114,7 @@ impl MemoryState {
                 .cloned()
                 .ok_or_else(|| StorageError::backend("Upload QSO no longer exists"))?;
             if qsoripper_core::storage::clear_unneeded_remote_delete(&mut current) {
-                self.put_qso(current);
+                self.put_qso(current)?;
             }
         }
         Ok(())
@@ -138,6 +141,14 @@ impl MemoryState {
 
     fn remove_qso(&mut self, local_id: &str) -> Option<QsoRecord> {
         let removed = self.qsos.remove(local_id)?;
+        for key in ImportKey::keys(&removed) {
+            if let Some(ids) = self.import_keys.get_mut(&key) {
+                ids.remove(local_id);
+                if ids.is_empty() {
+                    self.import_keys.remove(&key);
+                }
+            }
+        }
         for key in qrz_logid_keys(&removed) {
             if let Some(owners) = self.qrz_logid_owners.get_mut(&key) {
                 owners.remove(local_id);
@@ -149,8 +160,25 @@ impl MemoryState {
         Some(removed)
     }
 
-    fn put_qso(&mut self, qso: QsoRecord) {
+    fn ensure_import_key(&self, qso: &QsoRecord) -> Result<(), StorageError> {
+        if ImportKey::external(qso)
+            .and_then(|key| self.import_keys.get(&key))
+            .is_some_and(|ids| ids.iter().any(|id| id != &qso.local_id))
+        {
+            return Err(StorageError::duplicate("external identity", "reserved"));
+        }
+        Ok(())
+    }
+
+    fn put_qso(&mut self, qso: QsoRecord) -> Result<(), StorageError> {
+        self.ensure_import_key(&qso)?;
         self.remove_qso(&qso.local_id);
+        for key in ImportKey::keys(&qso) {
+            self.import_keys
+                .entry(key)
+                .or_default()
+                .insert(qso.local_id.clone());
+        }
         for key in qrz_logid_keys(&qso) {
             self.qrz_logid_owners
                 .entry(key)
@@ -158,6 +186,7 @@ impl MemoryState {
                 .insert(qso.local_id.clone());
         }
         self.qsos.insert(qso.local_id.clone(), qso);
+        Ok(())
     }
 }
 
@@ -274,7 +303,7 @@ impl LogbookStore for MemoryStorage {
         current.pending_remote_delete = false;
         current.extra_fields.remove("APP_QRZLOG_LOGID");
         current.extra_fields.remove("APP_QRZ_LOGID");
-        state.put_qso(current);
+        state.put_qso(current)?;
         state.qrz_delete_attempts.remove(local_id);
         Ok(true)
     }
@@ -544,7 +573,7 @@ impl LogbookStore for MemoryStorage {
         if state.qsos.contains_key(&qso.local_id) {
             return Err(StorageError::duplicate("qso", &qso.local_id));
         }
-        state.put_qso(qso.clone());
+        state.put_qso(qso.clone())?;
         for (provider, sync_state) in [
             (CreateSyncProvider::Qrz, operation.qrz_sync_state),
             (CreateSyncProvider::Lotw, operation.lotw_sync_state),
@@ -634,7 +663,7 @@ impl LogbookStore for MemoryStorage {
             return Err(StorageError::duplicate("qso", &qso.local_id));
         }
 
-        state.put_qso(qso.clone());
+        state.put_qso(qso.clone())?;
         Ok(())
     }
 
@@ -650,7 +679,7 @@ impl LogbookStore for MemoryStorage {
             return Err(StorageError::backend("Restore the QSO before editing it"));
         }
 
-        state.put_qso(qso.clone());
+        state.put_qso(qso.clone())?;
         Ok(true)
     }
 
@@ -674,7 +703,7 @@ impl LogbookStore for MemoryStorage {
             return Ok(false);
         }
 
-        state.put_qso(replacement.clone());
+        state.put_qso(replacement.clone())?;
         Ok(true)
     }
 
@@ -703,7 +732,7 @@ impl LogbookStore for MemoryStorage {
             return Ok(false);
         }
         state.ensure_qrz_id_is_unambiguous(replacement, CreateSyncProvider::Qrz)?;
-        state.put_qso(replacement.clone());
+        state.put_qso(replacement.clone())?;
         Ok(true)
     }
 
@@ -736,6 +765,7 @@ impl LogbookStore for MemoryStorage {
         if !ids.contains(keeper.local_id.as_str()) {
             return Ok(false);
         }
+        state.ensure_import_key(keeper)?;
         for id in ids {
             if id != keeper.local_id.as_str() {
                 for audit in &mut state.upload_reconciliations {
@@ -746,7 +776,7 @@ impl LogbookStore for MemoryStorage {
                 state.remove_qso(id);
             }
         }
-        state.put_qso(keeper.clone());
+        state.put_qso(keeper.clone())?;
         Ok(true)
     }
 
@@ -771,7 +801,7 @@ impl LogbookStore for MemoryStorage {
             if record.sync_status != SyncStatus::Conflict as i32 {
                 record.sync_status = SyncStatus::Modified as i32;
             }
-            state.put_qso(record.clone());
+            state.put_qso(record.clone())?;
             return Ok(Some(record));
         }
         record.sync_status = if unchanged_since_upload_started {
@@ -782,7 +812,7 @@ impl LogbookStore for MemoryStorage {
             SyncStatus::Modified as i32
         };
 
-        state.put_qso(record.clone());
+        state.put_qso(record.clone())?;
         Ok(Some(record))
     }
 
@@ -854,7 +884,7 @@ impl LogbookStore for MemoryStorage {
         {
             updated.pending_remote_delete = true;
         }
-        state.put_qso(updated.clone());
+        state.put_qso(updated.clone())?;
         Ok(Some(updated))
     }
 
@@ -874,6 +904,18 @@ impl LogbookStore for MemoryStorage {
     async fn get_qso(&self, local_id: &str) -> Result<Option<QsoRecord>, StorageError> {
         let state = self.state.read().await;
         Ok(state.qsos.get(local_id).cloned())
+    }
+
+    async fn find_import_key(&self, key: &ImportKey) -> Result<Vec<QsoRecord>, StorageError> {
+        let state = self.state.read().await;
+        Ok(state
+            .import_keys
+            .get(key)
+            .into_iter()
+            .flatten()
+            .take(2)
+            .filter_map(|id| state.qsos.get(id).cloned())
+            .collect())
     }
 
     async fn list_qsos(&self, query: &QsoListQuery) -> Result<Vec<QsoRecord>, StorageError> {

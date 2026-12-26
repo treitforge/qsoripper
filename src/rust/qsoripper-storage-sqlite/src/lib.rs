@@ -4,6 +4,7 @@ mod builder;
 mod migrations;
 
 use prost::Message;
+use qsoripper_core::domain::import::{ImportKey, FINGERPRINT_FIELD};
 use qsoripper_core::domain::lookup::normalize_callsign;
 use qsoripper_core::proto::qsoripper::domain::{LookupResult, QsoRecord, SyncStatus};
 use qsoripper_core::storage::{
@@ -310,9 +311,21 @@ fn upload_transaction<T>(
     }
 }
 
+fn external_identity(qso: &QsoRecord) -> Value {
+    match ImportKey::external(qso) {
+        Some(ImportKey::External(id)) => Value::String(id),
+        _ => Value::Null,
+    }
+}
+
+fn import_fingerprint(qso: &QsoRecord) -> Value {
+    Value::from(qso.extra_fields.get(FINGERPRINT_FIELD).map(String::as_str))
+}
+
 fn insert_qso_row(connection: &ConnectionThreadSafe, qso: &QsoRecord) -> Result<(), StorageError> {
-    execute_statement(connection, "INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign, utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record, deleted_at_ms, pending_remote_delete) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &[
+    execute_statement(connection, "INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign, utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record, deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &[
         Value::from(qso.local_id.as_str()), Value::from(qso.qrz_logid.as_deref()), Value::from(qso.qrz_bookid.as_deref()), Value::from(qso.station_callsign.as_str()), Value::from(qso.worked_callsign.as_str()), Value::from(timestamp_to_millis(qso.utc_timestamp.as_ref())), Value::Integer(i64::from(qso.band)), Value::Integer(i64::from(qso.mode)), Value::from(qso.contest_id.as_deref()), Value::from(timestamp_to_millis(qso.created_at.as_ref())), Value::from(timestamp_to_millis(qso.updated_at.as_ref())), Value::Integer(i64::from(qso.sync_status)), Value::Binary(encode_message(qso)), Value::from(timestamp_to_millis(qso.deleted_at.as_ref())), Value::Integer(i64::from(qso.pending_remote_delete)),
+        external_identity(qso), import_fingerprint(qso),
     ]).map_err(|error| map_insert_error(error, &qso.local_id))?;
     Ok(())
 }
@@ -1134,6 +1147,30 @@ impl LogbookStore for SqliteStorage {
         payload.map(|bytes| decode_qso(&bytes)).transpose()
     }
 
+    async fn find_import_key(&self, key: &ImportKey) -> Result<Vec<QsoRecord>, StorageError> {
+        let connection = self.connection()?;
+        let (sql, value) = match key {
+            ImportKey::External(id) => (
+                "SELECT record FROM qsos WHERE external_identity = ? ORDER BY local_id LIMIT 2",
+                id,
+            ),
+            ImportKey::Fingerprint(id) => (
+                "SELECT record FROM qsos WHERE import_fingerprint = ? ORDER BY local_id LIMIT 2",
+                id,
+            ),
+        };
+        let mut statement = connection.prepare(sql).map_err(map_sqlite_error)?;
+        statement
+            .bind((1, value.as_str()))
+            .map_err(map_sqlite_error)?;
+        let mut rows = Vec::new();
+        while statement.next().map_err(map_sqlite_error)? == State::Row {
+            let bytes = statement.read::<Vec<u8>, _>(0).map_err(map_sqlite_error)?;
+            rows.push(decode_qso(&bytes)?);
+        }
+        Ok(rows)
+    }
+
     async fn list_qsos(&self, query: &QsoListQuery) -> Result<Vec<QsoRecord>, StorageError> {
         let connection = self.connection()?;
         let mut sql = String::from("SELECT record FROM qsos WHERE 1 = 1");
@@ -1630,7 +1667,9 @@ fn update_qso_record(
              sync_status = ?,
              record = ?,
              deleted_at_ms = ?,
-             pending_remote_delete = ?
+             pending_remote_delete = ?,
+             external_identity = ?,
+             import_fingerprint = ?
          WHERE local_id = ?",
         &[
             Value::from(qso.qrz_logid.as_deref()),
@@ -1647,6 +1686,8 @@ fn update_qso_record(
             Value::Binary(encoded),
             Value::from(timestamp_to_millis(qso.deleted_at.as_ref())),
             Value::Integer(i64::from(qso.pending_remote_delete)),
+            external_identity(qso),
+            import_fingerprint(qso),
             Value::from(qso.local_id.as_str()),
         ],
     )
@@ -1763,6 +1804,9 @@ where
 }
 
 fn map_insert_error(error: sqlite::Error, local_id: &str) -> StorageError {
+    if error.message.as_deref() == Some("QSO external identity conflict") {
+        return map_sqlite_error(error);
+    }
     match error.code {
         Some(code)
             if code == isize::try_from(sqlite::ffi::SQLITE_CONSTRAINT).unwrap_or_default() =>
@@ -1774,6 +1818,9 @@ fn map_insert_error(error: sqlite::Error, local_id: &str) -> StorageError {
 }
 
 fn map_sqlite_error(error: sqlite::Error) -> StorageError {
+    if error.message.as_deref() == Some("QSO external identity conflict") {
+        return StorageError::duplicate("external identity", "reserved");
+    }
     let message = match (error.code, error.message) {
         (Some(code), Some(message)) => format!("{message} (code {code})"),
         (Some(code), None) => format!("an SQLite error (code {code})"),

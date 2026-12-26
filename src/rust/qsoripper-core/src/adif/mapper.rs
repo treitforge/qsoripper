@@ -776,7 +776,9 @@ impl AdifMapper {
 
         // Extra fields (round-trip overflow)
         for (k, v) in &qso.extra_fields {
-            if field_is_overridden(qso, station_snapshot.as_ref(), k) {
+            if k == crate::domain::import::FINGERPRINT_FIELD
+                || field_is_overridden(qso, station_snapshot.as_ref(), k)
+            {
                 continue;
             }
             push_field(&mut fields, k.as_str(), v.as_str());

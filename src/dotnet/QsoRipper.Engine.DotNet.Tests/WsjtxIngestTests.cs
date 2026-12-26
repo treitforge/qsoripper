@@ -168,8 +168,12 @@ public sealed class WsjtxIngestTests : IDisposable
         Assert.Equal("W1AW", affectedId.WorkedCallsign);
         Assert.False(string.IsNullOrWhiteSpace(affectedId.LocalId));
 
-        // Re-importing the same record with refresh should refresh and report the same local id.
-        var refreshed = state.ImportAdifDetailed(Encoding.UTF8.GetBytes(SampleAdif), refresh: true);
+        var replay = state.ImportAdifDetailed(Encoding.UTF8.GetBytes(SampleAdif), refresh: true);
+        Assert.Equal(1u, replay.Response.RecordsSkipped);
+        Assert.Empty(replay.AffectedQsos);
+
+        var revision = SampleAdif.Replace("<EOR>", "<COMMENT:7>updated<EOR>", StringComparison.Ordinal);
+        var refreshed = state.ImportAdifDetailed(Encoding.UTF8.GetBytes(revision), refresh: true);
         Assert.Equal(1u, refreshed.Response.RecordsUpdated);
         var refreshedId = Assert.Single(refreshed.AffectedQsos);
         Assert.Equal(affectedId.LocalId, refreshedId.LocalId);
@@ -225,6 +229,38 @@ public sealed class WsjtxIngestTests : IDisposable
         Assert.NotNull(setupStatus.WsjtxIngestStatus);
         Assert.Equal(1u, setupStatus.WsjtxIngestStatus.RecordsImported);
         Assert.Equal("W1AW", setupStatus.WsjtxIngestStatus.LastImportedCallsign);
+    }
+
+    [Fact]
+    public async Task PotacatResendPreservesOperatorNotesAndReportsUuidCollision()
+    {
+        var state = CreateStateWithProfile();
+        using var supervisor = new WsjtxIngestSupervisor(state);
+        Task Send(string call, string comment) => supervisor.ProcessDatagramAsync(
+            BuildLoggedAdifDatagram("POTACAT",
+                $"<CALL:{call.Length}>{call}<STATION_CALLSIGN:5>K7RND<QSO_DATE:8>20260105<TIME_ON:6>162400<BAND:3>20M<MODE:2>CW" +
+                $"<APP_POTACAT_UUID:36>fb443e8e-f4f5-472e-8ccd-0ebbe404ac09<COMMENT:{comment.Length}>{comment}<EOR>"),
+            syncToQrz: false, CancellationToken.None);
+
+        await Send("W1AW", "initial");
+        var id = supervisor.SnapshotStatus().LastImportedLocalId;
+        var original = state.GetQso(id)!;
+        var diagnostic = original.Notes;
+        original.Notes = $"operator\n{diagnostic}";
+        state.UpdateQso(new UpdateQsoRequest { Qso = original });
+        await Send("W1AW", "changed");
+        var changed = state.GetQso(id)!;
+        Assert.Equal("changed", changed.Comment);
+        Assert.Equal($"operator\n{diagnostic}", changed.Notes);
+        await Send("W1AW", "changed");
+        await Send("W2OTHER", "invalid");
+        var live = supervisor.SnapshotStatus();
+        Assert.Equal(1u, live.RecordsImported);
+        Assert.Equal(1u, live.RecordsUpdated);
+        Assert.Equal(2u, live.RecordsSkipped);
+        Assert.Equal(1u, live.DuplicatesSkipped);
+        Assert.Equal(ManagedEngineState.ImportConflict, live.LastError);
+        Assert.Equal(changed, state.GetQso(id));
     }
 
     [Fact]

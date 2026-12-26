@@ -753,6 +753,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn producer_resend_preserves_operator_notes_and_rejects_uuid_collision() {
+        let engine = LogbookEngine::new(Arc::new(TestStorage::new()));
+        let packet = |call: &str, comment: &str| {
+            wsjtx_frame(WSJTX_LOGGED_ADIF_MESSAGE_TYPE,
+            &format!("<CALL:{}>{call}<STATION_CALLSIGN:5>K7RND<QSO_DATE:8>20260105<TIME_ON:6>162400<BAND:3>20M<MODE:2>CW<APP_POTACAT_UUID:36>fb443e8e-f4f5-472e-8ccd-0ebbe404ac09<COMMENT:{}>{comment}<EOR>", call.len(), comment.len()))
+        };
+        let first =
+            super::ingest_wsjtx_logged_adif_datagram(&engine, &packet("W1AW", "first"), None, true)
+                .await
+                .expect("first import");
+        let mut local = first.affected_qsos.into_iter().next().expect("contact");
+        let notes = format!("operator\n{}", local.notes.as_deref().expect("diagnostic"));
+        local.notes = Some(notes.clone());
+        engine.update_qso(local).await.expect("local edit");
+        let revision = packet("W1AW", "second");
+        let changed = super::ingest_wsjtx_logged_adif_datagram(&engine, &revision, None, true)
+            .await
+            .expect("refresh");
+        let updated = changed.affected_qsos.first().expect("changed contact");
+        assert_eq!(updated.notes.as_deref(), Some(notes.as_str()));
+        assert_eq!(updated.comment.as_deref(), Some("second"));
+        let replay = super::ingest_wsjtx_logged_adif_datagram(&engine, &revision, None, true)
+            .await
+            .expect("replay");
+        assert_eq!(replay.records_skipped, 1);
+        let conflict = super::ingest_wsjtx_logged_adif_datagram(
+            &engine,
+            &packet("W2OTHER", "invalid"),
+            None,
+            true,
+        )
+        .await
+        .expect("collision");
+        assert!(conflict
+            .warnings
+            .iter()
+            .any(|w| w.contains("identity conflict")));
+        assert_eq!(
+            engine
+                .list_qsos(&QsoListQuery::default())
+                .await
+                .expect("list"),
+            changed.affected_qsos
+        );
+    }
+
+    #[tokio::test]
     async fn ingest_wsjtx_udp_datagram_refreshes_changed_duplicate_but_skips_exact_replay() {
         let storage = Arc::new(TestStorage::new());
         let engine = LogbookEngine::new(storage.clone());

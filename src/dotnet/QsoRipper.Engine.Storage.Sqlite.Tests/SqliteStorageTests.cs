@@ -1,3 +1,4 @@
+using Google.Protobuf;
 using Google.Protobuf.WellKnownTypes;
 using Microsoft.Data.Sqlite;
 using QsoRipper.Domain;
@@ -1164,6 +1165,17 @@ public sealed class SqliteStorageTests : IDisposable
                     );
                     """;
                 cmd.ExecuteNonQuery();
+                // Older logbooks could contain repeated producer keys.
+                foreach (var id in new[] { "first", "second" })
+                {
+                    var legacy = MakeQso(id, "W1AW", Band._20M, Mode.Ft8, "2026-04-01T00:00:00Z");
+                    legacy.ExtraFields["APP_POTACAT_UUID"] = "FB443E8E-F4F5-472E-8CCD-0EBBE404AC09";
+                    using var insert = raw.CreateCommand();
+                    insert.CommandText = "INSERT INTO qsos (local_id, station_callsign, worked_callsign, band, mode, sync_status, record) VALUES ($id, 'K7RND', 'W1AW', 0, 0, 0, $record)";
+                    insert.Parameters.AddWithValue("$id", id);
+                    insert.Parameters.AddWithValue("$record", legacy.ToByteArray());
+                    insert.ExecuteNonQuery();
+                }
             }
             SqliteConnection.ClearAllPools();
 
@@ -1171,6 +1183,13 @@ public sealed class SqliteStorageTests : IDisposable
             // columns, ALTER TABLE them in, then create the soft-delete index.
             using (var storage = new SqliteStorageBuilder().Path(path).Build())
             {
+                var first = await storage.Logbook.GetQsoAsync("first");
+                Assert.NotNull(first);
+                var key = QsoImportKey.External(first);
+                Assert.NotNull(key);
+                Assert.Equal(2, (await storage.Logbook.FindImportKeyAsync(key.Value)).Count);
+                Assert.True(await storage.Logbook.DeleteQsoAsync("second"));
+                Assert.Equal(first, Assert.Single(await storage.Logbook.FindImportKeyAsync(key.Value)));
                 // Soft-deleting must work end-to-end against the migrated DB.
                 var qso = MakeQso("legacy-1", "W1AW", Band._20M, Mode.Ft8, "2026-04-01T00:00:00Z");
                 qso.StationCallsign = "K7RND";

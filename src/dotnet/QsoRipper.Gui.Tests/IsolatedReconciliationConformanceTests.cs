@@ -51,7 +51,8 @@ public sealed class IsolatedReconciliationConformanceTests
             var lotw = await Create(client, "K6SYNC");
             var seedCombined = await Create(client, "K7SYNC");
             var portable = await ImportPortable(client);
-            var state = new FixtureState(identity, qrz.LocalId, retry.LocalId, lotw.LocalId, seedCombined.LocalId, portable.LocalId,
+            var external = await SeedExternalContact(client);
+            var state = new FixtureState(identity, qrz.LocalId, retry.LocalId, lotw.LocalId, seedCombined.LocalId, portable.LocalId, external.LocalId,
                 seedQrzRequest.OperationId, seedRetryRequest.OperationId, Guid.NewGuid().ToString("D"),
                 Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D"),
                 Convert.ToBase64String(seedQrzRequest.ToByteArray()), Convert.ToBase64String(seedRetryRequest.ToByteArray()));
@@ -71,6 +72,7 @@ public sealed class IsolatedReconciliationConformanceTests
         var saved = JsonSerializer.Deserialize<FixtureState>(await File.ReadAllTextAsync(statePath));
         Assert.NotNull(saved);
         Assert.Equal(identity, saved.Identity);
+        await CheckExternalReplay(client, saved.ExternalId);
         var qrzRequest = LogQsoOnceRequest.Parser.ParseFrom(Convert.FromBase64String(saved.QrzRequest));
         var retryRequest = LogQsoOnceRequest.Parser.ParseFrom(Convert.FromBase64String(saved.RetryRequest));
         Assert.Equal(LogQsoOnceSyncState.Unknown, (await client.LogQsoOnceAsync(qrzRequest)).QrzSyncState);
@@ -263,6 +265,59 @@ public sealed class IsolatedReconciliationConformanceTests
         return (await Get(client, response.LocalId), request);
     }
 
+    private const string ProducerId = "CB33B460-2F07-47F1-9C6E-68E28543E0E1";
+
+    private static async Task<ImportAdifResponse> Resend(LogbookService.LogbookServiceClient client,
+        string call, string comment, bool producerId = true)
+    {
+        var producer = producerId ? $"<APP_POTACAT_UUID:36>{ProducerId}" : "";
+        var adif = $"<CALL:{call.Length}>{call}<QSO_DATE:8>20261201<TIME_ON:6>142301<BAND:3>20M<FREQ:9>14.025123<MODE:2>CW{producer}<COMMENT:{comment.Length}>{comment}<EOR>";
+        using var import = client.ImportAdif();
+        await import.RequestStream.WriteAsync(new ImportAdifRequest { Refresh = true, Chunk = new AdifChunk { Data = ByteString.CopyFromUtf8(adif) } });
+        await import.RequestStream.CompleteAsync();
+        return await import.ResponseAsync;
+    }
+
+    private static async Task<QsoRecord> SeedExternalContact(LogbookService.LogbookServiceClient client)
+    {
+        Assert.Equal(1u, (await Resend(client, "W1POTA", "initial")).RecordsImported);
+        using var list = client.ListQsos(new ListQsosRequest { CallsignFilter = "W1POTA" });
+        var matches = new List<QsoRecord>();
+        await foreach (var item in list.ResponseStream.ReadAllAsync())
+        {
+            matches.Add(item.Qso);
+        }
+        var qso = Assert.Single(matches);
+        Assert.Equal(ProducerId, qso.ExtraFields["APP_POTACAT_UUID"]);
+        qso.Notes = "operator text";
+        await client.UpdateQsoAsync(new UpdateQsoRequest { Qso = qso });
+        return qso;
+    }
+
+    private static async Task CheckExternalReplay(LogbookService.LogbookServiceClient client, string id)
+    {
+        var original = await Get(client, id);
+        Assert.Equal(1u, (await Resend(client, "W1POTA", "initial")).RecordsSkipped);
+        Assert.Equal(original, await Get(client, id));
+        Assert.Equal(1u, (await Resend(client, "W1POTA", "changed")).RecordsUpdated);
+        var changed = await Get(client, id);
+        Assert.Equal("operator text", changed.Notes);
+        Assert.Equal("changed", changed.Comment);
+        var collision = await Resend(client, "W2OTHER", "invalid");
+        Assert.Equal(1u, collision.RecordsSkipped);
+        Assert.Contains(collision.Warnings, w => w.Contains("identity conflict", StringComparison.Ordinal));
+        Assert.Equal(changed, await Get(client, id));
+
+        changed.WorkedCallsign = "W1POT";
+        await client.UpdateQsoAsync(new UpdateQsoRequest { Qso = changed });
+        // Only the original fingerprint can find a locally corrected QSO without a producer key.
+        Assert.Equal(1u, (await Resend(client, "W1POTA", "stale", producerId: false)).RecordsSkipped);
+        Assert.Equal("W1POT", (await Get(client, id)).WorkedCallsign);
+        await client.DeleteQsoAsync(new DeleteQsoRequest { LocalId = id });
+        Assert.Equal(1u, (await Resend(client, "W1POTA", "stale")).RecordsSkipped);
+        Assert.NotNull((await Get(client, id)).DeletedAt);
+    }
+
     private static async Task<QsoRecord> ImportPortable(LogbookService.LogbookServiceClient client)
     {
         using var import = client.ImportAdif();
@@ -313,5 +368,5 @@ public sealed class IsolatedReconciliationConformanceTests
         return !Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal);
     }
 
-    private sealed record FixtureState(string Identity, string QrzId, string RetryId, string LotwId, string CombinedId, string PortableId, string QrzRevision, string RetryRevision, string LotwRevision, string CombinedQrzRevision, string CombinedLotwRevision, string QrzRequest, string RetryRequest);
+    private sealed record FixtureState(string Identity, string QrzId, string RetryId, string LotwId, string CombinedId, string PortableId, string ExternalId, string QrzRevision, string RetryRevision, string LotwRevision, string CombinedQrzRevision, string CombinedLotwRevision, string QrzRequest, string RetryRequest);
 }

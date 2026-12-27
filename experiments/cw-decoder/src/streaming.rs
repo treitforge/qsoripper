@@ -164,20 +164,11 @@ const PRIME_INTERVALS: usize = 8;
 /// EMA smoothing factor for post-bootstrap dit-length updates.
 const DIT_EMA_ALPHA: f32 = 0.15;
 /// Number of recent raw `current_wpm()` samples used to compute the
-/// median that drives `current_wpm_smoothed()`. A small odd window
+/// median that drives `smooth_wpm()`. A small odd window
 /// rejects single degenerate calibration windows without lagging real
 /// keying-speed changes.
 const WPM_SMOOTH_WINDOW: usize = 7;
-/// Maximum fractional change in emitted WPM per `WpmUpdate`. Caps
-/// sustained drift driven by `dot_len` calibration degrading under a
-/// weakening signal. Real operators cannot physically alter keying
-/// speed faster than this between adjacent character emits; anything
-/// larger is the calibration tracking the noise instead of the
-/// operator. With ~3 emits/sec at 18 WPM, 3% per emit lets a genuine
-/// 5 WPM change converge in ~3 s while a 40% calibration crash gets
-/// stretched across ~17 emits — long enough for the pitch-quality
-/// watchdog to drop the lock before the displayed WPM collapses.
-/// See QsoRipper issue #326.
+/// Limit drift between pitch checks without imposing a minimum speed (#326).
 const WPM_MAX_REL_DELTA_PER_EMIT: f32 = 0.03;
 /// Hard sanity gate on ON-interval duration in dot units. Anything
 /// shorter than `MIN_ON_DOT_FRAC` cannot be a real dit; anything longer
@@ -1363,17 +1354,9 @@ struct Decoder {
     chars_emitted: u64,
     garbled_emitted: u64,
 
-    /// Recent raw `current_wpm()` observations, newest at the back.
-    /// Capped at `WPM_SMOOTH_WINDOW`. Drives `current_wpm_smoothed()`,
-    /// which is what the streaming layer emits in `WpmUpdate` events
-    /// so a single bad calibration window can't yank the displayed
-    /// speed (issue #326).
+    /// Keep the speed history with the decoder so a new lock starts fresh.
     wpm_history: VecDeque<f32>,
-    /// Last value returned by `current_wpm_smoothed()`. Used to
-    /// rate-limit emitted WPM so a sustained calibration drift
-    /// (signal degrading over several seconds) cannot pull the
-    /// displayed speed in half before the pitch-quality watchdog
-    /// notices and drops the lock.
+    /// The last reported speed sets the rate limit for the next update.
     last_smoothed_wpm: Option<f32>,
 }
 
@@ -1529,31 +1512,9 @@ impl Decoder {
         Some(1200.0 / dot_ms)
     }
 
-    /// Outlier-resistant, rate-limited WPM emitted in
-    /// `StreamEvent::WpmUpdate`.
-    ///
-    /// Two-stage filter on top of the raw `current_wpm()`:
-    ///
-    /// 1. **Median over `WPM_SMOOTH_WINDOW` raw samples.** Rejects
-    ///    single degenerate calibration windows (one mis-classified
-    ///    character producing a wild dot-length estimate). This alone
-    ///    is not enough — a sustained signal degradation produces a
-    ///    monotonically drifting raw stream whose median tracks right
-    ///    along with it.
-    /// 2. **Rate cap of `WPM_MAX_REL_DELTA_PER_EMIT`** vs the previous
-    ///    smoothed value. Real operators cannot physically alter
-    ///    keying speed faster than this between adjacent character
-    ///    emits, so anything larger is the dit-cluster calibration
-    ///    chasing noise. Genuine WPM changes converge in ~1 s; a
-    ///    crashing calibration gets stretched out far enough that the
-    ///    pitch-quality watchdog drops the lock first (which clears
-    ///    the smoother by reconstructing the inner `Decoder`).
-    ///
-    /// Returns `None` only while no `dot_len` estimate exists. Pure
-    /// callers that want the raw instantaneous value (final-summary
-    /// output, end-of-run JSON) keep using [`Self::current_wpm`].
-    fn current_wpm_smoothed(&mut self) -> Option<f32> {
-        let raw = self.current_wpm()?;
+    /// The median rejects isolated outliers. The rate limit slows a sustained
+    /// drift between pitch checks. Only confirmed samples enter this history.
+    fn smooth_wpm(&mut self, raw: f32) -> f32 {
         if self.wpm_history.len() == WPM_SMOOTH_WINDOW {
             self.wpm_history.pop_front();
         }
@@ -1571,7 +1532,7 @@ impl Decoder {
             _ => median,
         };
         self.last_smoothed_wpm = Some(rate_limited);
-        Some(rate_limited)
+        rate_limited
     }
 
     fn classify_letter(&mut self, pitch_hz: Option<f32>) -> Option<StreamEvent> {
@@ -1657,13 +1618,11 @@ impl Decoder {
             } else {
                 self.current_letter.push('-');
             }
-            // WPM is a "decoder is alive" indicator. Always emit when we have
-            // a tempo estimate, so the operator can see the decoder is still
-            // tracking even when the rhythm gate is briefly closed. We emit
-            // the median-smoothed value (issue #326) so a single degenerate
-            // calibration window can't yank the displayed speed in half.
-            if let Some(w) = self.current_wpm_smoothed() {
-                events.push(StreamEvent::WpmUpdate { wpm: w });
+            // A pitch lock can survive noise that no longer has a Morse rhythm.
+            if self.rhythm.is_open() {
+                if let Some(wpm) = self.current_wpm() {
+                    events.push(StreamEvent::WpmUpdate { wpm });
+                }
             }
         } else if len_norm > LETTER_SPACE_BOUNDARY {
             // Letter / word boundary. The original logic emitted whenever the
@@ -1798,9 +1757,6 @@ impl Decoder {
                 && self.dah_len.is_some()
                 && self.bootstrap.len() >= PRIME_INTERVALS;
             if have_contrast {
-                if let Some(w) = self.current_wpm_smoothed() {
-                    events.push(StreamEvent::WpmUpdate { wpm: w });
-                }
                 let buffered = std::mem::take(&mut self.bootstrap);
                 self.primed = true;
                 for b in buffered {
@@ -1977,7 +1933,7 @@ pub struct StreamingDecoder {
     /// initial `Confidence::Hunting` event lazily (we can't push to
     /// `events` from `new()`).
     confidence_emitted: bool,
-    /// While we're in `Probation`, decoded character/word/wpm events
+    /// While we're in `Probation`, decoded character and word events
     /// are held here instead of being passed straight to the
     /// caller. If the lock survives probation (transitions to
     /// `Locked`) we flush them in order so genuine CW that started
@@ -2609,24 +2565,31 @@ impl StreamingDecoder {
     /// window survives. On a probation drop, the held buffer is
     /// discarded (those chars came from a bogus lock).
     fn filter_for_confidence(&mut self, events: Vec<StreamEvent>) -> Vec<StreamEvent> {
-        match self.confidence {
-            ConfidenceState::Locked => events,
-            ConfidenceState::Hunting => events
-                .into_iter()
-                .filter(|ev| !is_decoded_char_event(ev))
-                .collect(),
-            ConfidenceState::Probation => {
-                let mut out = Vec::with_capacity(events.len());
-                for ev in events {
-                    if is_decoded_char_event(&ev) {
-                        self.held_events.push(ev);
-                    } else {
-                        out.push(ev);
+        // Wait for the watchdog to check this audio before updating the median.
+        // Two failed checks can leave the pitch locked while the speed is unreliable.
+        let reliable =
+            self.confidence == ConfidenceState::Locked && self.quality_failed_consecutive == 0;
+        events
+            .into_iter()
+            .filter_map(|mut event| {
+                if let StreamEvent::WpmUpdate { wpm } = &mut event {
+                    if !reliable {
+                        return None;
+                    }
+                    *wpm = self.decoder.smooth_wpm(*wpm);
+                } else if is_decoded_char_event(&event) {
+                    match self.confidence {
+                        ConfidenceState::Hunting => return None,
+                        ConfidenceState::Probation => {
+                            self.held_events.push(event);
+                            return None;
+                        }
+                        ConfidenceState::Locked => {}
                     }
                 }
-                out
-            }
-        }
+                Some(event)
+            })
+            .collect()
     }
 
     /// Push a `Confidence` event only if the state actually changed.
@@ -2639,6 +2602,8 @@ impl StreamingDecoder {
             events.push(StreamEvent::Confidence { state: next });
             match next {
                 ConfidenceState::Locked => {
+                    // This batch can contain estimates from before the confirmation.
+                    events.retain(|event| !matches!(event, StreamEvent::WpmUpdate { .. }));
                     if !self.held_events.is_empty() {
                         events.append(&mut self.held_events);
                     }
@@ -3027,10 +2992,7 @@ impl StreamingDecoder {
 fn is_decoded_char_event(ev: &StreamEvent) -> bool {
     matches!(
         ev,
-        StreamEvent::Char { .. }
-            | StreamEvent::Garbled { .. }
-            | StreamEvent::Word
-            | StreamEvent::WpmUpdate { .. }
+        StreamEvent::Char { .. } | StreamEvent::Garbled { .. } | StreamEvent::Word
     )
 }
 
@@ -3265,6 +3227,79 @@ mod lock_behavior_tests {
                 ((s >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0 * amp
             })
             .collect()
+    }
+
+    #[test]
+    fn clean_keying_reports_speed_only_after_lock() {
+        for (expected, forced) in [(8.0, false), (20.0, false), (30.0, false), (13.0, true)] {
+            let mut decoder = StreamingDecoder::new(TARGET_RATE).unwrap();
+            if forced {
+                decoder.set_config(DecoderConfig {
+                    force_pitch_hz: Some(700.0),
+                    ..Default::default()
+                });
+            }
+            let audio = synth_paris(TARGET_RATE, 700.0, expected, 20.0);
+            let mut state = ConfidenceState::Hunting;
+            let mut last = None;
+            for frame in audio.chunks((TARGET_RATE / 10) as usize) {
+                for event in decoder.feed(frame).unwrap() {
+                    match event {
+                        StreamEvent::Confidence { state: next } => state = next,
+                        StreamEvent::WpmUpdate { wpm } => {
+                            assert_eq!(state, ConfidenceState::Locked);
+                            last = Some(wpm);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                last.is_some_and(|wpm| (wpm - expected).abs() < expected * 0.1),
+                "expected {expected} WPM, got {last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn weak_pitch_pauses_speed_until_clean_keying_returns() {
+        let sr = TARGET_RATE;
+        let chunk = (sr / 10) as usize;
+        let mut decoder = StreamingDecoder::new(sr).expect("decoder");
+        let clean = synth_paris(sr, 700.0, 13.0, 20.0);
+        let mut weak = synth_paris(sr, 700.0, 13.0, 9.0);
+        let noise = lcg_noise(weak.len(), 0.15, 0x12345);
+        for (sample, noise) in weak.iter_mut().zip(noise) {
+            *sample = *sample * 0.03 + noise;
+        }
+        let mut healthy = Vec::new();
+        let mut failed_checks = 0;
+        let mut suspect = Vec::new();
+        for (audio, is_clean) in [(&clean, true), (&weak, false), (&clean, true)] {
+            healthy.clear();
+            for frame in audio.chunks(chunk) {
+                let events = decoder.feed(frame).expect("feed");
+                failed_checks = failed_checks.max(decoder.quality_failed_consecutive);
+                for event in events {
+                    if let StreamEvent::WpmUpdate { wpm } = event {
+                        if decoder.quality_failed_consecutive > 0 {
+                            suspect.push(wpm);
+                        } else {
+                            healthy.push(wpm);
+                        }
+                    }
+                }
+            }
+            if is_clean {
+                let last = healthy.last().expect("missing clean speed");
+                assert!((last - 13.0).abs() < 1.0, "unexpected clean speed {last}");
+            }
+        }
+        assert!(failed_checks > 0, "the weak signal must trip the watchdog");
+        assert!(
+            suspect.is_empty(),
+            "speed during a quality failure: {suspect:?}"
+        );
     }
 
     fn run_decoder(audio: &[f32], sample_rate: u32) -> (bool, bool, usize) {
@@ -4002,17 +4037,53 @@ mod min_pulse_filter_tests {
 mod wpm_smoothing_tests {
     use super::*;
 
-    /// Force a sequence of raw `current_wpm()` observations through
-    /// the inner `Decoder` and confirm that `current_wpm_smoothed()`
-    /// returns the median of the last `WPM_SMOOTH_WINDOW` samples.
-    /// This is the regression guard for QsoRipper issue #326: a
-    /// degraded calibration window can briefly halve the raw value;
-    /// smoothing must hold the displayed WPM steady.
-    fn force_dot_for_wpm(decoder: &mut Decoder, target_wpm: f32) {
-        // current_wpm = 1200 / dot_ms = 1200 / ((dot/power_rate) * 1000)
-        // => dot = (1200 / target_wpm / 1000) * power_rate
-        let dot_ms = 1200.0 / target_wpm;
-        decoder.dot_len = Some((dot_ms / 1000.0) * decoder.power_rate);
+    // The speed sequence from issue #326, at 35 to 41 seconds.
+    const FALLING_SPEEDS: [f32; 14] = [
+        11.33, 11.22, 11.03, 10.81, 9.81, 8.87, 8.08, 7.54, 7.15, 6.97, 6.75, 6.75, 6.75, 6.75,
+    ];
+
+    #[test]
+    fn failed_checks_exclude_falling_speeds_from_output_and_history() {
+        let mut stream = StreamingDecoder::new(TARGET_RATE).unwrap();
+        stream.confidence = ConfidenceState::Locked;
+        let healthy = || StreamEvent::WpmUpdate { wpm: 13.0 };
+        stream.filter_for_confidence(vec![healthy(); WPM_SMOOTH_WINDOW]);
+        for failures in 1..QUALITY_DROP_CONSECUTIVE {
+            stream.quality_failed_consecutive = failures;
+            for wpm in FALLING_SPEEDS {
+                let events = stream
+                    .filter_for_confidence(vec![StreamEvent::WpmUpdate { wpm }, StreamEvent::Word]);
+                assert!(matches!(events.as_slice(), [StreamEvent::Word]));
+            }
+        }
+        stream.quality_failed_consecutive = 0;
+        let events = stream.filter_for_confidence(vec![healthy()]);
+        assert!(
+            matches!(events.as_slice(), [StreamEvent::WpmUpdate { wpm }] if (*wpm - 13.0).abs() < 0.01)
+        );
+    }
+
+    #[test]
+    fn unconfirmed_speed_is_never_replayed_with_held_text() {
+        let mut stream = StreamingDecoder::new(TARGET_RATE).unwrap();
+        let batch = || vec![StreamEvent::WpmUpdate { wpm: 6.75 }, StreamEvent::Word];
+        assert!(stream.filter_for_confidence(batch()).is_empty());
+        stream.set_confidence(ConfidenceState::Probation, &mut Vec::new());
+        assert!(stream.filter_for_confidence(batch()).is_empty());
+        assert!(matches!(stream.flush().as_slice(), [StreamEvent::Word]));
+        assert!(stream.filter_for_confidence(batch()).is_empty());
+        let mut events = vec![StreamEvent::WpmUpdate { wpm: 6.75 }];
+        stream.set_confidence(ConfidenceState::Locked, &mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                StreamEvent::Confidence {
+                    state: ConfidenceState::Locked
+                },
+                StreamEvent::Word
+            ]
+        ));
+        assert!(stream.decoder.wpm_history.is_empty());
     }
 
     #[test]
@@ -4021,8 +4092,7 @@ mod wpm_smoothing_tests {
 
         // Steady-state run at 18 WPM long enough to fill the window.
         for _ in 0..WPM_SMOOTH_WINDOW {
-            force_dot_for_wpm(&mut decoder, 18.0);
-            let w = decoder.current_wpm_smoothed().expect("wpm");
+            let w = decoder.smooth_wpm(18.0);
             assert!(
                 (w - 18.0).abs() < 0.5,
                 "steady-state should report ~18 WPM, got {w}"
@@ -4030,8 +4100,7 @@ mod wpm_smoothing_tests {
         }
 
         // One degenerate calibration window halves the raw WPM.
-        force_dot_for_wpm(&mut decoder, 6.0);
-        let w_after_outlier = decoder.current_wpm_smoothed().expect("wpm");
+        let w_after_outlier = decoder.smooth_wpm(6.0);
         assert!(
             w_after_outlier > 14.0,
             "single-outlier observation must not pull the emitted WPM \
@@ -4039,32 +4108,21 @@ mod wpm_smoothing_tests {
         );
     }
 
-    /// Regression for QsoRipper #326: a sustained calibration drift
-    /// (real captured failure: 11.3 WPM -> 6.75 WPM over ~6 s) must be
-    /// rate-limited so the displayed value cannot collapse before the
-    /// pitch watchdog has a chance to drop the lock.
+    /// Check the rate limit independently of the pitch watchdog.
     #[test]
     fn smoothed_wpm_rate_caps_a_sustained_calibration_crash() {
         let mut decoder = Decoder::new(400.0);
 
         // Establish a stable 13 WPM lock.
         for _ in 0..WPM_SMOOTH_WINDOW * 2 {
-            force_dot_for_wpm(&mut decoder, 13.0);
-            let _ = decoder.current_wpm_smoothed();
+            decoder.smooth_wpm(13.0);
         }
-        let baseline = decoder.current_wpm_smoothed().expect("wpm");
+        let baseline = decoder.smooth_wpm(13.0);
         assert!((baseline - 13.0).abs() < 0.5, "baseline {baseline} != 13");
 
-        // Simulate the captured #326 trajectory: monotonic decay from
-        // 11.3 down to 6.75 over 14 raw observations (matches the
-        // session-events.ndjson timeline at t=35..41).
-        let trajectory = [
-            11.33, 11.22, 11.03, 10.81, 9.81, 8.87, 8.08, 7.54, 7.15, 6.97, 6.75, 6.75, 6.75, 6.75,
-        ];
         let mut last_emitted = baseline;
-        for &raw_wpm in &trajectory {
-            force_dot_for_wpm(&mut decoder, raw_wpm);
-            let emitted = decoder.current_wpm_smoothed().expect("wpm");
+        for raw_wpm in FALLING_SPEEDS {
+            let emitted = decoder.smooth_wpm(raw_wpm);
             let drop_frac = (last_emitted - emitted) / last_emitted;
             assert!(
                 drop_frac <= WPM_MAX_REL_DELTA_PER_EMIT + 1e-3,
@@ -4095,14 +4153,12 @@ mod wpm_smoothing_tests {
         // 40 emits is comfortably enough.
         let mut decoder = Decoder::new(400.0);
         for _ in 0..WPM_SMOOTH_WINDOW {
-            force_dot_for_wpm(&mut decoder, 18.0);
-            let _ = decoder.current_wpm_smoothed();
+            decoder.smooth_wpm(18.0);
         }
         for _ in 0..40 {
-            force_dot_for_wpm(&mut decoder, 28.0);
-            let _ = decoder.current_wpm_smoothed();
+            decoder.smooth_wpm(28.0);
         }
-        let w = decoder.current_wpm_smoothed().expect("wpm");
+        let w = decoder.smooth_wpm(28.0);
         assert!(
             (w - 28.0).abs() < 0.5,
             "sustained speed change should converge under the rate cap, got {w}"
@@ -4110,8 +4166,8 @@ mod wpm_smoothing_tests {
     }
 
     #[test]
-    fn smoothed_wpm_returns_none_before_any_dot_estimate() {
-        let mut decoder = Decoder::new(400.0);
-        assert!(decoder.current_wpm_smoothed().is_none());
+    fn wpm_returns_none_before_any_dot_estimate() {
+        let decoder = Decoder::new(400.0);
+        assert!(decoder.current_wpm().is_none());
     }
 }

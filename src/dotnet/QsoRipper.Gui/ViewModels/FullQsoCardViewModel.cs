@@ -719,17 +719,14 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             StatusText = "QSO validation failed. Correct the draft and save again.";
             return;
         }
-        if (response.QsoState != LogQsoOnceQsoState.Active)
-        {
-            _createFinished = true;
-            StatusText = response.QsoState == LogQsoOnceQsoState.Deleted
-                ? "This QSO was logged and is now deleted."
-                : "This QSO was logged and is now purged.";
-            return;
-        }
-
         var notice = PendingQsoOperations.SyncNotice(response);
-        var logged = $"Logged {displayedSubmission.WorkedCallsign}.";
+        var callsign = displayedSubmission.WorkedCallsign;
+        var logged = response.QsoState switch
+        {
+            LogQsoOnceQsoState.Deleted => $"{callsign} was logged and is now deleted.",
+            LogQsoOnceQsoState.Purged => $"{callsign} was logged and is now purged.",
+            _ => $"Logged {callsign}.",
+        };
         if (_logger is not null && _loggerDraft.HasValue)
         {
             _logger.LogStatusText = logged + notice;
@@ -740,6 +737,12 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         {
             StatusText = $"{logged} Save this card to log a new QSO.{notice}";
             Saved?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+        if (response.QsoState != LogQsoOnceQsoState.Active)
+        {
+            _createFinished = true;
+            StatusText = logged;
             return;
         }
 

@@ -516,6 +516,47 @@ public sealed class FullQsoCardViewModelTests
     [Theory]
     [InlineData(LogQsoOnceQsoState.Deleted)]
     [InlineData(LogQsoOnceQsoState.Purged)]
+    public async Task InactiveReplayDoesNotBlockTheNextContact(LogQsoOnceQsoState state)
+    {
+        var engine = new RecordingEngineClient { PendingLog = new TaskCompletionSource<LogQsoOnceResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        using var card = FullQsoCardViewModel.ForNew(engine, logger);
+        var pending = card.SaveCommand.ExecuteAsync(null);
+        var first = engine.LastLogRequest!;
+        card.WorkedCallsign = "K2NEXT";
+        card.Comment = "next contact";
+        engine.PendingLog.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.DeadlineExceeded, "timeout")));
+        await pending;
+        engine.PendingLog = null;
+        engine.LogResponseOverride = new LogQsoOnceResponse
+        {
+            LocalId = FirstLoggedId,
+            Disposition = LogQsoOnceDisposition.Replayed,
+            QsoState = state,
+            QrzSyncState = LogQsoOnceSyncState.NotRequested,
+            LotwSyncState = LogQsoOnceSyncState.NotRequested,
+        };
+        await card.RetryPendingCreateCommand.ExecuteAsync(null);
+        Assert.Equal(first, engine.LastLogRequest);
+        Assert.False(card.IsEditingExisting);
+        Assert.Equal("K2NEXT", card.WorkedCallsign);
+        Assert.Equal("next contact", card.Comment);
+        var status = card.StatusText;
+
+        engine.LogResponseOverride = null;
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal(3, engine.LogCalls);
+        Assert.NotEqual(first.OperationId, engine.LastLogRequest!.OperationId);
+        Assert.Equal("K2NEXT", engine.LastLogRequest.Qso.WorkedCallsign);
+        Assert.Null(engine.LastUpdatedQso);
+        Assert.Contains("K1FIRST", status, StringComparison.Ordinal);
+        Assert.Contains("new QSO", status, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(LogQsoOnceQsoState.Deleted)]
+    [InlineData(LogQsoOnceQsoState.Purged)]
     public async Task NonActiveCreateCannotBeSubmittedAgain(LogQsoOnceQsoState state)
     {
         var engine = new RecordingEngineClient { CreateState = state };

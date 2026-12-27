@@ -40,6 +40,12 @@ Use Retry pending QSO in the GUI or File > Pending QSOs in Win32.
 The retry uses the original request.
 When the engine confirms the save, the form keeps later input.
 
+In the TUI, press F9 to retry a save with an unknown result.
+After confirmation, press F10 to log a different callsign as a new QSO.
+To correct the saved QSO, press F3.
+Select the QSO.
+Press Enter to open it for editing.
+
 ### Frequency entry
 
 All three surfaces accept decimal MHz and radio-style frequency values.

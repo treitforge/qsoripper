@@ -52,7 +52,11 @@ public sealed class LotwSyncEngineTests
         var locks = new QsoUploadLocks();
         var first = CreateQso("local-1", "KC7AVA", "N7XAK", ParseUtc("2026-08-08T02:50:00Z"));
         var second = CreateQso("local-2", "KC7AVA", "W1AW", ParseUtc("2026-08-08T02:51:00Z"));
-        while (ReferenceEquals(locks.Get(first.LocalId), locks.Get(second.LocalId)))
+        // Independent uploads need different process locks and different storage guards.
+        var logbook = await storage.Logbook.GetLogbookIdentityAsync();
+        var firstGuard = UploadGuardStripe.Get(logbook, CreateSyncProvider.Lotw, first.LocalId);
+        while (ReferenceEquals(locks.Get(first.LocalId), locks.Get(second.LocalId))
+            || UploadGuardStripe.Get(logbook, CreateSyncProvider.Lotw, second.LocalId) == firstGuard)
         {
             second.LocalId += "x";
         }
@@ -73,6 +77,25 @@ public sealed class LotwSyncEngineTests
             api.Release.TrySetResult();
             await bulk.WaitAsync(TimeSpan.FromSeconds(10));
         }
+    }
+
+    [Fact]
+    public async Task SingleUploadRequiresTheStorageGuardAndCanRetryAfterRelease()
+    {
+        var storage = new MemoryStorage();
+        var qso = CreateQso("local-1", "KC7AVA", "N7XAK", ParseUtc("2026-08-08T02:50:00Z"));
+        await storage.Logbook.InsertQsoAsync(qso);
+        var api = new FakeLotwApi(new LotwReport([], null));
+        var engine = new LotwSyncEngine(api, storage.Logbook);
+        using (var guard = await storage.Logbook.TryAcquireUploadGuardAsync(qso.LocalId, CreateSyncProvider.Lotw))
+        {
+            Assert.NotNull(guard);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleAsync(qso, CancellationToken.None));
+            Assert.Equal(0, api.UploadCount);
+            Assert.Empty(await storage.Logbook.ListUploadClaimsAsync());
+        }
+        await engine.UploadSingleAsync(qso, CancellationToken.None);
+        Assert.Equal(1, api.UploadCount);
     }
 
     [Theory]

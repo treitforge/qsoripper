@@ -6536,14 +6536,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
 
     case WM_SYSKEYDOWN:
-        /* VK_MENU (Alt key itself), Space, F4, F, H must reach DefWindowProc
-           so the menu bar, Alt+F4 close, and system menu work correctly.
-           Kill the timer first so the 100ms tick and any pending lookup
-           subprocess cannot block DefWindowProc's modal menu loop.
-           NOTE: break exits to return 0 — must use explicit DefWindowProcW. */
+        /* Let Windows handle menu keys and Alt+F4. Field shortcuts also start with Alt. */
         if (wParam == VK_MENU || wParam == VK_SPACE || wParam == VK_F4 ||
             wParam == 'F'     || wParam == 'H') {
-            KillTimer(hwnd, TIMER_ID);
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
         /* Handle our custom Alt+key field-navigation shortcuts */
@@ -6562,8 +6557,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         /* Suppress the error beep when an Alt+key has no matching menu item */
         return MAKELRESULT(0, MNC_CLOSE);
 
+    case WM_ENTERMENULOOP:
+        /* Only a real menu loop has a matching exit to resume rig and lookup work. */
+        KillTimer(hwnd, TIMER_ID);
+        break;
+
     case WM_EXITMENULOOP:
-        /* Restart the timer that was suspended in WM_SYSKEYDOWN */
         SetTimer(hwnd, TIMER_ID, TIMER_MS, NULL);
         break;
 
@@ -7103,6 +7102,13 @@ static void ShutdownBackend(void)
 /* ── Entry point ───────────────────────────────────────────────────────── */
 
 #ifdef QSORIPPER_WIN32_TESTING
+int qsr_test_timer_after_message(HWND hwnd, UINT message, WPARAM key, int start_timer)
+{
+    if (start_timer && !SetTimer(hwnd, TIMER_ID, TIMER_MS, NULL)) return -1;
+    WndProc(hwnd, message, key, 0);
+    return KillTimer(hwnd, TIMER_ID) ? 1 : 0;
+}
+
 void qsr_test_cli_set_sample(void)
 {
     InitState();

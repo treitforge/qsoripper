@@ -52,6 +52,7 @@ enum Field {
 int qsr_test_ui_text_to_wide(const char *text, wchar_t *wbuf, int wbuf_len);
 UINT qsr_test_ui_text_codepage(void);
 void qsr_test_reset_state(void);
+int qsr_test_timer_after_message(HWND hwnd, UINT message, WPARAM key, int start_timer);
 void qsr_test_set_backend_ffi(struct QsrClient *client, fn_qsr_log_qso log_qso_fn, fn_qsr_update_qso update_qso_fn);
 void qsr_test_set_pending_count(int count);
 void qsr_test_set_safe_log_result(int result);
@@ -319,6 +320,20 @@ static int test_rig_poll_tracks_frequency_and_preserves_manual_report(void)
     qsr_test_apply_rig_result(1, "14.225.123", "14.225123", "20M", "SSB");
     if (strcmp(qsr_test_get_freq_field(), "14.225.123") != 0) return fail("rig did not replace manual frequency while tracking");
     if (strcmp(qsr_test_get_rst_sent(), "4") != 0) return fail("rig replaced manual report");
+    return 0;
+}
+
+static int test_alt_shortcuts_keep_polling_until_menu_entry(void)
+{
+    HWND hwnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    if (!hwnd) return fail("could not create the test message window");
+    int alt = qsr_test_timer_after_message(hwnd, WM_SYSKEYDOWN, VK_MENU, 1);
+    int menu = qsr_test_timer_after_message(hwnd, WM_ENTERMENULOOP, 0, 1);
+    int resumed = qsr_test_timer_after_message(hwnd, WM_EXITMENULOOP, 0, 0);
+    DestroyWindow(hwnd);
+    if (alt != 1) return fail("Alt stopped the rig and lookup timer without a menu");
+    if (menu != 0) return fail("the timer ran inside the menu loop");
+    if (resumed != 1) return fail("closing the menu did not restart the timer");
     return 0;
 }
 
@@ -1765,6 +1780,7 @@ int main(void)
     if (test_issue_262_utf8_conversion() != 0) failures++;
     if (test_issue_199_rig_tuning_updates_freq_field() != 0) failures++;
     if (test_rig_poll_tracks_frequency_and_preserves_manual_report() != 0) failures++;
+    if (test_alt_shortcuts_keep_polling_until_menu_entry() != 0) failures++;
     if (test_rig_tracks_complete_snapshot_with_active_callsign() != 0) failures++;
     if (test_rig_off_and_historical_edit_keep_form() != 0) failures++;
     if (test_rig_rejects_incomplete_and_unsupported_snapshots() != 0) failures++;

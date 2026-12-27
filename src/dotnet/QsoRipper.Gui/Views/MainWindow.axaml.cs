@@ -210,6 +210,21 @@ internal sealed partial class MainWindow : Window
             // menu synchronously and swallowing the trailing KeyUp below.
         }
 
+        // Window key bindings run before the preview handler and can submit a hidden draft.
+        if ((e.Key == Key.F10 && e.KeyModifiers == KeyModifiers.None)
+            || (e.Key == Key.Enter && e.KeyModifiers == KeyModifiers.Control))
+        {
+            e.Handled = true;
+            var command = _viewModel.FullQsoCard is { } card && e.Key == Key.Enter
+                ? card.SaveCommand
+                : IsAnyOverlayOpen() ? null : _viewModel.Logger.LogQsoCommand;
+            if (command?.CanExecute(null) == true)
+            {
+                command.Execute(null);
+            }
+            return;
+        }
+
         if (e.Key != Key.Escape)
         {
             return;
@@ -505,7 +520,7 @@ internal sealed partial class MainWindow : Window
             return;
         }
 
-        // Always swallow F10 KeyUp — it triggers Log QSO via KeyBinding on
+        // Always swallow F10 KeyUp. The preview handler logs the QSO on
         // KeyDown, but the KeyUp would otherwise activate Avalonia's menu
         // access-key mode (F10 is a standard menu activation key).
         if (e.Key == Key.F10)

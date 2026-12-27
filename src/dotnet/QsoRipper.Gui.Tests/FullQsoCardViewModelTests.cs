@@ -308,6 +308,7 @@ public sealed class FullQsoCardViewModelTests
         var pending = card.SaveCommand.ExecuteAsync(null);
         var submitted = engine.LastUpdatedQso!.Clone();
         card.Comment = "original";
+        card.WorkedCallsign = "K1COR";
         var stored = submitted.Clone();
         stored.WorkedGrid = "FN31";
         engine.PendingMerge.SetResult(new MergeQsoUpdateResponse { Qso = stored });
@@ -316,17 +317,24 @@ public sealed class FullQsoCardViewModelTests
 
         Assert.False(closed);
         Assert.Equal("original", card.Comment);
+        Assert.True(card.IsEditingExisting);
+        Assert.Equal(original.LocalId, card.LocalId);
         Assert.Equal("FN31", card.LastCommittedQso?.WorkedGrid);
         engine.PendingMerge = null;
         await card.SaveCommand.ExecuteAsync(null);
         Assert.Equal("first edit", engine.LastMergeBase?.Comment);
         Assert.False(engine.LastMergeBase?.HasWorkedGrid);
         Assert.Equal("original", engine.LastUpdatedQso?.Comment);
+        Assert.Equal("K1COR", engine.LastUpdatedQso?.WorkedCallsign);
+        Assert.Equal(original.LocalId, engine.LastUpdatedQso?.LocalId);
+        Assert.Equal(0, engine.LogCalls);
         Assert.False(engine.LastUpdatedQso?.HasWorkedGrid);
     }
 
-    [Fact]
-    public async Task LaterNewContactRemainsOpenWhenEarlierSaveCompletes()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LaterCallsignCreatesANewContactAfterSaveOrRetry(bool timeout)
     {
         var engine = new RecordingEngineClient { PendingLog = new TaskCompletionSource<LogQsoOnceResponse>() };
         var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
@@ -336,19 +344,45 @@ public sealed class FullQsoCardViewModelTests
         var pending = card.SaveCommand.ExecuteAsync(null);
         card.WorkedCallsign = "K2NEXT";
         card.Comment = "new draft";
-        engine.PendingLog.SetResult(new LogQsoOnceResponse { LocalId = FirstLoggedId, Disposition = LogQsoOnceDisposition.Inserted, QsoState = LogQsoOnceQsoState.Active, QrzSyncState = LogQsoOnceSyncState.NotRequested, LotwSyncState = LogQsoOnceSyncState.NotRequested });
-
-        await pending;
+        var firstRequest = engine.LastLogRequest!;
+        if (timeout)
+        {
+            engine.PendingLog.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.DeadlineExceeded, "timeout")));
+            await pending;
+            Assert.True(card.HasPendingCreate);
+            engine.PendingLog = null;
+            await card.RetryPendingCreateCommand.ExecuteAsync(null);
+            Assert.Equal(firstRequest, engine.LastLogRequest);
+        }
+        else
+        {
+            engine.PendingLog.SetResult(new LogQsoOnceResponse
+            {
+                LocalId = FirstLoggedId,
+                Disposition = LogQsoOnceDisposition.Inserted,
+                QsoState = LogQsoOnceQsoState.Active,
+                QrzSyncState = LogQsoOnceSyncState.NotRequested,
+                LotwSyncState = LogQsoOnceSyncState.NotRequested,
+            });
+            await pending;
+        }
 
         Assert.False(closed);
         Assert.Equal("K2NEXT", card.WorkedCallsign);
         Assert.Equal("new draft", card.Comment);
-        Assert.True(card.IsEditingExisting);
-        Assert.Equal(FirstLoggedId, card.LocalId);
+        Assert.False(card.IsEditingExisting);
+        Assert.True(string.IsNullOrEmpty(card.LocalId));
+        Assert.Empty(logger.Callsign);
+        Assert.Contains("new QSO", card.StatusText, StringComparison.Ordinal);
         engine.PendingLog = null;
         await card.SaveCommand.ExecuteAsync(null);
-        Assert.Equal("K1FIRST", engine.LastMergeBase?.WorkedCallsign);
-        Assert.Equal("K2NEXT", engine.LastUpdatedQso?.WorkedCallsign);
+        Assert.Equal(timeout ? 3 : 2, engine.LogCalls);
+        Assert.NotEqual(firstRequest.OperationId, engine.LastLogRequest!.OperationId);
+        Assert.Equal("K1FIRST", firstRequest.Qso.WorkedCallsign);
+        Assert.Equal("K2NEXT", engine.LastLogRequest.Qso.WorkedCallsign);
+        Assert.Equal("new draft", engine.LastLogRequest.Qso.Comment);
+        Assert.Null(engine.LastUpdatedQso);
+        Assert.True(closed);
     }
 
     [Fact]
@@ -376,6 +410,82 @@ public sealed class FullQsoCardViewModelTests
         Assert.True(card.IsEditingExisting);
         Assert.Equal("later edit", card.Comment);
         Assert.Empty(logger.PendingOperations.Pending);
+        Assert.Empty(logger.Callsign);
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.Equal("K1FIRST", engine.LastMergeBase?.WorkedCallsign);
+        Assert.Equal("later edit", engine.LastUpdatedQso?.Comment);
+    }
+
+    [Fact]
+    public async Task RetryFromLoggerClearsUnchangedDraftAfterCardCloses()
+    {
+        var engine = new RecordingEngineClient
+        {
+            LogException = new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.DeadlineExceeded, "timeout")),
+        };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        using (var card = FullQsoCardViewModel.ForNew(engine, logger))
+        {
+            await card.SaveCommand.ExecuteAsync(null);
+            Assert.True(card.HasPendingCreate);
+        }
+
+        var request = engine.LastLogRequest!.Clone();
+        engine.LogException = null;
+        await logger.RetryPendingQsoCommand.ExecuteAsync(null);
+
+        Assert.Equal(request, engine.LastLogRequest);
+        Assert.Empty(logger.PendingQsos);
+        Assert.Empty(logger.Callsign);
+        Assert.Contains("K1FIRST", logger.LogStatusText, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task CardSaveIgnoresRigPollsButKeepsOperatorInput(bool closeCard, bool editReport)
+    {
+        var engine = new RecordingEngineClient
+        {
+            LogException = new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.DeadlineExceeded, "timeout")),
+        };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._40M,
+            Mode = Mode.Cw,
+            FrequencyHz = 7_025_123,
+        });
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.True(card.HasPendingCreate);
+        if (closeCard)
+        {
+            card.Dispose();
+        }
+        if (editReport)
+        {
+            logger.NotifyRstReceivedManuallySet();
+            logger.RstRcvd = "579";
+        }
+        logger.ApplyRigSnapshot(new RigSnapshot
+        {
+            Status = RigConnectionStatus.Connected,
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+            FrequencyHz = 14_210_123,
+        });
+        engine.LogException = null;
+        await logger.RetryPendingQsoCommand.ExecuteAsync(null);
+
+        Assert.Equal(editReport ? "K1FIRST" : string.Empty, logger.Callsign);
+        Assert.Equal(editReport ? "579" : "59", logger.RstRcvd);
+        Assert.Equal("14.210.123", logger.FrequencyMhz);
+        Assert.Equal(14_225_000ul, engine.LastLogRequest!.Qso.FrequencyHz);
+        Assert.Empty(logger.PendingQsos);
     }
 
     [Fact]

@@ -1271,6 +1271,12 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         }
         else
         {
+            // A new card would keep a second copy of this draft after the logger clears it.
+            if (Logger.GetCreateBlockReason(Logger.Callsign) is { } reason)
+            {
+                Logger.LogStatusText = reason;
+                return;
+            }
             vm = FullQsoCardViewModel.ForNew(_engine, Logger, _activeStationProfile?.Clone());
         }
 

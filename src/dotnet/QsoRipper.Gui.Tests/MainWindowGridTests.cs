@@ -2,9 +2,11 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
+using Avalonia.Input.Raw;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using QsoRipper.Domain;
+using QsoRipper.Gui.Services;
 using QsoRipper.Gui.ViewModels;
 using QsoRipper.Gui.Views;
 
@@ -12,6 +14,65 @@ namespace QsoRipper.Gui.Tests;
 
 public sealed class MainWindowGridTests
 {
+    [Fact]
+    public void FullCardDoesNotLogTheDraftBehindIt()
+    {
+        Dispatcher.UIThread.Invoke(() =>
+        {
+            if (Application.Current is null)
+            {
+                AppBuilder.Configure<App>().UseHeadless(new AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting();
+            }
+
+            var engine = new QsoLoggerEnrichmentTests.FakeEngineClient();
+            using var vm = new MainWindowViewModel(engine, new PendingQsoOperations(engine));
+            var window = new MainWindow { IsInspectionMode = true, DataContext = vm };
+            try
+            {
+                window.Show();
+                window.Activate();
+                vm.Logger.Callsign = "K1FIRST";
+                vm.OpenQsoCardCommand.Execute(null);
+                var card = Assert.IsType<FullQsoCardViewModel>(vm.FullQsoCard);
+                card.WorkedCallsign = "K2CARD";
+                Dispatcher.UIThread.RunJobs();
+                window.GetVisualDescendants().OfType<FullQsoCardView>().Single().FocusInitialField();
+                window.KeyPressQwerty(PhysicalKey.F10, RawInputModifiers.None);
+                window.KeyReleaseQwerty(PhysicalKey.F10, RawInputModifiers.None);
+                Assert.Empty(engine.OnceRequests);
+                Assert.Equal("K1FIRST", vm.Logger.Callsign);
+                window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.Control);
+                window.KeyReleaseQwerty(PhysicalKey.Enter, RawInputModifiers.Control);
+                Assert.Equal("K2CARD", Assert.Single(engine.OnceRequests).Qso.WorkedCallsign);
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public async Task CardDoesNotCopyTheDraftDuringALoggerSave()
+    {
+        var engine = new QsoLoggerEnrichmentTests.FakeEngineClient
+        {
+            PendingIdentity = new TaskCompletionSource<QsoRipper.Services.GetLogbookIdentityResponse>(),
+        };
+        using var vm = new MainWindowViewModel(engine, new PendingQsoOperations(engine)) { IsLoggerFocused = true };
+        vm.Logger.Callsign = "K1FIRST";
+        var save = vm.Logger.LogQsoCommand.ExecuteAsync(null);
+        vm.OpenQsoCardCommand.Execute(null);
+        Assert.False(vm.IsFullQsoCardOpen);
+        vm.Logger.Callsign = "K2NEXT";
+        vm.OpenQsoCardCommand.Execute(null);
+        var card = Assert.IsType<FullQsoCardViewModel>(vm.FullQsoCard);
+        engine.PendingIdentity.SetResult(new QsoRipper.Services.GetLogbookIdentityResponse { LogbookId = engine.LogbookId });
+        await save;
+        Assert.Same(card, vm.FullQsoCard);
+        Assert.Equal("K2NEXT", card.WorkedCallsign);
+    }
+
     [Fact]
     public void StationColumnIsReadOnly()
     {

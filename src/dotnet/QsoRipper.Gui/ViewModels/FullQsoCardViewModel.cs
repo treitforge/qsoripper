@@ -75,6 +75,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private PendingQsoOperation? _rejectedCreate;
     private QsoRecord? _pendingDisplayedSubmission;
     private bool _createFinished;
+    private bool _disposed;
     internal QsoRecord? LastCommittedQso { get; private set; }
     private string _lastAutoWorkedOperatorCallsign = string.Empty;
     private CancellationTokenSource? _lookupCts;
@@ -537,21 +538,15 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return;
         }
 
-        if (!IsEditingExisting && _logger?.HasPendingForCurrentDraft == true)
+        if (!IsEditingExisting && _logger?.GetCreateBlockReason(WorkedCallsign) is { } reason)
         {
-            StatusText = "This draft has a pending QSO. Retry the original save in the logger.";
+            StatusText = reason;
             return;
         }
 
         if (!TryBuildQso(out var qso, out var error))
         {
             StatusText = error ?? "Unable to build QSO.";
-            return;
-        }
-
-        if (!IsEditingExisting && _logger?.PendingOperations.HasPendingCallsign(qso.WorkedCallsign) == true)
-        {
-            StatusText = "This callsign has a pending QSO. Retry the original save first.";
             return;
         }
 
@@ -669,7 +664,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private void WatchPendingCreate()
     {
-        if (_pendingCreate is not null && _logger is not null)
+        if (!_disposed && _pendingCreate is not null && _logger is not null)
         {
             _logger.PendingOperations.Resolved -= OnPendingCreateResolved;
             _logger.PendingOperations.Resolved += OnPendingCreateResolved;
@@ -679,11 +674,12 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     [RelayCommand]
     private async Task RetryPendingCreateAsync()
     {
-        if (_pendingCreate is not { } operation || _logger is null || IsSaving)
+        if (_pendingCreate is not { IsSaving: false } operation || _logger is null || IsSaving)
         {
             return;
         }
         IsSaving = true;
+        StatusText = "Logging QSO...";
         try
         {
             await _logger.PendingOperations.RetryAsync(operation);
@@ -732,6 +728,21 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return;
         }
 
+        var notice = PendingQsoOperations.SyncNotice(response);
+        var logged = $"Logged {displayedSubmission.WorkedCallsign}.";
+        if (_logger is not null && _loggerDraft.HasValue)
+        {
+            _logger.LogStatusText = logged + notice;
+        }
+
+        // A different callsign entered during creation must not inherit the saved contact's ID.
+        if (!operation.Matches(WorkedCallsign))
+        {
+            StatusText = $"{logged} Save this card to log a new QSO.{notice}";
+            Saved?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
         var laterEdits = !TryBuildQso(out var laterDraft, out _) || !displayedSubmission.Equals(laterDraft);
         LocalId = response.LocalId;
         if (laterEdits)
@@ -744,17 +755,12 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             OnPropertyChanged(nameof(CardSubtitle));
             OnPropertyChanged(nameof(SaveButtonText));
             OnPropertyChanged(nameof(ModeBadgeText));
-            StatusText = $"Logged {displayedSubmission.WorkedCallsign}. Your newer edits are still here.{PendingQsoOperations.SyncNotice(response)}";
+            StatusText = $"{logged} Your newer edits are still here.{notice}";
             Saved?.Invoke(this, EventArgs.Empty);
             return;
         }
 
-        StatusText = $"Logged {displayedSubmission.WorkedCallsign}.{PendingQsoOperations.SyncNotice(response)}";
-        if (_logger is not null && _loggerDraft is { } original)
-        {
-            _logger.ClearIfUnchanged(original);
-            _logger.LogStatusText = StatusText;
-        }
+        StatusText = logged + notice;
         _createFinished = true;
         Saved?.Invoke(this, EventArgs.Empty);
         CloseRequested?.Invoke(this, EventArgs.Empty);
@@ -1148,6 +1154,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     public void Dispose()
     {
+        _disposed = true;
         if (_logger is not null)
         {
             _logger.PendingOperations.Resolved -= OnPendingCreateResolved;

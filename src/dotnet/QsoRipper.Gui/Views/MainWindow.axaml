@@ -31,8 +31,6 @@
     <KeyBinding Gesture="F9" Command="{Binding ToggleCwStatsPaneCommand}" />
     <KeyBinding Gesture="Ctrl+Shift+A" Command="{Binding MarkCwAnchorHeardCommand}" />
     <KeyBinding Gesture="F6" Command="{Binding SyncNowCommand}" />
-    <KeyBinding Gesture="Ctrl+Enter" Command="{Binding Logger.LogQsoCommand}" />
-    <KeyBinding Gesture="F10" Command="{Binding Logger.LogQsoCommand}" />
     <KeyBinding Gesture="Ctrl+N" Command="{Binding FocusLoggerCommand}" />
     <KeyBinding Gesture="Ctrl+R" Command="{Binding ToggleRigControlCommand}" />
     <KeyBinding Gesture="Ctrl+W" Command="{Binding ToggleSpaceWeatherCommand}" />

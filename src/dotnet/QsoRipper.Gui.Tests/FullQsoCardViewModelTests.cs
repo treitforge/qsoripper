@@ -373,6 +373,7 @@ public sealed class FullQsoCardViewModelTests
         Assert.False(card.IsEditingExisting);
         Assert.True(string.IsNullOrEmpty(card.LocalId));
         Assert.Empty(logger.Callsign);
+        Assert.DoesNotContain("F10", card.CardSubtitle, StringComparison.Ordinal);
         Assert.Contains("new QSO", card.StatusText, StringComparison.Ordinal);
         engine.PendingLog = null;
         await card.SaveCommand.ExecuteAsync(null);

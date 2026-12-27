@@ -437,16 +437,24 @@ internal sealed class LotwSyncEngine(
                 processed += report.Confirmations.Count;
                 foreach (var confirmation in report.Confirmations)
                 {
-                    var matches = FindMatches(confirmation, localQsos).ToArray();
+                    var matches = localQsos.Where(local => MatchesConfirmation(local, confirmation)).ToArray();
                     if (matches.Length == 0)
                     {
                         unmatched++;
                     }
                     else if (matches.Length == 1)
                     {
-                        if (await ApplyConfirmationAsync(matches[0], confirmation).ConfigureAwait(false))
+                        switch (await ApplyConfirmationAsync(matches[0], confirmation, ambiguous: false).ConfigureAwait(false))
                         {
-                            confirmed++;
+                            case ConfirmationResult.Confirmed:
+                                confirmed++;
+                                break;
+                            case ConfirmationResult.Unmatched:
+                                unmatched++;
+                                break;
+                            case ConfirmationResult.Conflict:
+                                conflicts++;
+                                break;
                         }
                     }
                     else
@@ -454,7 +462,7 @@ internal sealed class LotwSyncEngine(
                         conflicts++;
                         foreach (var match in matches)
                         {
-                            await PatchStatusAsync(match, LotwSyncStatus.Conflict).ConfigureAwait(false);
+                            await ApplyConfirmationAsync(match, confirmation, ambiguous: true).ConfigureAwait(false);
                         }
                     }
                 }
@@ -526,72 +534,55 @@ internal sealed class LotwSyncEngine(
         }
     }
 
-    private async Task<bool> ApplyConfirmationAsync(QsoRecord snapshot, QsoRecord confirmation)
+    private enum ConfirmationResult { Confirmed, Unmatched, Conflict }
+
+    private async Task<ConfirmationResult> ApplyConfirmationAsync(QsoRecord snapshot, QsoRecord confirmation, bool ambiguous)
     {
         for (var attempt = 0; attempt < 3; attempt++)
         {
             var current = await store.GetQsoAsync(snapshot.LocalId);
-            if (current is null || current.DeletedAt is not null)
+            // The operator can correct the callsign during the download or a retry.
+            if (current is null || !MatchesConfirmation(current, confirmation))
             {
-                return false;
+                return ConfirmationResult.Unmatched;
             }
 
             var replacement = current.Clone();
-            replacement.LotwReceived = true;
-            replacement.LotwReceivedStatus = QslStatus.Yes;
-            replacement.LotwReceivedDate = confirmation.LotwReceivedDate?.Clone()
-                ?? confirmation.QslReceivedDate?.Clone()
-                ?? Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
-            replacement.LotwSyncStatus = LotwSyncStatus.Confirmed;
-            CopyMissingConfirmationFields(replacement, confirmation);
+            if (ambiguous)
+            {
+                replacement.LotwSyncStatus = LotwSyncStatus.Conflict;
+            }
+            else
+            {
+                replacement.LotwReceived = true;
+                replacement.LotwReceivedStatus = QslStatus.Yes;
+                replacement.LotwReceivedDate = confirmation.LotwReceivedDate?.Clone()
+                    ?? confirmation.QslReceivedDate?.Clone()
+                    ?? Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
+                replacement.LotwSyncStatus = LotwSyncStatus.Confirmed;
+                CopyMissingConfirmationFields(replacement, confirmation);
+            }
             if (await store.UpdateQsoIfUnchangedAsync(current, replacement))
             {
-                return true;
+                return ambiguous ? ConfirmationResult.Conflict : ConfirmationResult.Confirmed;
             }
         }
-        return false;
-    }
-
-    private Task PatchStatusAsync(QsoRecord snapshot, LotwSyncStatus status) =>
-        PatchStatusCoreAsync(snapshot, status);
-
-    private async Task PatchStatusCoreAsync(QsoRecord snapshot, LotwSyncStatus status)
-    {
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            var current = await store.GetQsoAsync(snapshot.LocalId);
-            if (current is null)
-            {
-                return;
-            }
-            var replacement = current.Clone();
-            replacement.LotwSyncStatus = status;
-            if (await store.UpdateQsoIfUnchangedAsync(current, replacement))
-            {
-                return;
-            }
-        }
+        return ConfirmationResult.Conflict;
     }
 
     private static bool IsUploadPending(QsoRecord qso) => qso.LotwSyncStatus is
         LotwSyncStatus.LocalOnly or LotwSyncStatus.Queued or LotwSyncStatus.Modified or LotwSyncStatus.Failed;
 
-    private static IEnumerable<QsoRecord> FindMatches(QsoRecord confirmation, IEnumerable<QsoRecord> localQsos)
-    {
-        if (confirmation.UtcTimestamp is null)
-        {
-            return [];
-        }
-
-        var confirmationTime = confirmation.UtcTimestamp.ToDateTimeOffset();
-        return localQsos.Where(local =>
-            local.UtcTimestamp is not null
-            && string.Equals(local.WorkedCallsign, confirmation.WorkedCallsign, StringComparison.OrdinalIgnoreCase)
-            && StationCallMatches(local, confirmation)
-            && local.Band == confirmation.Band
-            && local.Mode == confirmation.Mode
-            && Math.Abs((local.UtcTimestamp.ToDateTimeOffset() - confirmationTime).TotalMinutes) <= MatchToleranceMinutes);
-    }
+    private static bool MatchesConfirmation(QsoRecord local, QsoRecord confirmation) =>
+        local.DeletedAt is null
+        && local.Band == confirmation.Band
+        && local.Mode == confirmation.Mode
+        && string.Equals(local.WorkedCallsign, confirmation.WorkedCallsign, StringComparison.OrdinalIgnoreCase)
+        && !string.IsNullOrWhiteSpace(confirmation.WorkedCallsign)
+        && local.UtcTimestamp is not null
+        && confirmation.UtcTimestamp is not null
+        && StationCallMatches(local, confirmation)
+        && Math.Abs((local.UtcTimestamp.ToDateTimeOffset() - confirmation.UtcTimestamp.ToDateTimeOffset()).TotalMinutes) <= MatchToleranceMinutes;
 
     private static bool StationCallMatches(QsoRecord local, QsoRecord confirmation)
     {
@@ -611,7 +602,8 @@ internal sealed class LotwSyncEngine(
     {
         if (string.IsNullOrWhiteSpace(target.WorkedGrid) && !string.IsNullOrWhiteSpace(source.WorkedGrid))
         {
-            target.WorkedGrid = source.WorkedGrid;
+            target.WorkedGrid = source.WorkedGrid.Trim();
+            target.WorkedGridUnverified = target.WorkedCallsign.Contains('/', StringComparison.Ordinal);
         }
         if (target.WorkedDxcc == 0 && source.WorkedDxcc != 0)
         {

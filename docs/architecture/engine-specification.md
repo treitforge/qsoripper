@@ -530,6 +530,11 @@ Uploads local QSOs through TQSL and downloads LoTW confirmations.
 
 The engine keeps local notes and comments during confirmation updates.
 The engine can add missing LoTW confirmation data to the local QSO.
+Before each write, the engine checks the current QSO against the confirmation.
+If the only match no longer qualifies, count the confirmation as unmatched.
+If three conditional writes fail, count a conflict.
+Keep existing location fields and the grid marker.
+When a confirmation supplies a missing grid for a slash callsign, set `worked_grid_unverified`.
 The request can disable upload or download for one sync.
 An absent upload or download field means enabled.
 A full sync does not send the saved high-water value.

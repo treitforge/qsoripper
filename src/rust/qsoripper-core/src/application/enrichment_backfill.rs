@@ -204,7 +204,7 @@ fn string_is_missing(value: Option<&str>) -> bool {
     value.is_none_or(|value| value.trim().is_empty())
 }
 
-fn fill_string(target: &mut Option<String>, source: Option<&str>) -> bool {
+pub(crate) fn fill_string(target: &mut Option<String>, source: Option<&str>) -> bool {
     if !string_is_missing(target.as_deref()) {
         return false;
     }

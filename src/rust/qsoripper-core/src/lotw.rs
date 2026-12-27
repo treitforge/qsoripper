@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 use tokio::process::Command;
 
 use crate::adif::{parse_adi_qsos, serialize_adi_qsos};
+use crate::application::enrichment_backfill::fill_string;
 use crate::proto::qsoripper::domain::{LotwSyncStatus, QslStatus, QsoRecord};
 use crate::storage::{
     CreateSyncProvider, DeletedRecordsFilter, LogbookStore, QsoListQuery, QsoSortOrder,
@@ -371,15 +372,19 @@ pub async fn execute_sync(
                             result.unmatched_records = result.unmatched_records.saturating_add(1);
                         }
                         [local] => {
-                            if apply_confirmation(store, local, confirmation).await? {
-                                result.confirmed_records =
-                                    result.confirmed_records.saturating_add(1);
-                            }
+                            let count = match apply_confirmation(store, local, confirmation, false)
+                                .await?
+                            {
+                                ConfirmationResult::Confirmed => &mut result.confirmed_records,
+                                ConfirmationResult::Unmatched => &mut result.unmatched_records,
+                                ConfirmationResult::Conflict => &mut result.conflict_records,
+                            };
+                            *count = count.saturating_add(1);
                         }
                         many => {
                             result.conflict_records = result.conflict_records.saturating_add(1);
                             for local in many {
-                                patch_lotw_status(store, local, LotwSyncStatus::Conflict).await?;
+                                apply_confirmation(store, local, confirmation, true).await?;
                             }
                         }
                     }
@@ -615,90 +620,82 @@ fn lotw_upload_is_pending(qso: &QsoRecord) -> bool {
     )
 }
 
-async fn patch_lotw_status(
-    store: &dyn LogbookStore,
-    snapshot: &QsoRecord,
-    status: LotwSyncStatus,
-) -> Result<(), LotwError> {
-    for _ in 0..3 {
-        let Some(current) = store.get_qso(&snapshot.local_id).await? else {
-            return Ok(());
-        };
-        let mut replacement = current.clone();
-        replacement.lotw_sync_status = status.into();
-        if store
-            .update_qso_if_unchanged(&current, &replacement)
-            .await?
-        {
-            return Ok(());
-        }
-    }
-    Ok(())
+enum ConfirmationResult {
+    Confirmed,
+    Unmatched,
+    Conflict,
 }
 
 async fn apply_confirmation(
     store: &dyn LogbookStore,
     snapshot: &QsoRecord,
     confirmation: &QsoRecord,
-) -> Result<bool, LotwError> {
+    ambiguous: bool,
+) -> Result<ConfirmationResult, LotwError> {
     for _ in 0..3 {
         let Some(current) = store.get_qso(&snapshot.local_id).await? else {
-            return Ok(false);
+            return Ok(ConfirmationResult::Unmatched);
         };
-        if current.deleted_at.is_some() {
-            return Ok(false);
+        // The operator can correct the callsign during the download or a retry.
+        if !matches_confirmation(&current, confirmation) {
+            return Ok(ConfirmationResult::Unmatched);
         }
 
         let mut replacement = current.clone();
-        replacement.lotw_received = Some(true);
-        replacement.lotw_received_status = QslStatus::Yes.into();
-        replacement.lotw_received_date = confirmation
-            .lotw_received_date
-            .or(confirmation.qsl_received_date)
-            .or_else(|| Some(timestamp_now()));
-        replacement.lotw_sync_status = LotwSyncStatus::Confirmed.into();
-        merge_confirmation_enrichment(&mut replacement, confirmation);
+        let result = if ambiguous {
+            replacement.lotw_sync_status = LotwSyncStatus::Conflict.into();
+            ConfirmationResult::Conflict
+        } else {
+            replacement.lotw_received = Some(true);
+            replacement.lotw_received_status = QslStatus::Yes.into();
+            replacement.lotw_received_date = confirmation
+                .lotw_received_date
+                .or(confirmation.qsl_received_date)
+                .or_else(|| Some(timestamp_now()));
+            replacement.lotw_sync_status = LotwSyncStatus::Confirmed.into();
+            merge_confirmation_enrichment(&mut replacement, confirmation);
+            ConfirmationResult::Confirmed
+        };
 
         if store
             .update_qso_if_unchanged(&current, &replacement)
             .await?
         {
-            return Ok(true);
+            return Ok(result);
         }
     }
-    Ok(false)
+    Ok(ConfirmationResult::Conflict)
 }
 
 fn find_confirmation_matches<'a>(
     confirmation: &QsoRecord,
     local_qsos: &'a [QsoRecord],
 ) -> Vec<&'a QsoRecord> {
-    let Some(remote_time) = confirmation.utc_timestamp.as_ref() else {
-        return Vec::new();
-    };
-    let station_callsign = report_station_callsign(confirmation);
-    if station_callsign.is_empty() || confirmation.worked_callsign.trim().is_empty() {
-        return Vec::new();
-    }
-
     local_qsos
         .iter()
-        .filter(|local| {
-            local.deleted_at.is_none()
-                && local
-                    .station_callsign
-                    .eq_ignore_ascii_case(station_callsign)
-                && local
-                    .worked_callsign
-                    .eq_ignore_ascii_case(&confirmation.worked_callsign)
-                && local.band == confirmation.band
-                && local.mode == confirmation.mode
-                && local.utc_timestamp.as_ref().is_some_and(|local_time| {
-                    local_time.seconds.abs_diff(remote_time.seconds)
-                        <= u64::try_from(MATCH_TOLERANCE_SECONDS).unwrap_or(u64::MAX)
-                })
-        })
+        .filter(|local| matches_confirmation(local, confirmation))
         .collect()
+}
+
+fn matches_confirmation(local: &QsoRecord, confirmation: &QsoRecord) -> bool {
+    if local.deleted_at.is_some()
+        || local.band != confirmation.band
+        || local.mode != confirmation.mode
+        || !local
+            .worked_callsign
+            .eq_ignore_ascii_case(&confirmation.worked_callsign)
+        || confirmation.worked_callsign.trim().is_empty()
+    {
+        return false;
+    }
+    let (Some(start), Some(remote)) = (local.utc_timestamp, confirmation.utc_timestamp) else {
+        return false;
+    };
+    let station = report_station_callsign(confirmation);
+    !station.is_empty()
+        && local.station_callsign.eq_ignore_ascii_case(station)
+        && start.seconds.abs_diff(remote.seconds)
+            <= u64::try_from(MATCH_TOLERANCE_SECONDS).unwrap_or(u64::MAX)
 }
 
 fn report_station_callsign(qso: &QsoRecord) -> &str {
@@ -725,24 +722,20 @@ fn report_station_callsign(qso: &QsoRecord) -> &str {
 }
 
 fn merge_confirmation_enrichment(target: &mut QsoRecord, source: &QsoRecord) {
-    copy_string(&mut target.worked_grid, source.worked_grid.as_deref());
-    copy_string(&mut target.worked_state, source.worked_state.as_deref());
-    copy_string(&mut target.worked_county, source.worked_county.as_deref());
-    copy_string(&mut target.worked_country, source.worked_country.as_deref());
-    if source.worked_dxcc.is_some() {
-        target.worked_dxcc = source.worked_dxcc;
+    if fill_string(&mut target.worked_grid, source.worked_grid.as_deref()) {
+        target.worked_grid_unverified = target.worked_callsign.contains('/');
     }
-    if source.worked_cq_zone.is_some() {
-        target.worked_cq_zone = source.worked_cq_zone;
-    }
-    if source.worked_itu_zone.is_some() {
-        target.worked_itu_zone = source.worked_itu_zone;
-    }
-}
-
-fn copy_string(target: &mut Option<String>, source: Option<&str>) {
-    if let Some(value) = source.filter(|value| !value.trim().is_empty()) {
-        *target = Some(value.trim().to_string());
+    fill_string(&mut target.worked_state, source.worked_state.as_deref());
+    fill_string(&mut target.worked_county, source.worked_county.as_deref());
+    fill_string(&mut target.worked_country, source.worked_country.as_deref());
+    for (local, remote) in [
+        (&mut target.worked_dxcc, source.worked_dxcc),
+        (&mut target.worked_cq_zone, source.worked_cq_zone),
+        (&mut target.worked_itu_zone, source.worked_itu_zone),
+    ] {
+        if local.unwrap_or_default() == 0 && remote.unwrap_or_default() != 0 {
+            *local = remote;
+        }
     }
 }
 

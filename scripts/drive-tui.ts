@@ -36,6 +36,7 @@ interface TerminalSpec {
   columns?: number;
   rows?: number;
   scrollback?: number;
+  theme?: 'dark' | 'light';
 }
 
 type Action =
@@ -188,7 +189,7 @@ const defaultScrollback = 5_000;
 const sampleFixtureName = 'sample-tui';
 const xtermBrowserScriptPath = path.join(repoRoot, 'node_modules', '@xterm', 'xterm', 'lib', 'xterm.js');
 const xtermBrowserCssPath = path.join(repoRoot, 'node_modules', '@xterm', 'xterm', 'css', 'xterm.css');
-const terminalRenderTheme = {
+const darkTheme = {
   background: '#263238',
   foreground: '#eeffff',
   cursor: '#ffcc00',
@@ -209,6 +210,29 @@ const terminalRenderTheme = {
   brightMagenta: '#c792ea',
   brightCyan: '#89ddff',
   brightWhite: '#ffffff'
+} as const;
+
+const lightTheme = {
+  background: '#ffffff',
+  foreground: '#0c0c0c',
+  cursor: '#0c0c0c',
+  cursorAccent: '#ffffff',
+  black: '#0c0c0c',
+  red: '#c50f1f',
+  green: '#13a10e',
+  yellow: '#c19c00',
+  blue: '#0037da',
+  magenta: '#881798',
+  cyan: '#3a96dd',
+  white: '#cccccc',
+  brightBlack: '#767676',
+  brightRed: '#e74856',
+  brightGreen: '#16c60c',
+  brightYellow: '#f9f1a5',
+  brightBlue: '#3b78ff',
+  brightMagenta: '#b4009e',
+  brightCyan: '#61d6d6',
+  brightWhite: '#f2f2f2'
 } as const;
 
 async function main(): Promise<void> {
@@ -241,7 +265,7 @@ async function main(): Promise<void> {
   });
   const serializeAddon = new SerializeAddon();
   terminal.loadAddon(serializeAddon);
-  const snapshotRenderer = await createSnapshotRenderer();
+  const snapshotRenderer = await createSnapshotRenderer(actionScript.terminal?.theme);
 
   let transcript = '';
   let writeQueue = Promise.resolve();
@@ -290,7 +314,6 @@ async function main(): Promise<void> {
         outputRoot,
         ptyProcess,
         terminal,
-        serializeAddon,
         snapshotRenderer,
         columnsRef: () => terminal.cols,
         rowsRef: () => terminal.rows,
@@ -315,7 +338,7 @@ async function main(): Promise<void> {
           }
         },
         getTranscript: () => transcript,
-        getAnsiScreen: () => serializeAddon.serialize(),
+        getAnsiScreen: () => serializeScreen(terminal, serializeAddon),
         getScreenText: () => captureVisibleScreen(terminal),
         getLastOutputAt: () => lastOutputAt,
         exitPromise,
@@ -389,7 +412,6 @@ async function runAction(context: {
   outputRoot: string;
   ptyProcess: nodePty.IPty;
   terminal: HeadlessTerminal;
-  serializeAddon: XtermSerializeAddon;
   snapshotRenderer: SnapshotRenderer;
   columnsRef(): number;
   rowsRef(): number;
@@ -578,6 +600,29 @@ function captureVisibleScreen(terminal: HeadlessTerminal): string {
   return normalizeNewlines(lines.join('\n'));
 }
 
+function serializeScreen(terminal: HeadlessTerminal, addon: XtermSerializeAddon): string {
+  const buffer = terminal.buffer;
+  if (buffer.active.type !== 'alternate') {
+    return addon.serialize();
+  }
+
+  // xterm retains cells beyond the right edge after an alternate screen shrinks.
+  // Limit the serializer's view so hidden cells cannot wrap over the next row.
+  const alternate = Object.create(buffer.alternate, {
+    getLine: { value: (row: number) => {
+      const line = buffer.alternate.getLine(row);
+      return line && line.length > terminal.cols
+        ? Object.create(line, { length: { value: terminal.cols } })
+        : line;
+    } }
+  });
+  const snapshot = new SerializeAddon();
+  snapshot.activate(Object.create(terminal, {
+    buffer: { value: { active: alternate, alternate, normal: buffer.normal } }
+  }));
+  return snapshot.serialize();
+}
+
 async function writeSnapshot(
   outputRoot: string,
   requestedPath: string,
@@ -621,7 +666,9 @@ async function writeSnapshot(
   };
 }
 
-async function createSnapshotRenderer(): Promise<SnapshotRenderer> {
+async function createSnapshotRenderer(theme: TerminalSpec['theme']): Promise<SnapshotRenderer> {
+  const terminalRenderTheme = theme === 'light' ? lightTheme : darkTheme;
+  const { background } = terminalRenderTheme;
   let browser: Browser | undefined;
   let page: Page | undefined;
 
@@ -648,12 +695,12 @@ async function createSnapshotRenderer(): Promise<SnapshotRenderer> {
     await page.addStyleTag({ path: xtermBrowserCssPath });
     await page.addStyleTag({
       content: [
-        'html, body { margin: 0; padding: 0; background: #263238; }',
+        `html, body { margin: 0; padding: 0; background: ${background}; }`,
         'body { display: inline-block; }',
-        '#terminal-shell { display: inline-block; padding: 12px; background: #263238; }',
+        `#terminal-shell { display: inline-block; padding: 12px; background: ${background}; }`,
         '#terminal-host { display: inline-block; }',
         '.xterm { padding: 0; }',
-        '.xterm .xterm-viewport { overflow: hidden !important; background: #263238 !important; }',
+        `.xterm .xterm-viewport { overflow: hidden !important; background: ${background} !important; }`,
         '.xterm .xterm-screen canvas { image-rendering: pixelated; }',
         '.xterm .xterm-helper-textarea, .xterm .xterm-accessibility { display: none !important; }',
         '.xterm .xterm-cursor-layer { visibility: hidden !important; }'

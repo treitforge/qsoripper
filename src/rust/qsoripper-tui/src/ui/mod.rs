@@ -20,6 +20,11 @@ use ratatui::{
 
 use crate::app::{App, View};
 
+// Use the terminal's text and background pair for both light and dark themes.
+const EMPHASIS: Style = Style::new().add_modifier(Modifier::BOLD);
+const TITLE: Style = EMPHASIS.fg(Color::Reset);
+const SELECTION: Style = Style::new().add_modifier(Modifier::REVERSED.union(Modifier::BOLD));
+
 pub(crate) const MIN_TERMINAL_WIDTH: u16 = 80;
 pub(crate) const MIN_TERMINAL_HEIGHT: u16 = 24;
 
@@ -59,6 +64,11 @@ pub(crate) fn render_ui(app: &App, frame: &mut Frame) {
         return;
     }
 
+    if app.trash.open {
+        app.trash.render(frame, area);
+        return;
+    }
+
     let chunks = Layout::vertical([
         Constraint::Length(3), // header (title + space weather + clock)
         Constraint::Length(3), // status bar
@@ -91,7 +101,7 @@ pub(crate) fn render_ui(app: &App, frame: &mut Frame) {
         lookup_panel::render(app, frame, lookup_area);
         recent_qsos::render(app, frame, recent_area);
     }
-    footer::render(frame, footer_area);
+    footer::render(app, frame, footer_area);
 
     if matches!(app.view, View::Help) {
         help::render(frame, area, app.help_scroll);
@@ -101,9 +111,6 @@ pub(crate) fn render_ui(app: &App, frame: &mut Frame) {
         confirm_dialog::render(app, frame);
     }
 
-    if matches!(app.view, View::ConfirmPurge) {
-        confirm_dialog::render_purge(frame);
-    }
     if let Some(editor) = &app.extra_fields_editor {
         extra_fields::render(frame, area, editor);
     }
@@ -152,7 +159,7 @@ fn render_rejected_discard(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 fn save_status(app: &App) -> Option<Line<'static>> {
-    let style = Style::default().fg(Color::Yellow);
+    let style = EMPHASIS;
     if app.pending_save.is_some() || app.pending_create.is_some() {
         Some(Line::styled("Saving QSO...", style))
     } else if let Some(request) = app.unresolved_creates.first() {
@@ -165,7 +172,7 @@ fn save_status(app: &App) -> Option<Line<'static>> {
                 "{} UNKNOWN save(s). F9 retries {callsign}",
                 app.unresolved_creates.len()
             ),
-            style.add_modifier(Modifier::BOLD),
+            style,
         ))
     } else if app.update_unknown.is_some() {
         Some(Line::styled(
@@ -181,6 +188,8 @@ fn save_status(app: &App) -> Option<Line<'static>> {
 fn render_status_bar(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) {
     let mut block = Block::bordered()
         .title(" Status ")
+        .title_style(TITLE)
+        .title_bottom(Line::from(app.trash.indicator()).right_aligned())
         .border_style(Style::default().fg(Color::Cyan));
 
     let save = save_status(app);
@@ -189,22 +198,14 @@ fn render_status_bar(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) 
         if let Some(status) = save {
             block = block.title(status.right_aligned());
         }
-        let color = if msg.is_error {
-            Color::Red
-        } else {
-            Color::Green
-        };
-        Line::from(Span::styled(
-            &msg.text,
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ))
+        if msg.is_error {
+            block = block.border_style(Style::default().fg(Color::Red));
+        }
+        Line::styled(msg.text.as_str(), EMPHASIS)
     } else if let Some(status) = save {
         status
     } else if app.operation_storage_error.is_some() {
-        Line::from(Span::styled(
-            "Pending QSO storage unavailable",
-            Style::default().fg(Color::Red),
-        ))
+        Line::from(Span::styled("Pending QSO storage unavailable", SELECTION))
     } else if !app.rejected_creates.is_empty() {
         let callsign = app
             .rejected_creates
@@ -216,12 +217,12 @@ fn render_status_bar(app: &App, frame: &mut Frame, area: ratatui::layout::Rect) 
                 "{} rejected draft(s). F9 restore {callsign}, F12 discard",
                 app.rejected_creates.len()
             ),
-            Style::default().fg(Color::Yellow),
+            EMPHASIS,
         ))
     } else if let Some(notice) = &app.create_notice {
-        Line::from(Span::styled(notice, Style::default().fg(Color::Yellow)))
+        Line::from(Span::styled(notice, EMPHASIS))
     } else {
-        Line::from(Span::styled("Ready", Style::default().fg(Color::DarkGray)))
+        Line::raw("Ready")
     };
 
     frame.render_widget(Paragraph::new(text).block(block), area);
@@ -356,7 +357,7 @@ mod tests {
         terminal
             .draw(|frame| super::render_ui(&app, frame))
             .unwrap();
-        assert!(screen_text(&terminal).contains("Purge all trashed QSOs"));
+        assert!(screen_text(&terminal).contains("Review a purge"));
     }
 
     #[test]
@@ -392,6 +393,91 @@ mod tests {
                 worked_callsign: callsign.to_string(),
                 ..Default::default()
             },
+        }
+    }
+
+    #[test]
+    fn text_uses_terminal_contrast_and_selection_survives_without_colors() {
+        use ratatui::style::{Color, Modifier};
+
+        for (width, height) in [(80, 24), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = make_app();
+            app.form.callsign = "W1AW".into();
+            app.form.field_selected = true;
+            app.recent_qsos.push(make_qso("id", "K7ABC"));
+            app.set_error("Check the callsign");
+            for view in [
+                View::LogEntry,
+                View::Advanced,
+                View::Help,
+                View::ConfirmDeleteQso,
+            ] {
+                app.view = view;
+                terminal
+                    .draw(|frame| super::render_ui(&app, frame))
+                    .unwrap();
+                let cells = &terminal.backend().buffer().content;
+                for cell in cells.iter().filter(|cell| {
+                    cell.bg == Color::Reset && cell.symbol().chars().any(char::is_alphanumeric)
+                }) {
+                    assert_eq!(cell.fg, Color::Reset, "unpaired color on {}", cell.symbol());
+                }
+                if matches!(app.view, View::LogEntry | View::Advanced) {
+                    assert!(cells.iter().any(|cell| {
+                        cell.symbol() == "W" && cell.modifier.contains(Modifier::REVERSED)
+                    }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hints_follow_visible_actions_in_both_layouts() {
+        for (width, height) in [(80, 24), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = make_app();
+            app.editing_local_id = Some("saved".into());
+            let mut draw = |app: &App| {
+                terminal.draw(|f| super::render_ui(app, f)).unwrap();
+                screen_text(&terminal)
+            };
+            let edit = draw(&app);
+            assert!(edit.contains("F10 Update"));
+            assert!(!edit.contains("F10 Log"));
+            app.view = View::Advanced;
+            let advanced = draw(&app);
+            assert!(!advanced.contains("F3 List"));
+            assert!(!advanced.contains("F4 Find"));
+            app.view = View::LogEntry;
+            app.qso_list_focused = true;
+            let list = draw(&app);
+            assert!(list.contains("F4 Find"));
+            assert!(!list.contains("F10"));
+            app.qso_list_focused = false;
+            app.search_focused = true;
+            let search = draw(&app);
+            assert!(search.contains("Enter List"));
+            assert!(!search.contains("F10"));
+        }
+    }
+
+    #[test]
+    fn historical_lookup_prompt_is_visible_at_both_sizes() {
+        for (width, height) in [(80, 24), (120, 36)] {
+            for view in [View::LogEntry, View::Advanced] {
+                let mut app = make_app();
+                app.view = view;
+                app.form.callsign = "W1AW".into();
+                app.editing_local_id = Some("saved".into());
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| super::render_ui(&app, frame))
+                    .unwrap();
+                let text = screen_text(&terminal);
+                assert!(text.contains("Ctrl+L"), "{width}: {text}");
+                assert!(!text.contains("Looking up"));
+            }
         }
     }
 
@@ -450,11 +536,22 @@ mod tests {
 
     #[test]
     fn render_advanced_station_tab() {
-        let mut terminal = make_terminal();
         let mut app = make_app();
         app.view = View::Advanced;
         app.form.advanced_tab = AdvancedTab::Station;
-        terminal.draw(|f| super::render_ui(&app, f)).unwrap();
+        for size in [(80, 24), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+            for saved in [false, true] {
+                app.editing_local_id = saved.then(|| "qso".into());
+                app.form.snapshot_grid = if saved { "CN87".into() } else { String::new() };
+                terminal.draw(|f| super::render_ui(&app, f)).unwrap();
+                let screen = screen_text(&terminal);
+                assert!(
+                    screen.contains("Read-only. For new QSOs, open Settings (Ctrl+,) in the GUI.")
+                );
+                assert_eq!(screen.contains("CN87"), saved);
+            }
+        }
     }
 
     #[test]
@@ -498,14 +595,6 @@ mod tests {
         app.recent_qsos.push(make_qso("del-id", "K7ABC"));
         app.view = View::ConfirmDeleteQso;
         app.delete_candidate_id = Some("del-id".to_string());
-        terminal.draw(|f| super::render_ui(&app, f)).unwrap();
-    }
-
-    #[test]
-    fn render_confirm_purge_view() {
-        let mut terminal = make_terminal();
-        let mut app = make_app();
-        app.view = View::ConfirmPurge;
         terminal.draw(|f| super::render_ui(&app, f)).unwrap();
     }
 

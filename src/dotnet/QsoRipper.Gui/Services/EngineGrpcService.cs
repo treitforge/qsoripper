@@ -87,21 +87,32 @@ internal sealed class EngineGrpcService : IEngineClient, IDisposable
             cancellationToken: ct);
     }
 
-    public async Task<IReadOnlyList<QsoRecord>> ListQsosAsync(CancellationToken ct = default)
+    public Task<IReadOnlyList<QsoRecord>> ListQsosAsync(CancellationToken ct = default) =>
+        ListQsosAsync(DeletedRecordsFilter.ActiveOnly, ct);
+
+    public Task<IReadOnlyList<QsoRecord>> ListDeletedQsosAsync(CancellationToken ct = default) =>
+        ListQsosAsync(DeletedRecordsFilter.DeletedOnly, ct);
+
+    public async Task<RestoreQsoResponse> RestoreQsoAsync(string localId, CancellationToken ct = default) =>
+        await _logbookClient.RestoreQsoAsync(new RestoreQsoRequest { LocalId = localId },
+            deadline: DateTime.UtcNow.AddSeconds(15), cancellationToken: ct);
+
+    private async Task<IReadOnlyList<QsoRecord>> ListQsosAsync(DeletedRecordsFilter filter, CancellationToken ct)
     {
         var qsos = new List<QsoRecord>();
         using var call = _logbookClient.ListQsos(
             new ListQsosRequest
             {
-                Sort = QsoSortOrder.NewestFirst
+                Sort = QsoSortOrder.NewestFirst,
+                DeletedFilter = filter
             },
             cancellationToken: ct);
 
         await foreach (var response in call.ResponseStream.ReadAllAsync(ct))
         {
-            if (response.Qso is not null)
+            if (response.Qso is { } row && (row.DeletedAt is not null) == (filter == DeletedRecordsFilter.DeletedOnly))
             {
-                qsos.Add(response.Qso);
+                qsos.Add(row);
             }
         }
 

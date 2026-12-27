@@ -1259,6 +1259,47 @@ public sealed class FullQsoCardViewModelTests
     }
 
     [Fact]
+    public void OnlyANewCardReflectsChangesToTheActiveStation()
+    {
+        var engine = new RecordingEngineClient();
+        var original = new StationProfile
+        {
+            StationCallsign = "K1OLD",
+            Grid = "FN31",
+            County = "New Haven",
+            Dxcc = 291,
+            CqZone = 5,
+            ItuZone = 8,
+            Latitude = 41,
+            Longitude = -73,
+        };
+        var changed = new StationProfile { StationCallsign = "K7NEW", Grid = "CN87" };
+        using var draft = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine), original);
+        draft.Comment = "Preserve my draft";
+        draft.RefreshStationPreview(changed);
+        Assert.Equal("K7NEW", draft.StationCallsign);
+        Assert.Equal("K7NEW", draft.SnapshotStationCallsign);
+        Assert.Equal("CN87", draft.SnapshotGrid);
+        Assert.Empty(draft.SnapshotCounty);
+        Assert.Empty(draft.SnapshotDxcc);
+        Assert.Empty(draft.SnapshotCqZone);
+        Assert.Empty(draft.SnapshotItuZone);
+        Assert.Empty(draft.SnapshotLatitude);
+        Assert.Empty(draft.SnapshotLongitude);
+        Assert.Equal("Preserve my draft", draft.Comment);
+
+        using var saved = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            StationCallsign = original.StationCallsign,
+            StationSnapshot = new StationSnapshot { StationCallsign = original.StationCallsign, Grid = original.Grid },
+        });
+        saved.RefreshStationPreview(changed);
+        Assert.Equal("K1OLD", saved.StationCallsign);
+        Assert.Equal("K1OLD", saved.SnapshotStationCallsign);
+        Assert.Equal("FN31", saved.SnapshotGrid);
+    }
+
+    [Fact]
     public void ForNewSeedsStationSnapshotFromActiveProfile()
     {
         var engine = new RecordingEngineClient();

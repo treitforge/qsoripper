@@ -132,7 +132,9 @@ internal static class CliArgumentParser
 
             if (command is null && !arg.StartsWith('-'))
             {
-                command = arg;
+                command = arg == "qso" && i + 1 < args.Length && args[i + 1] is "list" or "restore"
+                    ? args[++i]
+                    : arg;
                 continue;
             }
 

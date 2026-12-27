@@ -148,10 +148,32 @@ internal sealed partial class MainWindow : Window
         box.AddHandler(TextBox.CuttingToClipboardEvent, (_, _) => notify(), RoutingStrategies.Bubble, true);
     }
 
+    private async void OpenTrash(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel is null || _viewModel.IsWizardOpen || _viewModel.IsEngineSwitching
+            || IsAnyOverlayOpen() || _viewModel.RecentQsos.IsDeletePending || _viewModel.RecentQsos.IsPurgePending
+            || OwnedWindows.Count > 0)
+        {
+            return;
+        }
+
+        var focus = FocusManager?.GetFocusedElement();
+        var window = new TrashWindow { DataContext = _viewModel.RecentQsos.Trash };
+        await window.ShowDialog(this);
+        focus?.Focus();
+    }
+
     private void OnPreviewKeyDown(object? sender, KeyEventArgs e)
     {
         if (_viewModel is null || _viewModel.IsWizardOpen)
         {
+            return;
+        }
+
+        if (e.KeyModifiers == KeyModifiers.Control && e.Key == Key.T)
+        {
+            e.Handled = true;
+            OpenTrash(sender, e);
             return;
         }
 

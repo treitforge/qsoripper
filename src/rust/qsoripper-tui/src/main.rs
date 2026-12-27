@@ -8,6 +8,7 @@ mod form;
 mod grpc;
 mod reconciliation;
 mod safe_create;
+mod trash;
 mod ui;
 
 #[cfg(test)]
@@ -28,7 +29,7 @@ mod safe_create_tests {
     #[tokio::test]
     async fn uncertain_create_retains_frozen_request_and_newer_draft() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let mut app = App::new(String::new());
@@ -55,7 +56,7 @@ mod safe_create_tests {
     #[tokio::test]
     async fn normal_save_cannot_repeat_an_unknown_draft_even_after_restart() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
@@ -337,7 +338,7 @@ mod safe_create_tests {
     #[tokio::test]
     async fn unknown_update_keeps_draft_and_persistent_notice() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let mut app = App::new(String::new());
@@ -367,7 +368,7 @@ mod safe_create_tests {
     async fn reconciliation_preserves_draft_and_ignores_results_from_an_older_session() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let mut app = App::new(String::new());
@@ -420,7 +421,7 @@ mod safe_create_tests {
             LogQsoOnceDisposition, LogQsoOnceRequest, LogQsoOnceResponse,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
         let pending_dir = temp.path().join("pending");
@@ -567,7 +568,7 @@ mod safe_create_tests {
     async fn restoring_rejected_draft_requires_confirmation_before_replacing_another() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
@@ -626,7 +627,7 @@ mod safe_create_tests {
 
     #[tokio::test]
     async fn restored_rejection_is_retained_across_restart_and_replacement() {
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let temp = private_tempdir();
         let mut form = LogForm::new();
         form.callsign = "K1SAVED".into();
@@ -655,7 +656,7 @@ mod safe_create_tests {
     async fn recovered_ft4_and_precise_end_time_survive_unchanged_create() {
         use qsoripper_core::proto::qsoripper::domain::Mode;
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
         let rejected_dir = temp.path().join("rejected");
@@ -771,7 +772,7 @@ mod safe_create_tests {
     #[tokio::test]
     async fn recovered_draft_is_not_staged_in_a_different_logbook() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
         let rejected_dir = temp.path().join("rejected");
@@ -805,7 +806,7 @@ mod safe_create_tests {
     async fn discarding_rejected_draft_requires_confirmation() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
@@ -898,7 +899,7 @@ mod safe_create_tests {
             LogQsoOnceSyncState,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
-        let (lookup_tx, _lookup_rx) = watch::channel(String::new());
+        let (lookup_tx, _lookup_rx) = watch::channel(None);
         let (rig_tx, _rig_rx) = watch::channel(true);
         let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
         let temp = private_tempdir();
@@ -1151,7 +1152,7 @@ async fn run<B: ratatui::backend::Backend>(
     endpoint: String,
 ) -> anyhow::Result<()> {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
-    let (lookup_tx, lookup_rx) = watch::channel(String::new());
+    let (lookup_tx, lookup_rx) = watch::channel(None);
     let (rig_enabled_tx, rig_enabled_rx) = watch::channel(true);
 
     let mut app = App::new(endpoint);
@@ -1183,7 +1184,7 @@ async fn run<B: ratatui::backend::Backend>(
     spawn_engine_health_task(channel.clone(), event_tx.clone());
 
     // Prefetch recent QSOs on startup.
-    refresh_recent_qsos(&mut app, &event_tx, &channel);
+    refresh_logbook(&mut app, &event_tx, &channel);
 
     terminal.draw(|f| ui::render_ui(&app, f))?;
 
@@ -1221,7 +1222,7 @@ fn handle_event_with_channel(
     event: AppEvent,
     channel: &tonic::transport::Channel,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
     rig_enabled_tx: &watch::Sender<bool>,
 ) {
     match event {
@@ -1231,16 +1232,22 @@ fn handle_event_with_channel(
         AppEvent::Tick => {
             app.utc_now = qsoripper_core::utc::format_datetime(time::OffsetDateTime::now_utc());
             if app.last_refresh.elapsed() >= std::time::Duration::from_secs(30) {
-                refresh_recent_qsos(app, event_tx, channel);
+                refresh_logbook(app, event_tx, channel);
             }
         }
-        AppEvent::LookupResult { callsign, result } => {
-            if app
-                .form
-                .callsign
-                .trim()
-                .eq_ignore_ascii_case(callsign.trim())
+        AppEvent::LookupResult {
+            callsign,
+            generation,
+            result,
+        } => {
+            if generation == app.lookup_generation
+                && app
+                    .form
+                    .callsign
+                    .trim()
+                    .eq_ignore_ascii_case(callsign.trim())
             {
+                app.lookup_pending = false;
                 match result {
                     Ok(Some(info)) => {
                         if let (Some(id), Some(name)) =
@@ -1383,35 +1390,37 @@ fn handle_event_with_channel(
                 }
             }
         }
+        AppEvent::TrashListed(generation, rows) => app.trash.listed(generation, rows),
+        AppEvent::RestoreFinished(success) => {
+            app.trash.restored(success);
+            refresh_logbook(app, event_tx, channel);
+        }
         AppEvent::QsoDeleted(local_id) => {
-            app.set_status(format!("QSO {local_id} deleted"));
+            app.delete_inflight = false;
+            app.set_status(format!("QSO {local_id} moved to trash"));
             app.delete_candidate_id = None;
             app.view = app::View::LogEntry;
             app.qso_list_focused = false;
             app.qso_selected = None;
-            refresh_recent_qsos(app, event_tx, channel);
+            refresh_logbook(app, event_tx, channel);
         }
-        AppEvent::QsoDeleteFailed(err) => {
-            app.set_error(format!("Delete failed: {err}"));
+        AppEvent::QsoDeleteFailed => {
+            app.delete_inflight = false;
+            app.set_error("Delete unconfirmed. Check the log and trash before retrying.");
             app.delete_candidate_id = None;
             app.view = app::View::LogEntry;
+            refresh_logbook(app, event_tx, channel);
         }
-        AppEvent::PurgeComplete(count) => {
-            app.set_status(format!("Purged {count} QSOs"));
-            app.view = app::View::LogEntry;
-            app.qso_list_focused = false;
-            app.qso_selected = None;
-            refresh_recent_qsos(app, event_tx, channel);
-        }
-        AppEvent::PurgeFailed(err) => {
-            app.set_error(format!("Purge failed: {err}"));
-            app.view = app::View::LogEntry;
+        AppEvent::PurgeFinished(count) => {
+            app.trash.purged(count);
+            refresh_logbook(app, event_tx, channel);
         }
         AppEvent::RecentQsos(qsos) => {
             complete_refresh(app, event_tx, channel);
             if same_qso_records(&app.recent_qsos, &qsos) && selection_valid(app) {
                 return;
             }
+            cancel_changed_delete(app, &qsos);
             let selected_id = app.qso_selected.and_then(|index| {
                 app.filtered_qsos()
                     .get(index)
@@ -1578,6 +1587,8 @@ fn reset_saved_form(app: &mut App) {
         app.last_rig_split = None;
     }
     app.lookup_result = None;
+    app.lookup_pending = false;
+    app.lookup_generation = app.lookup_generation.wrapping_add(1);
     app.lookup_owned_fields.clear();
     app.lookup_manual_fields.clear();
     app.editing_local_id = None;
@@ -1591,7 +1602,7 @@ fn handle_event(
     app: &mut App,
     event: AppEvent,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
     rig_enabled_tx: &watch::Sender<bool>,
     endpoint: &str,
 ) {
@@ -1673,19 +1684,28 @@ fn handle_key_with_channel(
     key: crossterm::event::KeyEvent,
     channel: &tonic::transport::Channel,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
     rig_enabled_tx: &watch::Sender<bool>,
 ) {
     let field = app.form.focused;
     let manual_edit = matches!(app.view, app::View::LogEntry | app::View::Advanced)
         && !app.terminal_too_small
+        && !app.trash.open
+        && app.extra_fields_editor.is_none()
+        && app.reconciliation.is_none()
+        && app.conflict_review.is_none()
+        && app.pending_load.is_none()
+        && !app.pending_rejected_load
+        && !app.pending_rejected_discard
         && (matches!(
             key.code,
             crossterm::event::KeyCode::Backspace | crossterm::event::KeyCode::Delete
-        ) || matches!(key.code, crossterm::event::KeyCode::Char('h' | 'H'))
-            && key
-                .modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL)
+        ) || matches!(
+            key.code,
+            crossterm::event::KeyCode::Char('h' | 'H' | 'u' | 'U')
+        ) && key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::CONTROL)
             || matches!(key.code, crossterm::event::KeyCode::Char(_))
                 && !key
                     .modifiers
@@ -1694,6 +1714,7 @@ fn handle_key_with_channel(
         && !app.qso_list_focused
         && !app.search_focused;
     let old_callsign = app.form.callsign.clone();
+    let old_session = app.draft_session;
     let old_editing_id = app.editing_local_id.clone();
     let old_report = if manual_edit && old_editing_id.is_none() {
         match field {
@@ -1748,9 +1769,11 @@ fn handle_key_with_channel(
     }
     if !app.form.callsign.eq_ignore_ascii_case(&old_callsign)
         && app.editing_local_id == old_editing_id
+        && app.draft_session == old_session
     {
         clear_lookup_owned_fields(app);
         app.lookup_manual_fields.clear();
+        request_lookup(app, lookup_tx);
     }
     if let Some((form, editing_id, timer_active, started_at)) = before {
         if !app.form.has_same_values(&form)
@@ -1772,7 +1795,7 @@ fn handle_key_inner(
     key: crossterm::event::KeyEvent,
     channel: &tonic::transport::Channel,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
     rig_enabled_tx: &watch::Sender<bool>,
 ) {
     use crossterm::event::{KeyCode, KeyModifiers};
@@ -1811,6 +1834,10 @@ fn handle_key_inner(
 
     if app.conflict_review.is_some() {
         handle_conflict_key(app, key, channel, event_tx);
+        return;
+    }
+    if app.trash.open {
+        app.trash.handle_key(key, event_tx, channel);
         return;
     }
     if app.pending_load.is_some() {
@@ -1879,6 +1906,14 @@ fn handle_key_inner(
                 app.extra_fields_editor = None;
             }
         }
+        return;
+    }
+
+    if matches!(app.view, app::View::ConfirmDeleteQso) {
+        handle_confirm_delete_key(app, key, event_tx, channel);
+        return;
+    }
+    if matches!(app.view, app::View::Help) && matches!(key.code, KeyCode::F(9 | 11 | 12)) {
         return;
     }
 
@@ -1956,13 +1991,16 @@ fn handle_key_inner(
         return;
     }
 
-    if matches!(app.view, app::View::ConfirmDeleteQso) {
-        handle_confirm_delete_key(app, key, event_tx, channel);
+    if key.code == KeyCode::F(1) {
+        app.help_return_advanced = matches!(app.view, app::View::Advanced);
+        app.help_scroll = 0;
+        app.view = app::View::Help;
         return;
     }
 
-    if matches!(app.view, app::View::ConfirmPurge) {
-        handle_confirm_purge_key(app, key, event_tx, channel);
+    if trash::toggle(key) {
+        app.trash.open = true;
+        app.trash.refresh(event_tx, channel);
         return;
     }
 
@@ -1971,13 +2009,22 @@ fn handle_key_inner(
         return;
     }
 
-    if app.qso_list_focused && matches!(key.code, KeyCode::F(1 | 4)) {
+    if app.qso_list_focused && matches!(key.code, KeyCode::F(4)) {
         app.qso_list_focused = false;
         app.qso_selected = None;
     }
 
     if app.qso_list_focused {
         handle_qso_list_key(app, key, lookup_tx);
+        return;
+    }
+
+    if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('l' | 'L')) {
+        if app.form.callsign.trim().len() < 3 {
+            app.set_error("Enter at least three callsign characters");
+        } else if !app.lookup_pending {
+            request_lookup(app, lookup_tx);
+        }
         return;
     }
 
@@ -2011,11 +2058,6 @@ fn handle_key_inner(
             app::View::Advanced => app.form.prev_advanced_field(),
             _ => app.form.prev_field(),
         },
-        KeyCode::F(1) => {
-            app.help_return_advanced = matches!(app.view, app::View::Advanced);
-            app.help_scroll = 0;
-            app.view = app::View::Help;
-        }
         KeyCode::F(2) => match app.view {
             app::View::Advanced => {
                 app.view = app::View::LogEntry;
@@ -2028,7 +2070,7 @@ fn handle_key_inner(
                 app.form.focused = Field::Callsign;
                 app.form.field_selected = true;
             }
-            app::View::Help | app::View::ConfirmDeleteQso | app::View::ConfirmPurge => {}
+            app::View::Help | app::View::ConfirmDeleteQso => {}
         },
         KeyCode::F(3) if matches!(app.view, app::View::LogEntry) => {
             if app.filtered_qsos().is_empty() {
@@ -2091,7 +2133,7 @@ fn handle_key_inner(
                 app.form = LogForm::new();
                 app.last_rig_split = None;
                 app.last_auto_rig_tx_power = None;
-                app.lookup_result = None;
+                cancel_lookup(app, lookup_tx);
                 app.lookup_owned_fields.clear();
                 app.lookup_manual_fields.clear();
                 app.editing_local_id = None;
@@ -2099,38 +2141,27 @@ fn handle_key_inner(
                 app.editing_source_record = None;
                 app.reset_timer();
             }
-            app::View::Help | app::View::ConfirmDeleteQso | app::View::ConfirmPurge => {}
+            app::View::Help | app::View::ConfirmDeleteQso => {}
         },
-        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('h' | 'H')
+        KeyCode::Char('a' | 'A') if key.modifiers == KeyModifiers::CONTROL => {
+            app.form.field_selected = app.form.focused_text_len() > 0;
+        }
+        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('h' | 'H' | 'u' | 'U')
             if key.modifiers.contains(KeyModifiers::CONTROL) =>
         {
-            clear_focused_field(app, lookup_tx);
+            app.form.clear_focused_text_field();
         }
         KeyCode::Left if app.form.is_cycle_field() => cycle_left(app),
         KeyCode::Right if app.form.is_cycle_field() => cycle_right(app),
         KeyCode::Left => app.form.move_cursor_left(),
         KeyCode::Right => app.form.move_cursor_right(),
-        KeyCode::Backspace => {
-            let focused = app.form.focused;
-            app.form.backspace_at_cursor();
-            if focused == Field::Callsign {
-                let callsign = app.form.callsign.clone();
-                let _ = lookup_tx.send(callsign);
-            }
-        }
-        KeyCode::Delete => {
-            let focused = app.form.focused;
-            app.form.delete_at_cursor();
-            if focused == Field::Callsign {
-                let callsign = app.form.callsign.clone();
-                let _ = lookup_tx.send(callsign);
-            }
-        }
+        KeyCode::Backspace => app.form.backspace_at_cursor(),
+        KeyCode::Delete => app.form.delete_at_cursor(),
         KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {}
         KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => {
             jump_to_field(app, c);
         }
-        KeyCode::Char(c) => handle_char_key(app, c, lookup_tx),
+        KeyCode::Char(c) => handle_char_key(app, c),
         _ => {}
     }
 }
@@ -2160,11 +2191,27 @@ fn is_engine_owned_field(field: Field) -> bool {
     )
 }
 
-fn clear_focused_field(app: &mut App, lookup_tx: &watch::Sender<String>) {
-    let focused = app.form.focused;
-    app.form.clear_focused_text_field();
-    if focused == Field::Callsign {
-        let _ = lookup_tx.send(app.form.callsign.clone());
+fn cancel_lookup(app: &mut App, lookup_tx: &events::LookupSender) {
+    app.lookup_generation = app.lookup_generation.wrapping_add(1);
+    app.lookup_pending = false;
+    app.lookup_result = None;
+    lookup_tx.send_if_modified(|target| target.take().is_some());
+}
+
+fn request_lookup(app: &mut App, lookup_tx: &events::LookupSender) {
+    if app.form.callsign.trim().len() < 3 {
+        cancel_lookup(app, lookup_tx);
+        return;
+    }
+    app.lookup_generation = app.lookup_generation.wrapping_add(1);
+    app.lookup_result = None;
+    let target = events::LookupTarget {
+        callsign: app.form.callsign.trim().to_string(),
+        generation: app.lookup_generation,
+    };
+    app.lookup_pending = lookup_tx.send(Some(target)).is_ok();
+    if !app.lookup_pending {
+        app.set_error("Callsign lookup unavailable");
     }
 }
 
@@ -2173,7 +2220,7 @@ fn handle_key(
     app: &mut App,
     key: crossterm::event::KeyEvent,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
     rig_enabled_tx: &watch::Sender<bool>,
     endpoint: &str,
 ) {
@@ -2256,19 +2303,16 @@ fn search_byte_index(text: &str, cursor: usize) -> usize {
 fn handle_qso_list_key(
     app: &mut App,
     key: crossterm::event::KeyEvent,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
 ) {
     use crossterm::event::KeyCode;
-    let (max, selected_id, delete_id) = {
+    let (max, selected_id) = {
         let filtered = app.filtered_qsos();
         let max = filtered.len().saturating_sub(1);
         let selected_id = app
             .qso_selected
             .and_then(|i| filtered.get(i).map(|q| q.local_id.clone()));
-        let delete_id = app
-            .qso_selected
-            .and_then(|i| filtered.get(i).map(|q| q.local_id.clone()));
-        (max, selected_id, delete_id)
+        (max, selected_id)
     };
     match key.code {
         KeyCode::Up => {
@@ -2311,14 +2355,18 @@ fn handle_qso_list_key(
                 app.qso_list_focused = false;
             }
         }
-        KeyCode::Char('d' | 'D') | KeyCode::Delete => {
-            if let Some(id) = delete_id {
+        KeyCode::Char('d' | 'D') | KeyCode::Delete
+            if !key.modifiers.intersects(
+                crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
+            ) =>
+        {
+            if let Some(id) = selected_id {
                 app.delete_candidate_id = Some(id);
                 app.view = app::View::ConfirmDeleteQso;
             }
         }
         KeyCode::Char('p' | 'P') => {
-            app.view = app::View::ConfirmPurge;
+            app.set_status("Open Trash with Ctrl+T to review a purge");
         }
         KeyCode::Esc | KeyCode::F(3) => {
             app.qso_list_focused = false;
@@ -2335,10 +2383,18 @@ fn handle_confirm_delete_key(
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     channel: &tonic::transport::Channel,
 ) {
-    use crossterm::event::KeyCode;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    if app.delete_inflight
+        || key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return;
+    }
     match key.code {
         KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
-            if let Some(ref id) = app.delete_candidate_id.clone() {
+            if let Some(id) = app.delete_candidate_id.as_deref() {
+                app.delete_inflight = true;
                 spawn_delete_qso(id, event_tx, channel);
             }
         }
@@ -2360,57 +2416,17 @@ fn spawn_delete_qso(
     let channel = channel.clone();
     let id = local_id.to_string();
     tokio::spawn(async move {
-        match grpc::delete_qso(channel, &id).await {
-            Ok(()) => {
-                let _ = tx.send(AppEvent::QsoDeleted(id));
-            }
-            Err(e) => {
-                let _ = tx.send(AppEvent::QsoDeleteFailed(e.to_string()));
-            }
-        }
-    });
-}
-
-/// Handle key input while the purge-confirmation dialog is showing.
-fn handle_confirm_purge_key(
-    app: &mut App,
-    key: crossterm::event::KeyEvent,
-    event_tx: &mpsc::UnboundedSender<AppEvent>,
-    channel: &tonic::transport::Channel,
-) {
-    use crossterm::event::KeyCode;
-    match key.code {
-        KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
-            spawn_purge_deleted_qsos(event_tx, channel);
-        }
-        KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-            app.view = app::View::LogEntry;
-        }
-        _ => {}
-    }
-}
-
-/// Spawn a task to purge all soft-deleted QSOs and forward the result to the event channel.
-fn spawn_purge_deleted_qsos(
-    event_tx: &mpsc::UnboundedSender<AppEvent>,
-    channel: &tonic::transport::Channel,
-) {
-    let tx = event_tx.clone();
-    let channel = channel.clone();
-    tokio::spawn(async move {
-        match grpc::purge_deleted_qsos(channel).await {
-            Ok(count) => {
-                let _ = tx.send(AppEvent::PurgeComplete(count));
-            }
-            Err(e) => {
-                let _ = tx.send(AppEvent::PurgeFailed(e.to_string()));
-            }
-        }
+        let result = if grpc::delete_qso(channel, &id).await.is_ok() {
+            AppEvent::QsoDeleted(id)
+        } else {
+            AppEvent::QsoDeleteFailed
+        };
+        let _ = tx.send(result);
     });
 }
 
 /// Handle a plain character key press — type-selects Band/Mode, or appends to text fields.
-fn handle_char_key(app: &mut App, c: char, lookup_tx: &watch::Sender<String>) {
+fn handle_char_key(app: &mut App, c: char) {
     let focused = app.form.focused;
     if focused == Field::Callsign
         && (app.form.callsign.is_empty() || app.form.field_selected)
@@ -2436,10 +2452,6 @@ fn handle_char_key(app: &mut App, c: char, lookup_tx: &watch::Sender<String>) {
                 c
             };
             app.form.insert_char_at_cursor(ch);
-            if focused == Field::Callsign {
-                let callsign = app.form.callsign.clone();
-                let _ = lookup_tx.send(callsign);
-            }
         }
     }
 }
@@ -2623,7 +2635,12 @@ fn sync_status_label(status: i32) -> &'static str {
     }
 }
 
-fn request_qso_load(app: &mut App, id: String, advanced: bool, lookup_tx: &watch::Sender<String>) {
+fn request_qso_load(
+    app: &mut App,
+    id: String,
+    advanced: bool,
+    lookup_tx: &crate::events::LookupSender,
+) {
     if has_unsaved_draft(app) {
         app.pending_load = Some((id, advanced));
     } else {
@@ -2664,7 +2681,7 @@ fn has_unsaved_draft(app: &App) -> bool {
 }
 
 /// Load the complete QSO into the edit form.
-fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &watch::Sender<String>) {
+fn load_qso_into_form(app: &mut App, local_id: &str, lookup_tx: &crate::events::LookupSender) {
     let Some(qso) = app
         .recent_qsos
         .iter()
@@ -2685,7 +2702,7 @@ fn load_record_into_form(
     app: &mut App,
     qso: &app::RecentQso,
     local_id: &str,
-    lookup_tx: &watch::Sender<String>,
+    lookup_tx: &crate::events::LookupSender,
 ) {
     let advanced_tab = app.form.advanced_tab;
     app.draft_generation = app.draft_generation.wrapping_add(1);
@@ -2850,13 +2867,12 @@ fn load_record_into_form(
     app.editing_local_id = Some(local_id.to_string());
     app.lookup_owned_fields.clear();
     app.lookup_manual_fields.clear();
-    app.lookup_result = None;
+    cancel_lookup(app, lookup_tx);
     app.editing_initial_form = Some(app.form.clone());
     app.editing_source_record = Some(qso.source_record.clone());
     if matches!(app.view, app::View::Advanced) {
         app.view = app::View::LogEntry;
     }
-    let _ = lookup_tx.send(app.form.callsign.clone());
 }
 
 /// Spawn a task to save the current form contents.
@@ -3369,7 +3385,7 @@ fn handle_rejected_create(app: &mut App, pending: safe_create::PendingCreate) {
     }
 }
 
-fn restore_rejected_create(app: &mut App, lookup_tx: &watch::Sender<String>) {
+fn restore_rejected_create(app: &mut App, lookup_tx: &crate::events::LookupSender) {
     let Some(request) = app.rejected_creates.first().cloned() else {
         return;
     };
@@ -3462,6 +3478,15 @@ fn cycle_right(app: &mut App) {
 }
 
 /// Spawn a task to refresh the recent QSOs list and forward the result to the event channel.
+fn refresh_logbook(
+    app: &mut App,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    channel: &tonic::transport::Channel,
+) {
+    app.trash.refresh(event_tx, channel);
+    refresh_recent_qsos(app, event_tx, channel);
+}
+
 fn refresh_recent_qsos(
     app: &mut App,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
@@ -3510,6 +3535,24 @@ fn same_qso_records(left: &[app::RecentQso], right: &[app::RecentQso]) -> bool {
             .iter()
             .zip(right)
             .all(|(a, b)| a.source_record == b.source_record)
+}
+
+fn cancel_changed_delete(app: &mut App, rows: &[app::RecentQso]) {
+    let Some(id) = app.delete_candidate_id.as_deref() else {
+        return;
+    };
+    if app.delete_inflight {
+        return;
+    }
+    let unchanged = app.find_qso_by_id(id).is_some_and(|target| {
+        rows.iter()
+            .any(|row| row.local_id == id && row.source_record == target.source_record)
+    });
+    if !unchanged {
+        app.view = app::View::LogEntry;
+        app.delete_candidate_id = None;
+        app.set_error("Delete canceled. The selected QSO changed. Check the log.");
+    }
 }
 
 fn selection_valid(app: &App) -> bool {
@@ -4311,6 +4354,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: "K1ABC/P".into(),
                 result: Ok(Some(info)),
             },
@@ -4757,6 +4801,7 @@ mod tests {
 
     fn name_lookup(callsign: &str, name: &str) -> AppEvent {
         AppEvent::LookupResult {
+            generation: 0,
             callsign: callsign.into(),
             result: Ok(Some(app::CallsignInfo {
                 callsign: callsign.into(),
@@ -4792,8 +4837,8 @@ mod tests {
         App::new("http://localhost:50051".to_string())
     }
 
-    fn make_watch() -> (watch::Sender<String>, watch::Receiver<String>) {
-        watch::channel(String::new())
+    fn make_watch() -> (crate::events::LookupSender, crate::events::LookupReceiver) {
+        watch::channel(None)
     }
 
     fn make_rig_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
@@ -5647,6 +5692,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: "K7ABC".into(),
                 result: Ok(Some(info)),
             },
@@ -5680,6 +5726,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: "K7ABC".into(),
                 result: Ok(Some(info)),
             },
@@ -5712,6 +5759,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: "K7ABC".into(),
                 result: Ok(Some(stale_info)),
             },
@@ -5747,6 +5795,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: "K7ABC".into(),
                 result: Ok(Some(info)),
             },
@@ -5768,6 +5817,7 @@ mod tests {
         handle_event(
             &mut app,
             AppEvent::LookupResult {
+                generation: 0,
                 callsign: String::new(),
                 result: Ok(None),
             },
@@ -5824,7 +5874,7 @@ mod tests {
         let mut app = make_app();
         handle_event(
             &mut app,
-            AppEvent::QsoDeleteFailed("not found".to_string()),
+            AppEvent::QsoDeleteFailed,
             &tx,
             &lookup_tx,
             &rig_tx,
@@ -5834,6 +5884,38 @@ mod tests {
         assert!(msg.is_error);
         assert!(matches!(app.view, View::LogEntry));
         assert!(app.delete_candidate_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_cancels_delete_if_the_reviewed_qso_changes_or_disappears() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup, _lookup_rx) = make_watch();
+        let (rig, _rig_rx) = make_rig_watch();
+        for rows in [vec![make_qso("id", "K7NEW")], vec![]] {
+            let mut app = make_app();
+            app.recent_qsos = vec![make_qso("id", "K7OLD")];
+            app.qso_list_focused = true;
+            app.qso_selected = Some(0);
+            handle_qso_list_key(&mut app, make_key(KeyCode::Delete), &lookup);
+            handle_event(
+                &mut app,
+                AppEvent::RecentQsos(vec![make_qso("2", "K7XYZ"), make_qso("id", "K7OLD")]),
+                &tx,
+                &lookup,
+                &rig,
+                "",
+            );
+            assert_eq!(app.delete_candidate_id.as_deref(), Some("id"));
+            handle_event(&mut app, AppEvent::RecentQsos(rows), &tx, &lookup, &rig, "");
+            assert!(app.delete_candidate_id.is_none());
+            assert!(matches!(app.view, View::LogEntry));
+            assert!(app
+                .status_message
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("Delete canceled"));
+        }
     }
 
     #[tokio::test]
@@ -6171,7 +6253,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn historical_lookup_starts_when_opened_not_when_list_refreshes() {
+    async fn trash_is_accessible_without_active_rows_and_does_not_change_the_draft() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup, _lookup_rx) = make_watch();
+        let (rig, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.callsign = "K1DRAFT".into();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let press = |app: &mut App, key| handle_key(app, key, &tx, &lookup, &rig, "");
+        press(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        );
+        terminal.draw(|f| ui::render_ui(&app, f)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(text.contains("Loading trash"));
+        assert!(!text.contains("R Restore"));
+        assert!(!text.contains("P Purge"));
+        for code in [
+            KeyCode::Delete,
+            KeyCode::Char('d'),
+            KeyCode::Char('p'),
+            KeyCode::F(10),
+            KeyCode::Esc,
+        ] {
+            press(&mut app, make_key(code));
+        }
+        assert!(matches!(app.view, View::LogEntry));
+        assert_eq!(app.form.callsign, "K1DRAFT");
+        assert!(app.pending_create.is_none());
+    }
+
+    #[tokio::test]
+    async fn loading_same_callsign_cancels_previous_lookup_and_ignores_late_reply() {
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup_tx, mut lookup_rx) = make_watch();
+        let (rig_tx, _rig_rx) = make_rig_watch();
+        let mut app = make_app();
+        app.form.callsign = "K1TEST".into();
+        request_lookup(&mut app, &lookup_tx);
+        let previous = app.lookup_generation;
+        assert!(app.lookup_pending);
+        app.recent_qsos.push(make_qso("q1", "K1TEST"));
+        load_qso_into_form(&mut app, "q1", &lookup_tx);
+        assert!(lookup_rx.borrow_and_update().is_none());
+        assert!(!app.lookup_pending);
+        app.view = View::Advanced;
+        handle_key(
+            &mut app,
+            make_key_with_mod(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(app.lookup_pending);
+        let mut result = name_lookup("K1TEST", "Old response");
+        if let AppEvent::LookupResult { generation, .. } = &mut result {
+            *generation = previous;
+        }
+        handle_event(&mut app, result, &tx, &lookup_tx, &rig_tx, "");
+        assert!(app.lookup_result.is_none());
+        assert!(app.lookup_pending);
+        let mut result = name_lookup("K1TEST", "Current response");
+        if let AppEvent::LookupResult { generation, .. } = &mut result {
+            *generation = app.lookup_generation;
+        }
+        handle_event(&mut app, result, &tx, &lookup_tx, &rig_tx, "");
+        assert_eq!(
+            app.lookup_result.as_ref().unwrap().name.as_deref(),
+            Some("Current response")
+        );
+        assert!(app.form.worked_name.is_empty());
+        assert!(!app.lookup_pending);
+    }
+
+    #[tokio::test]
+    async fn historical_lookup_requires_a_command_or_a_callsign_edit() {
         let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
         let (lookup_tx, mut lookup_rx) = make_watch();
         let (rig_tx, _rig_rx) = make_rig_watch();
@@ -6188,8 +6353,46 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(!lookup_rx.has_changed().unwrap());
         load_qso_into_form(&mut app, "q1", &lookup_tx);
+        assert!(!lookup_rx.has_changed().unwrap());
+        let lookup = make_key_with_mod(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        handle_key(&mut app, lookup, &tx, &lookup_tx, &rig_tx, "");
         assert!(lookup_rx.has_changed().unwrap());
-        assert_eq!(&*lookup_rx.borrow_and_update(), "K1TEST");
+        assert_eq!(
+            lookup_rx.borrow_and_update().as_ref().unwrap().callsign,
+            "K1TEST"
+        );
+        handle_key(&mut app, lookup, &tx, &lookup_tx, &rig_tx, "");
+        assert!(!lookup_rx.has_changed().unwrap());
+        app.form.field_selected = false;
+        handle_key(
+            &mut app,
+            make_key(KeyCode::End),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Delete),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert!(!lookup_rx.has_changed().unwrap());
+        handle_key(
+            &mut app,
+            make_key(KeyCode::Char('x')),
+            &tx,
+            &lookup_tx,
+            &rig_tx,
+            "",
+        );
+        assert_eq!(
+            lookup_rx.borrow_and_update().as_ref().unwrap().callsign,
+            "K1TESTX"
+        );
     }
 
     #[test]
@@ -7028,103 +7231,92 @@ mod tests {
         assert_eq!(app.form.rig_frequency_rx_hz, Some(7_032_000));
         assert_eq!(app.form.rig_band_rx.as_deref(), Some("40M"));
     }
-    #[test]
-    fn handle_qso_list_key_p_sets_confirm_purge_view() {
-        let (lookup_tx, _rx) = make_watch();
+    #[tokio::test]
+    async fn active_list_rejects_purge_and_modified_delete_keys() {
+        let (lookup, _rx) = make_watch();
         let mut app = make_app();
         app.recent_qsos.push(make_qso("1", "K7ABC"));
         app.qso_list_focused = true;
         app.qso_selected = Some(0);
-        handle_qso_list_key(&mut app, make_key(KeyCode::Char('p')), &lookup_tx);
-        assert!(matches!(app.view, View::ConfirmPurge));
+        for key in [
+            make_key(KeyCode::Char('p')),
+            make_key(KeyCode::Char('P')),
+            make_key_with_mod(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            make_key_with_mod(KeyCode::Delete, KeyModifiers::ALT),
+        ] {
+            handle_qso_list_key(&mut app, key, &lookup);
+            assert!(matches!(app.view, View::LogEntry));
+            assert!(app.delete_candidate_id.is_none());
+        }
     }
 
-    #[test]
-    fn handle_qso_list_key_upper_p_sets_confirm_purge_view() {
-        let (lookup_tx, _rx) = make_watch();
+    #[tokio::test]
+    async fn modal_commands_preserve_list_focus_and_delete_target() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (lookup, _lookup_rx) = make_watch();
+        let (rig, _rig_rx) = make_rig_watch();
+        let press = |app: &mut App, key| handle_key(app, key, &tx, &lookup, &rig, "");
         let mut app = make_app();
-        app.recent_qsos.push(make_qso("1", "K7ABC"));
+        app.recent_qsos = vec![make_qso("1", "K7ABC"), make_qso("2", "W1AW")];
         app.qso_list_focused = true;
-        app.qso_selected = Some(0);
-        handle_qso_list_key(&mut app, make_key(KeyCode::Char('P')), &lookup_tx);
-        assert!(matches!(app.view, View::ConfirmPurge));
+        app.qso_selected = Some(1);
+        press(&mut app, make_key(KeyCode::F(1)));
+        press(&mut app, make_key(KeyCode::Esc));
+        assert!(app.qso_list_focused);
+        assert_eq!(app.qso_selected, Some(1));
+        press(&mut app, make_key(KeyCode::Char('d')));
+        for code in [KeyCode::F(8), KeyCode::F(9), KeyCode::F(11), KeyCode::F(12)] {
+            press(&mut app, make_key(code));
+        }
+        press(
+            &mut app,
+            make_key_with_mod(KeyCode::Enter, KeyModifiers::ALT),
+        );
+        assert!(app.reconciliation.is_none());
+        assert_eq!(app.delete_candidate_id.as_deref(), Some("2"));
+        assert!(rx.try_recv().is_err());
+        press(&mut app, make_key(KeyCode::Esc));
+        assert!(matches!(app.view, View::LogEntry));
+        press(&mut app, make_key(KeyCode::F(4)));
+        assert!(app.search_focused);
+        press(&mut app, make_key(KeyCode::F(1)));
+        assert!(matches!(app.view, View::Help));
+        press(&mut app, make_key(KeyCode::Esc));
+        assert!(app.search_focused);
     }
 
     #[tokio::test]
-    async fn handle_key_confirm_purge_n_cancels() {
+    async fn control_encodings_select_or_clear_only_the_visible_field() {
         let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-        let (lookup_tx, _lookup_rx) = make_watch();
-        let (rig_tx, _rig_rx) = make_rig_watch();
-        let mut app = make_app();
-        app.view = View::ConfirmPurge;
-        handle_key(
-            &mut app,
-            make_key(KeyCode::Char('n')),
-            &tx,
-            &lookup_tx,
-            &rig_tx,
-            "",
-        );
-        assert!(matches!(app.view, View::LogEntry));
-    }
-
-    #[tokio::test]
-    async fn handle_key_confirm_purge_esc_cancels() {
-        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-        let (lookup_tx, _lookup_rx) = make_watch();
-        let (rig_tx, _rig_rx) = make_rig_watch();
-        let mut app = make_app();
-        app.view = View::ConfirmPurge;
-        handle_key(
-            &mut app,
-            make_key(KeyCode::Esc),
-            &tx,
-            &lookup_tx,
-            &rig_tx,
-            "",
-        );
-        assert!(matches!(app.view, View::LogEntry));
-    }
-
-    #[tokio::test]
-    async fn handle_event_purge_complete_sets_status() {
-        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-        let (lookup_tx, _lookup_rx) = make_watch();
-        let (rig_tx, _rig_rx) = make_rig_watch();
-        let mut app = make_app();
-        app.view = View::ConfirmPurge;
-        handle_event(
-            &mut app,
-            AppEvent::PurgeComplete(5),
-            &tx,
-            &lookup_tx,
-            &rig_tx,
-            "",
-        );
-        assert!(matches!(app.view, View::LogEntry));
-        let msg = app.status_message.as_ref().unwrap();
-        assert!(!msg.is_error);
-        assert!(msg.text.contains('5'));
-    }
-
-    #[tokio::test]
-    async fn handle_event_purge_failed_sets_error() {
-        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-        let (lookup_tx, _lookup_rx) = make_watch();
-        let (rig_tx, _rig_rx) = make_rig_watch();
-        let mut app = make_app();
-        app.view = View::ConfirmPurge;
-        handle_event(
-            &mut app,
-            AppEvent::PurgeFailed("connection refused".to_string()),
-            &tx,
-            &lookup_tx,
-            &rig_tx,
-            "",
-        );
-        assert!(matches!(app.view, View::LogEntry));
-        let msg = app.status_message.as_ref().unwrap();
-        assert!(msg.is_error);
-        assert!(msg.text.contains("connection refused"));
+        let (lookup, _lookup_rx) = make_watch();
+        let (rig, _rig_rx) = make_rig_watch();
+        let ctrl = |app: &mut App, code| {
+            handle_key(
+                app,
+                make_key_with_mod(code, KeyModifiers::CONTROL),
+                &tx,
+                &lookup,
+                &rig,
+                "",
+            );
+        };
+        for code in [
+            KeyCode::Char('h'),
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Char('u'),
+        ] {
+            let mut app = make_app();
+            app.form.callsign = "W1AW".into();
+            app.form.focused = Field::Comment;
+            app.form.comment = "original".into();
+            ctrl(&mut app, KeyCode::Char('a'));
+            assert_eq!(app.form.comment, "original");
+            assert!(app.form.field_selected);
+            app.form.field_selected = false;
+            ctrl(&mut app, code);
+            assert!(app.form.comment.is_empty());
+            assert_eq!(app.form.callsign, "W1AW");
+        }
     }
 }

@@ -86,6 +86,7 @@ impl SqliteStorageBuilder {
             .execute(INITIAL_SCHEMA)
             .map_err(map_sqlite_error)?;
         apply_soft_delete_migration(&connection)?;
+        apply_import_key_migration(&connection)?;
         apply_lotw_sync_metadata_migration(&connection)?;
         connection
             .execute(HISTORY_INDEX_MIGRATION)
@@ -134,6 +135,57 @@ impl SqliteStorageBuilder {
                 .map(|_| std::sync::Arc::new(tokio::sync::Mutex::new(())))
                 .collect(),
         })
+    }
+}
+
+fn apply_import_key_migration(connection: &ConnectionThreadSafe) -> Result<(), StorageError> {
+    crate::with_immediate_transaction(connection, || {
+        if !has_column(connection, "qsos", "external_identity")? {
+            connection
+                .execute(
+                    "ALTER TABLE qsos ADD COLUMN external_identity TEXT;
+                 ALTER TABLE qsos ADD COLUMN import_fingerprint TEXT;",
+                )
+                .map_err(map_sqlite_error)?;
+            backfill_import_keys(connection)?;
+        }
+        connection
+            .execute(crate::migrations::IMPORT_KEYS)
+            .map_err(map_sqlite_error)
+    })
+}
+
+fn backfill_import_keys(connection: &ConnectionThreadSafe) -> Result<(), StorageError> {
+    // Keep memory bounded and finish each read before changing the same table.
+    let mut last = i64::MIN;
+    loop {
+        let mut batch = Vec::new();
+        let mut rows = connection.prepare(
+            "SELECT rowid, record FROM qsos WHERE rowid > ? AND instr(record, CAST('APP_' AS BLOB)) > 0 ORDER BY rowid LIMIT 256"
+        ).map_err(map_sqlite_error)?;
+        rows.bind((1, last)).map_err(map_sqlite_error)?;
+        while rows.next().map_err(map_sqlite_error)? == State::Row {
+            last = rows.read::<i64, _>(0).map_err(map_sqlite_error)?;
+            let bytes = rows.read::<Vec<u8>, _>(1).map_err(map_sqlite_error)?;
+            let qso = crate::decode_qso(&bytes)?;
+            batch.push([
+                crate::external_identity(&qso),
+                crate::import_fingerprint(&qso),
+                Value::Integer(last),
+            ]);
+        }
+        drop(rows);
+        if batch.is_empty() {
+            return Ok(());
+        }
+        for values in batch {
+            crate::execute_statement(
+                connection,
+                "UPDATE qsos SET external_identity = ?, import_fingerprint = ? WHERE rowid = ?",
+                &values,
+            )
+            .map_err(map_sqlite_error)?;
+        }
     }
 }
 

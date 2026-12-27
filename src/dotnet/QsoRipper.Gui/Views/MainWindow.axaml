@@ -166,6 +166,7 @@
                   Command="{Binding FocusSearchCommand}" />
         <MenuItem Header="_Refresh QSOs" InputGesture="F5"
                   Command="{Binding RecentQsos.RefreshCommand}" />
+        <MenuItem Header="_Trash..." InputGesture="Ctrl+T" Click="OpenTrash" />
         <MenuItem Header="Zoom _In" InputGesture="Ctrl++"
                   Command="{Binding RecentQsos.ZoomInCommand}" />
         <MenuItem Header="Zoom _Out" InputGesture="Ctrl+-"
@@ -287,6 +288,12 @@
                     MinWidth="62"
                     MinHeight="28"
                     IsVisible="{Binding IsSetupIncomplete}" />
+            <Button x:Name="TrashButton"
+                    AutomationProperties.AutomationId="TrashButton"
+                    Content="{Binding RecentQsos.Trash.CountLabel}"
+                    Click="OpenTrash"
+                    ToolTip.Tip="View deleted QSOs and restore a contact (Ctrl+T)"
+                    FontSize="11.5" MinHeight="28" />
             <Button x:Name="SyncNowButton"
                     AutomationProperties.AutomationId="SyncNowButton"
                     Content="⟳ Sync  F6"
@@ -1123,7 +1130,16 @@
                        MaxWidth="140"
                        Opacity="0.70" />
             <TextBlock Text="│" Opacity="0.30" FontSize="11" />
-            <TextBlock Text="{Binding ActiveStationText}" FontSize="11.5" Foreground="#FFB347" TextTrimming="CharacterEllipsis" MaxWidth="180" />
+            <Button x:Name="ActiveStationButton"
+                    AutomationProperties.AutomationId="ActiveStationButton"
+                    AutomationProperties.Name="Open active station profile"
+                    Command="{Binding OpenSettingsCommand}"
+                    ToolTip.Tip="Open active station profile (Ctrl+,)"
+                    Padding="2,0" MinHeight="0" VerticalAlignment="Center"
+                    Background="Transparent" BorderThickness="0">
+              <TextBlock Text="{Binding ActiveStationText}" FontSize="11.5" TextDecorations="Underline"
+                         TextTrimming="CharacterEllipsis" MaxWidth="180" />
+            </Button>
             <TextBlock Text="│" Opacity="0.30" FontSize="11" />
             <TextBlock Text="{Binding ActiveProfileText}" FontSize="11.5" TextTrimming="CharacterEllipsis" MaxWidth="180" Opacity="0.70" />
             <TextBlock Text="│" Opacity="0.30" FontSize="11" />
@@ -1152,17 +1168,18 @@
                 BoxShadow="0 8 24 0 #40000000"
                 MinWidth="320">
           <StackPanel Spacing="16">
-            <TextBlock Text="Delete QSO?"
+            <TextBlock Text="Move QSO to trash?"
                        FontSize="16"
                        FontWeight="SemiBold" />
             <TextBlock FontSize="13"
                        TextWrapping="Wrap">
-              <Run Text="Permanently delete the QSO with " />
+              <Run Text="Move the QSO with " />
               <Run Text="{Binding RecentQsos.DeleteConfirmCallsign}"
                    FontWeight="Bold"
                    Foreground="#00d4ff" />
-              <Run Text="?" />
+              <Run Text=" to trash?" />
             </TextBlock>
+            <TextBlock Text="{Binding RecentQsos.DeleteConsequence}" FontSize="12" MaxWidth="360" TextWrapping="Wrap" />
             <StackPanel Orientation="Horizontal"
                         Spacing="10"
                         HorizontalAlignment="Right">
@@ -1170,7 +1187,7 @@
                       MinWidth="80"
                       Foreground="{DynamicResource SystemControlForegroundBaseHighBrush}"
                       Command="{Binding RecentQsos.CancelDeleteCommand}" />
-              <Button Content="Delete"
+              <Button Content="Move to trash"
                       MinWidth="80"
                       Foreground="White"
                       Classes="accent"

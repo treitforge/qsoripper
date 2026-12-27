@@ -39,12 +39,13 @@ use qsoripper_core::space_weather::{
     NOAA_SOLAR_INDICES_URL_ENV_VAR, NOAA_SPACE_WEATHER_ENABLED_ENV_VAR,
     NOAA_STALE_AFTER_SECONDS_ENV_VAR,
 };
-use tokio::sync::RwLock;
+use qsoripper_core::storage::EngineStorage;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::station_profile_support::{
     insert_station_profile_runtime_values, normalize_station_profile,
 };
-use crate::{build_storage, parse_storage_backend, StorageOptions};
+use crate::{build_storage, parse_storage_backend, StorageBackendKind, StorageOptions};
 
 pub(crate) const STORAGE_BACKEND_ENV_VAR: &str = "QSORIPPER_STORAGE_BACKEND";
 pub(crate) const SQLITE_PATH_ENV_VAR: &str = "QSORIPPER_SQLITE_PATH";
@@ -104,17 +105,19 @@ const CONFLICT_POLICY_ALLOWED_VALUES: &[&str] = &["last_write_wins", "flag_for_r
 
 #[derive(Clone)]
 struct RuntimeBindings {
-    logbook_engine: LogbookEngine,
+    storage: Arc<dyn EngineStorage>,
+    storage_options: StorageOptions,
     lookup_coordinator: Arc<LookupCoordinator>,
     contest_calendar_monitor: Arc<ContestCalendarMonitor>,
     space_weather_monitor: Arc<SpaceWeatherMonitor>,
     rig_control_monitor: Arc<RigControlMonitor>,
-    active_storage_backend: String,
     lookup_provider_summary: String,
     active_station_profile: Option<StationProfile>,
 }
 
 pub(crate) struct RuntimeConfigManager {
+    // Serialize read-modify-write changes without blocking requests on the current log.
+    update: Mutex<()>,
     config_file_values: RwLock<BTreeMap<String, String>>,
     startup_values: BTreeMap<String, String>,
     session_station_profile_override: RwLock<Option<StationProfile>>,
@@ -144,8 +147,9 @@ impl RuntimeConfigManager {
         config_file_values: BTreeMap<String, String>,
     ) -> Result<Self, String> {
         let effective_values = merged_base_values(&config_file_values, &startup_values);
-        let bindings = build_runtime_bindings(&effective_values)?;
+        let bindings = build_runtime_bindings(&effective_values, None)?;
         Ok(Self {
+            update: Mutex::new(()),
             config_file_values: RwLock::new(config_file_values),
             startup_values,
             session_station_profile_override: RwLock::new(None),
@@ -173,6 +177,7 @@ impl RuntimeConfigManager {
         &self,
         request: ApplyRuntimeConfigRequest,
     ) -> Result<RuntimeConfigSnapshot, String> {
+        let _update = self.update.lock().await;
         let mut next_overrides = self.overrides.read().await.clone();
 
         for mutation in request.mutations {
@@ -186,6 +191,7 @@ impl RuntimeConfigManager {
         &self,
         request: ResetRuntimeConfigRequest,
     ) -> Result<RuntimeConfigSnapshot, String> {
+        let _update = self.update.lock().await;
         let mut next_overrides = self.overrides.read().await.clone();
 
         if request.keys.is_empty() {
@@ -201,13 +207,13 @@ impl RuntimeConfigManager {
     }
 
     pub(crate) async fn logbook_engine(&self) -> LogbookEngine {
-        self.bindings.read().await.logbook_engine.clone()
+        LogbookEngine::new(Arc::clone(&self.bindings.read().await.storage))
     }
 
     pub(crate) async fn logbook_context(&self) -> (LogbookEngine, Option<StationProfile>) {
         let bindings = self.bindings.read().await;
         (
-            bindings.logbook_engine.clone(),
+            LogbookEngine::new(Arc::clone(&bindings.storage)),
             bindings.active_station_profile.clone(),
         )
     }
@@ -221,7 +227,7 @@ impl RuntimeConfigManager {
     ) -> (LogbookEngine, Arc<LookupCoordinator>) {
         let bindings = self.bindings.read().await;
         (
-            bindings.logbook_engine.clone(),
+            LogbookEngine::new(Arc::clone(&bindings.storage)),
             bindings.lookup_coordinator.clone(),
         )
     }
@@ -239,7 +245,7 @@ impl RuntimeConfigManager {
     }
 
     pub(crate) async fn active_storage_backend(&self) -> String {
-        self.bindings.read().await.active_storage_backend.clone()
+        self.bindings.read().await.storage.backend_name().to_owned()
     }
 
     pub(crate) async fn effective_values(&self) -> BTreeMap<String, String> {
@@ -262,13 +268,14 @@ impl RuntimeConfigManager {
             session_station_profile_override.as_ref(),
             &overrides,
         );
-        build_runtime_bindings(&effective_values).map(|_| ())
+        self.updated_bindings(&effective_values).await.map(|_| ())
     }
 
     pub(crate) async fn replace_config_file_values(
         &self,
         next_config_file_values: BTreeMap<String, String>,
     ) -> Result<RuntimeConfigSnapshot, String> {
+        let _update = self.update.lock().await;
         let session_station_profile_override =
             self.session_station_profile_override.read().await.clone();
         let overrides = self.overrides.read().await.clone();
@@ -278,7 +285,7 @@ impl RuntimeConfigManager {
             session_station_profile_override.as_ref(),
             &overrides,
         );
-        let next_bindings = build_runtime_bindings(&effective_values)?;
+        let next_bindings = self.updated_bindings(&effective_values).await?;
 
         {
             let mut bindings = self.bindings.write().await;
@@ -297,6 +304,7 @@ impl RuntimeConfigManager {
         &self,
         profile: Option<StationProfile>,
     ) -> Result<Option<StationProfile>, String> {
+        let _update = self.update.lock().await;
         let normalized = profile
             .map(|profile| {
                 normalize_station_profile(
@@ -311,7 +319,7 @@ impl RuntimeConfigManager {
         let base_values = merged_base_values(&config_file_values, &self.startup_values);
         let effective_values =
             build_effective_values(&base_values, normalized.as_ref(), &overrides);
-        let next_bindings = build_runtime_bindings(&effective_values)?;
+        let next_bindings = self.updated_bindings(&effective_values).await?;
 
         {
             let mut bindings = self.bindings.write().await;
@@ -334,6 +342,14 @@ impl RuntimeConfigManager {
         self.bindings.read().await.active_station_profile.clone()
     }
 
+    async fn updated_bindings(
+        &self,
+        effective_values: &BTreeMap<String, String>,
+    ) -> Result<RuntimeBindings, String> {
+        let current = self.bindings.read().await.clone();
+        build_runtime_bindings(effective_values, Some(&current))
+    }
+
     async fn swap_runtime(
         &self,
         next_overrides: BTreeMap<String, String>,
@@ -347,7 +363,7 @@ impl RuntimeConfigManager {
             session_station_profile_override.as_ref(),
             &next_overrides,
         );
-        let next_bindings = build_runtime_bindings(&effective_values)?;
+        let next_bindings = self.updated_bindings(&effective_values).await?;
 
         {
             let mut bindings = self.bindings.write().await;
@@ -1169,19 +1185,29 @@ fn station_profile_override_values(profile: Option<&StationProfile>) -> BTreeMap
     values
 }
 
-fn build_runtime_bindings(values: &BTreeMap<String, String>) -> Result<RuntimeBindings, String> {
+fn build_runtime_bindings(
+    values: &BTreeMap<String, String>,
+    current: Option<&RuntimeBindings>,
+) -> Result<RuntimeBindings, String> {
     validate_wsjtx_ingest_values(values)?;
-    let storage = build_storage(
-        &parse_storage_options_from_values(values).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let logbook_engine = LogbookEngine::new(Arc::clone(&storage));
-    let active_storage_backend = logbook_engine.storage_backend_name().to_string();
+    let storage_options =
+        parse_storage_options_from_values(values).map_err(|error| error.to_string())?;
+    // Reopening an in-memory log discards all contacts, trash and pending operations.
+    let storage = match current {
+        Some(previous)
+            if previous.storage_options.backend == storage_options.backend
+                && (storage_options.backend == StorageBackendKind::Memory
+                    || previous.storage_options.sqlite_path == storage_options.sqlite_path) =>
+        {
+            Arc::clone(&previous.storage)
+        }
+        _ => build_storage(&storage_options).map_err(|error| error.to_string())?,
+    };
     let (provider, lookup_provider_summary) = build_lookup_provider(values);
     let lookup_coordinator = Arc::new(LookupCoordinator::with_snapshot_store(
         provider,
         LookupCoordinatorConfig::default(),
-        storage,
+        Arc::clone(&storage),
     ));
     let contest_calendar_monitor = build_contest_calendar_monitor(values);
     let space_weather_monitor = build_space_weather_monitor(values);
@@ -1189,12 +1215,12 @@ fn build_runtime_bindings(values: &BTreeMap<String, String>) -> Result<RuntimeBi
     let active_station_profile = build_active_station_profile(values)?;
 
     Ok(RuntimeBindings {
-        logbook_engine,
+        storage,
+        storage_options,
         lookup_coordinator,
         contest_calendar_monitor,
         space_weather_monitor,
         rig_control_monitor,
-        active_storage_backend,
         lookup_provider_summary,
         active_station_profile,
     })
@@ -1483,13 +1509,14 @@ fn build_snapshot(
         );
     }
 
-    let persistence_summary = match bindings.active_storage_backend.as_str() {
+    let active_storage_backend = bindings.storage.backend_name();
+    let persistence_summary = match active_storage_backend {
         "memory" => "In-memory logbook".to_string(),
         "sqlite" => "SQLite logbook".to_string(),
         other if !other.is_empty() => other.to_string(),
         _ => "Unspecified persistence".to_string(),
     };
-    let persistence_location = if bindings.active_storage_backend == "sqlite" {
+    let persistence_location = if active_storage_backend == "sqlite" {
         merged.get(SQLITE_PATH_ENV_VAR).cloned()
     } else {
         None
@@ -1498,7 +1525,7 @@ fn build_snapshot(
     RuntimeConfigSnapshot {
         definitions,
         values,
-        active_storage_backend: bindings.active_storage_backend.clone(),
+        active_storage_backend: active_storage_backend.to_owned(),
         lookup_provider_summary: bindings.lookup_provider_summary.clone(),
         warnings,
         active_station_profile: bindings.active_station_profile.clone(),
@@ -1645,6 +1672,108 @@ mod tests {
         assert_eq!(
             RuntimeConfigValueSource::RuntimeOverride as i32,
             overridden_value.source
+        );
+    }
+
+    #[tokio::test]
+    async fn configuration_changes_preserve_the_open_logbook_and_its_identity() {
+        let manager = RuntimeConfigManager::new(BTreeMap::new()).unwrap();
+        let before = manager.logbook_engine().await;
+        let id = before.logbook_store().logbook_identity().await.unwrap();
+        let qso = before.log_qso(sample_qso("first")).await.unwrap();
+        let profile = BTreeMap::from([(STATION_CALLSIGN_ENV_VAR.to_owned(), "K7NEW".to_owned())]);
+        manager
+            .preview_config_file_values(profile.clone())
+            .await
+            .unwrap();
+        manager.replace_config_file_values(profile).await.unwrap();
+        let (current, station) = manager.logbook_context().await;
+        assert_eq!(station.unwrap().station_callsign, "K7NEW");
+        assert_eq!(current.get_qso("first").await.unwrap(), qso);
+
+        manager
+            .set_session_station_profile_override(Some(StationProfile {
+                station_callsign: "K7NEW/P".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .effective_station_profile()
+                .await
+                .unwrap()
+                .station_callsign,
+            "K7NEW/P"
+        );
+        manager
+            .apply_request(ApplyRuntimeConfigRequest {
+                mutations: vec![RuntimeConfigMutation {
+                    key: SQLITE_PATH_ENV_VAR.into(),
+                    kind: RuntimeConfigMutationKind::Set as i32,
+                    value: Some(unique_sqlite_path()),
+                }],
+            })
+            .await
+            .unwrap();
+        manager
+            .reset_request(ResetRuntimeConfigRequest::default())
+            .await
+            .unwrap();
+        manager
+            .set_session_station_profile_override(None)
+            .await
+            .unwrap();
+
+        // A request that started before the settings change must still write to the open log.
+        let second = before.log_qso(sample_qso("second")).await.unwrap();
+        let after = manager.logbook_engine().await;
+        assert_eq!(after.logbook_store().logbook_identity().await.unwrap(), id);
+        assert_eq!(after.get_qso("first").await.unwrap(), qso);
+        assert_eq!(after.get_qso("second").await.unwrap(), second);
+    }
+
+    #[tokio::test]
+    async fn sqlite_reuses_the_open_connection_until_the_database_path_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = |name: &str| {
+            BTreeMap::from([
+                (STORAGE_BACKEND_ENV_VAR.into(), "sqlite".into()),
+                (
+                    SQLITE_PATH_ENV_VAR.into(),
+                    directory.path().join(name).display().to_string(),
+                ),
+            ])
+        };
+        let manager =
+            RuntimeConfigManager::new_with_config_file_values(BTreeMap::new(), config("a.db"))
+                .unwrap();
+        let first = manager.logbook_engine().await;
+        let qso = first.log_qso(sample_qso("first")).await.unwrap();
+        manager
+            .replace_config_file_values(config("a.db"))
+            .await
+            .unwrap();
+        let next = manager.logbook_engine().await;
+        assert!(std::ptr::eq(first.logbook_store(), next.logbook_store()));
+        manager
+            .replace_config_file_values(config("b.db"))
+            .await
+            .unwrap();
+        let other = manager.logbook_engine().await;
+        assert_eq!(other.get_sync_status().await.unwrap().local_qso_count, 0);
+        manager
+            .replace_config_file_values(config("a.db"))
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .logbook_engine()
+                .await
+                .get_qso("first")
+                .await
+                .unwrap(),
+            qso
         );
     }
 

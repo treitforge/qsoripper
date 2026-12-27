@@ -1,0 +1,37 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:QsoRipper.Gui.ViewModels"
+        x:Class="QsoRipper.Gui.Views.TrashWindow"
+        x:DataType="vm:TrashViewModel"
+        AutomationProperties.AutomationId="TrashWindow"
+        Title="QSO trash" Width="880" Height="460" MinWidth="600" MinHeight="320"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
+  <Grid Margin="18" RowDefinitions="Auto,Auto,*,Auto,Auto" RowSpacing="10">
+    <DockPanel>
+      <Button DockPanel.Dock="Right" Content="Refresh  F5" Command="{Binding RefreshCommand}" />
+      <TextBlock Text="{Binding Summary}" VerticalAlignment="Center" FontSize="17" FontWeight="SemiBold" />
+    </DockPanel>
+    <TextBlock Grid.Row="1" TextWrapping="Wrap"
+               Text="Restore a QSO to the active log. This cancels a pending QRZ delete before the next sync." />
+    <DataGrid x:Name="TrashGrid" Grid.Row="2" AutomationProperties.AutomationId="TrashGrid"
+              AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single"
+              ItemsSource="{Binding Rows}" SelectedItem="{Binding Selected, Mode=TwoWay}"
+              CanUserSortColumns="False" CanUserResizeColumns="True" GridLinesVisibility="Horizontal"
+              RowHeight="30" FontSize="13">
+      <DataGrid.Columns>
+        <DataGridTextColumn Header="Callsign" Width="*" MinWidth="110" Binding="{ReflectionBinding Callsign}" />
+        <DataGridTextColumn Header="Band" Width="72" Binding="{ReflectionBinding Band}" />
+        <DataGridTextColumn Header="Mode" Width="82" Binding="{ReflectionBinding Mode}" />
+        <DataGridTextColumn Header="Contact UTC" Width="170" Binding="{ReflectionBinding ContactUtc}" />
+        <DataGridTextColumn Header="Deleted UTC" Width="170" Binding="{ReflectionBinding DeletedUtc}" />
+        <DataGridTextColumn Header="QRZ" Width="155" Binding="{ReflectionBinding QrzStatus}" />
+      </DataGrid.Columns>
+    </DataGrid>
+    <TextBlock Grid.Row="3" Text="{Binding Message}" TextWrapping="Wrap" MinHeight="18" />
+    <StackPanel Grid.Row="4" Orientation="Horizontal" Spacing="10" HorizontalAlignment="Right">
+      <Button Content="Close  Esc" Click="CloseTrash" />
+      <Button x:Name="RestoreButton" AutomationProperties.AutomationId="RestoreButton"
+              Content="Restore  R" Classes="accent" Command="{Binding RestoreCommand}" />
+    </StackPanel>
+  </Grid>
+</Window>

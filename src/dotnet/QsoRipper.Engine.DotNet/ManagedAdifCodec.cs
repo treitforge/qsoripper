@@ -962,7 +962,7 @@ internal static class ManagedAdifCodec
 
         foreach (var pair in qso.ExtraFields)
         {
-            if (FieldIsOverridden(qso, stationSnapshot, pair.Key))
+            if (pair.Key == Storage.QsoImportKey.FingerprintField || FieldIsOverridden(qso, stationSnapshot, pair.Key))
             {
                 continue;
             }

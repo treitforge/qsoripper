@@ -64,8 +64,6 @@ pub(crate) enum View {
     Help,
     /// Confirmation dialog before deleting a QSO.
     ConfirmDeleteQso,
-    /// Confirmation dialog before purging all soft-deleted QSOs.
-    ConfirmPurge,
 }
 
 /// Resolved callsign information from a QRZ lookup (used for field auto-population).
@@ -205,10 +203,13 @@ pub(crate) struct App {
     pub(crate) extra_fields_editor: Option<crate::extra_fields::ExtraFieldsEditor>,
     /// Current UTC date+time string for the clock display (`YYYY-MM-DD HH:MM:SS`).
     pub(crate) utc_now: String,
-    /// Most recent callsign lookup result (used for field auto-population; not displayed).
+    /// Lookup results for an existing QSO only appear in the lookup panel and list.
     pub(crate) lookup_result: Option<CallsignInfo>,
+    pub(crate) lookup_generation: u64,
+    pub(crate) lookup_pending: bool,
     /// All QSOs loaded from the engine (unfiltered source of truth).
     pub(crate) recent_qsos: Vec<RecentQso>,
+    pub(crate) trash: crate::trash::Trash,
     pub(crate) refresh_inflight: bool,
     pub(crate) refresh_again: bool,
     pub(crate) last_refresh: Instant,
@@ -269,6 +270,7 @@ pub(crate) struct App {
     pub(crate) draft_generation: u64,
     /// Local ID of the QSO pending deletion (set when `ConfirmDeleteQso` view is active).
     pub(crate) delete_candidate_id: Option<String>,
+    pub(crate) delete_inflight: bool,
     /// Search / filter text for the QSO list.
     pub(crate) search_text: String,
     pub(crate) search_cursor: usize,
@@ -305,7 +307,10 @@ impl App {
             extra_fields_editor: None,
             utc_now: qsoripper_core::utc::format_datetime(now),
             lookup_result: None,
+            lookup_generation: 0,
+            lookup_pending: false,
             recent_qsos: Vec::new(),
+            trash: crate::trash::Trash::default(),
             refresh_inflight: false,
             refresh_again: false,
             last_refresh: Instant::now(),
@@ -345,6 +350,7 @@ impl App {
             pending_load: None,
             draft_generation: 0,
             delete_candidate_id: None,
+            delete_inflight: false,
             search_text: String::new(),
             search_cursor: 0,
             search_focused: false,

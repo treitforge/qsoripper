@@ -37,6 +37,7 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
     public RecentQsoListViewModel(IEngineClient engine, TimeProvider? timeProvider = null)
     {
         _engine = engine;
+        Trash = new TrashViewModel(engine, RefreshActiveAsync);
         _timeProvider = timeProvider ?? TimeProvider.System;
         _view = CreateView(Array.Empty<RecentQsoItemViewModel>());
         ColumnOptions = new ObservableCollection<RecentQsoColumnOptionViewModel>(CreateColumnOptions());
@@ -50,6 +51,8 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
     }
 
     public ObservableCollection<RecentQsoColumnOptionViewModel> ColumnOptions { get; }
+
+    public TrashViewModel Trash { get; }
 
     public ObservableCollection<string> ActiveFilterTokens { get; } = [];
 
@@ -194,7 +197,18 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
     }
 
     [RelayCommand(CanExecute = nameof(CanRefresh))]
-    internal async Task RefreshAsync()
+    internal Task RefreshAsync()
+    {
+        // A slow trash request must not hold up the active log.
+        if (!Trash.IsRestoring)
+        {
+            _ = Trash.RefreshAsync();
+        }
+
+        return RefreshActiveAsync();
+    }
+
+    internal async Task RefreshActiveAsync()
     {
         // Replacing the collection view would discard a value still in the grid editor.
         if (View.IsEditingItem)
@@ -409,7 +423,7 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
                 }
             }
 
-            await RefreshAsync();
+            await RefreshActiveAsync();
         }
         catch (RpcException ex)
         {
@@ -448,6 +462,10 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
     private string? _pendingDeleteLocalId;
     private bool _pendingDeleteHasQrzLogid;
 
+    public string DeleteConsequence => _pendingDeleteHasQrzLogid
+        ? "The next sync will delete the QRZ copy. Restore with Ctrl+T before sync to cancel."
+        : "Use Ctrl+T to restore it before a purge.";
+
     internal void RequestDeleteSelectedQso()
     {
         var selected = SelectedQso;
@@ -458,6 +476,7 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
 
         _pendingDeleteLocalId = selected.LocalId;
         _pendingDeleteHasQrzLogid = selected.HasQrzLogid;
+        OnPropertyChanged(nameof(DeleteConsequence));
         DeleteConfirmCallsign = selected.WorkedCallsign;
         IsDeletePending = true;
     }
@@ -482,13 +501,6 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
             var response = await _engine.DeleteQsoAsync(localId, deleteFromQrz);
             if (response.Success)
             {
-                if (deleteFromQrz && !response.QrzDeleteSuccess
-                    && !string.IsNullOrEmpty(response.QrzDeleteError))
-                {
-                    ErrorMessage = $"Deleted locally but QRZ delete failed: {response.QrzDeleteError}";
-                    NotifyStatusPropertiesChanged();
-                }
-
                 await RefreshAsync();
             }
             else
@@ -900,7 +912,7 @@ internal sealed partial class RecentQsoListViewModel : ObservableObject
     {
         try
         {
-            await RefreshAsync();
+            await RefreshActiveAsync();
         }
 #pragma warning disable CA1031 // The posted refresh has no caller to receive errors.
         catch (Exception)

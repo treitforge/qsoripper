@@ -132,13 +132,13 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                     """
                     INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign,
                         utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record,
-                        deleted_at_ms, pending_remote_delete)
+                        deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint)
                     VALUES ($local_id, $qrz_logid, $qrz_bookid, $station_callsign, $worked_callsign,
                         $utc_timestamp_ms, $band, $mode, $contest_id, $created_at_ms, $updated_at_ms, $sync_status, $record,
-                        $deleted_at_ms, $pending_remote_delete)
+                        $deleted_at_ms, $pending_remote_delete, $external_identity, $import_fingerprint)
                     """;
                 BindQsoParameters(cmd, qso);
-                cmd.ExecuteNonQuery();
+                ExecuteQsoWrite(cmd);
             }
             catch (SqliteException ex) when (ex.SqliteExtendedErrorCode is 1555 or 2067) // SQLITE_CONSTRAINT_PRIMARYKEY / UNIQUE
             {
@@ -804,6 +804,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             identity.ExecuteNonQuery();
 
             ApplySoftDeleteMigration();
+            ApplyImportKeyMigration();
             ApplyLotwSyncMetadataMigration();
         }
     }
@@ -846,9 +847,10 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
         index.ExecuteNonQuery();
     }
 
-    private bool HasColumn(string table, string column)
+    private bool HasColumn(string table, string column, SqliteTransaction? transaction = null)
     {
         using var cmd = _connection.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = "SELECT 1 FROM pragma_table_info($table) WHERE name = $column LIMIT 1";
         cmd.Parameters.AddWithValue("$table", table);
         cmd.Parameters.AddWithValue("$column", column);
@@ -902,6 +904,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
         cmd.Parameters.AddWithValue("$record", qso.ToByteArray());
         cmd.Parameters.AddWithValue("$deleted_at_ms", NullableMsToDbValue(TimestampToMs(qso.DeletedAt)));
         cmd.Parameters.AddWithValue("$pending_remote_delete", qso.PendingRemoteDelete ? 1 : 0);
+        BindImportKeys(cmd, qso);
     }
 
     private bool UpdateQsoCore(QsoRecord qso, byte[]? expectedRecord = null, SqliteTransaction? transaction = null,
@@ -925,7 +928,9 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                 sync_status = $sync_status,
                 record = $record,
                 deleted_at_ms = $deleted_at_ms,
-                pending_remote_delete = $pending_remote_delete
+                pending_remote_delete = $pending_remote_delete,
+                external_identity = $external_identity,
+                import_fingerprint = $import_fingerprint
             WHERE local_id = $local_id
             """;
         if (expectedRecord is not null)
@@ -939,7 +944,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
         }
 
         BindQsoParameters(cmd, qso);
-        return cmd.ExecuteNonQuery() > 0;
+        return ExecuteQsoWrite(cmd) > 0;
     }
 
     private QsoRecord? GetQsoCore(string localId)
@@ -1112,13 +1117,13 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                 insert.CommandText = """
                     INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign,
                         utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record,
-                        deleted_at_ms, pending_remote_delete)
+                        deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint)
                     VALUES ($local_id, $qrz_logid, $qrz_bookid, $station_callsign, $worked_callsign,
                         $utc_timestamp_ms, $band, $mode, $contest_id, $created_at_ms, $updated_at_ms, $sync_status, $record,
-                        $deleted_at_ms, $pending_remote_delete)
+                        $deleted_at_ms, $pending_remote_delete, $external_identity, $import_fingerprint)
                     """;
                 BindQsoParameters(insert, proposed);
-                insert.ExecuteNonQuery();
+                ExecuteQsoWrite(insert);
             }
             using (var journal = _connection.CreateCommand())
             {

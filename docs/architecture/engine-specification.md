@@ -308,6 +308,11 @@ Updates an existing QSO record by `local_id`.
    Clients that need the stored row call `GetQso`.
 
 The engine preserves all engine-owned fields from the existing row.
+These fields include `local_id`, `station_callsign`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
+They also include sync state, delete state, and optional QRZ linkage.
+When a client shows the station callsign, station snapshot, QRZ links, or LoTW confirmations, it must make these values read-only.
+The operator can change the active station profile for new QSOs without changing an existing QSO.
+
 For an RST component that a client changes, apply the `LogQso` range rules.
 The engine MUST preserve an unchanged legacy component even if it is outside those ranges.
 The engine MUST preserve an unchanged nonfinite legacy worked coordinate.
@@ -316,8 +321,6 @@ Check the time pair, transmit values, and receive values as three independent gr
 Apply the time and frequency rules only to groups that changed.
 Use the stored record for this comparison.
 These client validation rules do not change ADIF import behavior.
-These fields include `local_id`, `station_callsign`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
-They also include sync state, delete state, and optional QRZ linkage.
 The engine resolves records only by `local_id`.
 A missing ID is `INVALID_ARGUMENT`.
 An unknown ID is `NOT_FOUND`.
@@ -563,7 +566,7 @@ Imports QSO records from a client-streamed ADIF payload.
 1. Receive `ImportAdifRequest` messages, each containing an `AdifChunk` (a fragment of ADIF text).
 2. Concatenate all chunks into a complete ADIF document.
 3. Parse the ADIF document into individual QSO records.
-4. For each parsed QSO, generate a `local_id`, normalize fields, and insert into storage.
+4. Normalize each QSO and check for duplicates. Generate a `local_id` only for a new contact.
 5. Return `records_imported`, `records_skipped`, `records_updated`, and sanitized warning strings. The response has no separate total or error fields.
 
 For a refresh, read the current QSO and merge the import into that record.
@@ -585,14 +588,64 @@ The CLI must not copy a callsign lookup grid to a QSO with a slash callsign.
 For other callsigns, the CLI can fill a missing grid.
 It must preserve an explicit grid or an explicit empty value.
 
-**Duplicate handling:** The engine must compare the station callsign, worked callsign, band, and mode.
-It must also compare compatible submode, frequency, and UTC timestamp values.
-If these values match, skip the new record.
+**Import identity and duplicate handling**
+
+The local ID identifies a QSO in the logbook.
+Import keys do not replace the local ID.
+Search active and deleted records in this order.
+
+1. Match the producer namespace and its canonical identifier.
+2. Match the original import fingerprint.
+3. Compare the current station callsign, worked callsign, band, mode, submode, frequency, and UTC timestamp.
+
+The first registered producer is `potacat`.
+Read its identifier from `APP_POTACAT_UUID`.
+Accept 32 hexadecimal digits or the standard 36-character UUID with hyphens.
+Reject the all-zero UUID as a key.
+Use `potacat:` and the lowercase, hyphenated UUID for the index.
+Keep the original ADIF value in `extra_fields` for export.
+Unregistered fields and invalid UUIDs remain ordinary ADIF fields.
+
+Both engines compute `APP_QSORIPPER_IMPORT_FINGERPRINT` from the normalized source QSO.
+Ignore any supplied fingerprint and omit it from ADIF export.
+The v1 format uses U+001F between fields.
+The fields are `v1`, station callsign, worked callsign, UTC seconds with nine fractional digits, band number, mode number, submode, Hz, and legacy kHz.
+Use uppercase callsigns and submode.
+Use empty fields for absent values.
+Keep the original producer key and fingerprint during edits.
+
+An ambiguous key or a conflicting producer ID stops the match.
+If a producer ID matches a different contact, skip the record and report an identity conflict.
+Do not put the producer value or ADIF text in the warning.
+If the fingerprint matches a contact that the operator corrected, keep the correction.
+Never restore a deleted contact during import.
+
+For ordinary duplicates, skip the record unless the caller requests a refresh.
+Use the current contact fields to check compatibility before a refresh.
 Timestamp matching must support ADIF sources that have minute precision.
 N1MM contest exports are one example.
 
 Match a second-precision QSO in the same displayed minute when either value has minute precision.
 Small frequency differences must not create a duplicate when the contact identity matches.
+
+UDP requests a refresh. Startup recovery does not.
+Apply nonempty import fields to the latest compatible contact.
+Keep fields that the source omitted, including operator notes.
+Keep the local ID, creation time, station snapshot, confirmation state, and QRZ links.
+Skip an unchanged contact without a write or a new upload.
+Count only changed contacts in `records_updated`.
+
+**Storage and migration**
+
+Both storage adapters index producer keys and fingerprints.
+Keep producer keys unique during concurrent writes.
+Reserve a deleted contact's key until purge.
+SQLite stores the derived keys in `qsos.external_identity` and `qsos.import_fingerprint`.
+On upgrade, derive both columns from the stored protobuf records in one transaction.
+Do not change the source records.
+Keep all legacy rows if a key occurs more than once.
+Block automatic updates for ambiguous keys.
+Review the contacts before a manual correction or purge.
 
 WSJT-X ingestion and manual ADIF imports MUST use this import path.
 Future ADIF recovery inputs MUST also use it.
@@ -1161,6 +1214,7 @@ The engine must use the credential identifiers in §6.3.
   The GUI MUST NOT persist this diagnostic or mark the QSO as changed.
 - `WsjtxIngestStatus` reports the enabled state, running state, input health, and last event time.
   It also reports result counters, parse errors, the last ingest error, and the last QRZ sync result.
+  A producer identity conflict sets `last_error` and increases `records_skipped`.
 - When `sync_to_qrz=true`, imported or refreshed WSJT-X QSOs use the `LogQso` QRZ upload behavior.
   Success stores QRZ metadata locally. Failure keeps the local QSO for a retry and records a clear diagnostic.
   The asynchronous writeback changes only QRZ metadata and sync state.
@@ -1586,6 +1640,12 @@ The engine must support at least two storage backends, selectable at startup:
 | **SQLite** | `sqlite` | File-backed, persistent across restarts. |
 
 Selection is controlled by the `QSORIPPER_STORAGE_BACKEND` environment variable. If unset, the engine defaults to `memory`.
+
+The engine must keep the open logbook when the operator changes settings without changing the storage target.
+This rule includes station profile changes, session overrides, and runtime configuration resets.
+Keep the logbook identity, contacts, trash, lookup snapshots, and pending operations.
+The storage target changes when the backend changes or the active SQLite database path changes.
+An unused SQLite path does not change the memory logbook.
 
 ### 4.2 In-Memory Backend
 
@@ -2429,8 +2489,8 @@ The next sync uploads a restored row without `qrz_logid`.
 
 #### Import / Export interaction
 
-- `ImportAdif` duplicate matching uses the default active-only list.
-  Thus, a soft-deleted row does not block import of a corrected QSO.
+- `ImportAdif` checks active and deleted records for duplicates.
+  A deleted record blocks replay until purge. Use `RestoreQso` to recover it.
 - `ExportAdif` uses the default (active-only) listing so soft-deleted rows are not exported.
 
 #### Sync interaction

@@ -10,7 +10,7 @@ use ratatui::{
 
 use crate::app::App;
 use crate::form::{AdvancedTab, Field, LogForm};
-use crate::ui::log_form::styled_field;
+use crate::ui::log_form::{cycle_value, field_value, styled_cycle, styled_field};
 
 const LABEL_WIDTH: usize = 16;
 
@@ -29,6 +29,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     };
     let block = Block::bordered()
         .title(title)
+        .title_style(super::TITLE)
         .border_style(Style::default().fg(Color::Magenta));
 
     let inner = block.inner(area);
@@ -65,7 +66,12 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
                 })
         }),
     );
-    render_footer(frame, layout.get(3).copied().unwrap_or(inner));
+    let hint = layout.get(3).copied().unwrap_or(inner);
+    if app.editing_local_id.is_some() || app.lookup_pending || app.lookup_result.is_some() {
+        super::lookup_panel::render(app, frame, hint);
+    } else {
+        render_footer(frame, hint);
+    }
 }
 
 fn render_header(app: &App, frame: &mut Frame, area: Rect) {
@@ -79,34 +85,25 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
     } else {
         "New contact"
     };
-    let subtitle = if app.editing_local_id.is_some() {
+    let subtitle = if app.form.advanced_tab == AdvancedTab::Station {
+        "Read-only. For new QSOs, open Settings (Ctrl+,) in the GUI."
+    } else if app.editing_local_id.is_some() {
         "F10 updates, Esc/F2 returns to normal entry"
     } else {
-        "Advanced entry: grouped fields, low-churn tab switching"
+        "Alt+1 to Alt+7 selects a section. Esc or F2 returns to entry."
     };
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
-                Span::styled(
-                    call.to_string(),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(call.to_string(), super::EMPHASIS),
                 Span::raw("  "),
-                Span::styled(mode, Style::default().fg(Color::Black).bg(Color::DarkGray)),
+                Span::styled(mode, super::SELECTION),
                 Span::raw("  "),
-                Span::styled(
-                    app.form.band_str().to_string(),
-                    Style::default().fg(Color::Cyan),
-                ),
+                Span::raw(app.form.band_str().to_string()),
                 Span::raw(" / "),
-                Span::styled(
-                    app.form.mode_str().to_string(),
-                    Style::default().fg(Color::Cyan),
-                ),
+                Span::raw(app.form.mode_str().to_string()),
             ]),
-            Line::from(Span::styled(subtitle, Style::default().fg(Color::DarkGray))),
+            Line::raw(subtitle),
         ]),
         area,
     );
@@ -118,26 +115,17 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, active: AdvancedTab) {
         let digit = tab.shortcut_digit().to_string();
         let name = tab.label().to_string();
         let label_text = format!(" {name} ");
-        if tab == active {
-            let base = Style::default()
-                .fg(Color::Black)
-                .bg(Color::Magenta)
-                .add_modifier(Modifier::BOLD);
-            spans.push(Span::styled(" ", base));
-            spans.push(Span::styled(digit, base.add_modifier(Modifier::UNDERLINED)));
-            spans.push(Span::styled(label_text, base));
+        let base = if tab == active {
+            super::SELECTION
         } else {
-            let base = Style::default().fg(Color::Magenta);
-            spans.push(Span::styled(" ", base));
-            spans.push(Span::styled(digit, base.add_modifier(Modifier::UNDERLINED)));
-            spans.push(Span::styled(label_text, base));
-        }
+            Style::default()
+        };
+        spans.push(Span::styled(" ", base));
+        spans.push(Span::styled(digit, base.add_modifier(Modifier::UNDERLINED)));
+        spans.push(Span::styled(label_text, base));
         spans.push(Span::raw(" "));
     }
-    spans.push(Span::styled(
-        "  Alt+1-7 / F5-F6",
-        Style::default().fg(Color::DarkGray),
-    ));
+    spans.push(Span::raw("  Alt+1-7 / F5-F6"));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -641,6 +629,7 @@ fn render_group(
 ) {
     let block = Block::bordered()
         .title(title)
+        .title_style(super::TITLE)
         .border_style(Style::default().fg(Color::DarkGray));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -673,7 +662,7 @@ fn render_field(frame: &mut Frame, area: Rect, form: &LogForm, spec: &FieldSpec)
     let value = if matches!(spec.field, Field::Band | Field::Mode) {
         cycle_value(field_text(form, spec.field), focused)
     } else {
-        adv_field(
+        field_value(
             field_text(form, spec.field),
             focused,
             selected,
@@ -778,50 +767,6 @@ fn two_columns(area: Rect) -> [Rect; 2] {
     ]
 }
 
-/// Format an advanced field value with a fixed display width and optional cursor.
-fn adv_field(text: &str, focused: bool, selected: bool, cursor: usize, width: usize) -> String {
-    if selected {
-        let len = text.chars().count();
-        if len >= width {
-            text.chars().take(width).collect()
-        } else {
-            format!("{text:<width$}")
-        }
-    } else {
-        let s = if focused {
-            text_with_cursor(text, cursor)
-        } else {
-            text.to_string()
-        };
-        let len = s.chars().count();
-        if len > width {
-            let start = if focused {
-                cursor.saturating_add(1).saturating_sub(width)
-            } else {
-                len - width
-            };
-            s.chars().skip(start).take(width).collect()
-        } else {
-            format!("{s:<width$}")
-        }
-    }
-}
-
-fn text_with_cursor(text: &str, cursor: usize) -> String {
-    let cursor = cursor.min(text.chars().count());
-    let mut result = String::with_capacity(text.len() + 1);
-    for (idx, ch) in text.chars().enumerate() {
-        if idx == cursor {
-            result.push('|');
-        }
-        result.push(ch);
-    }
-    if cursor == text.chars().count() {
-        result.push('|');
-    }
-    result
-}
-
 fn has_shortcut(field: Field, key: char) -> bool {
     matches!(
         (field, key.to_ascii_lowercase()),
@@ -855,7 +800,7 @@ fn has_shortcut(field: Field, key: char) -> bool {
 }
 
 fn shortcut_label(key: char, label: &'static str, has_shortcut: bool) -> [Span<'static>; 3] {
-    let label_style = Style::default().fg(Color::Cyan);
+    let label_style = Style::default();
     [
         Span::styled(
             if has_shortcut {
@@ -877,54 +822,16 @@ fn shortcut_label(key: char, label: &'static str, has_shortcut: bool) -> [Span<'
     ]
 }
 
-fn cycle_value(text: &str, focused: bool) -> String {
-    if focused {
-        format!("< {text} >")
-    } else {
-        format!("  {text}  ")
-    }
-}
-
-fn styled_cycle(value: String, focused: bool) -> Span<'static> {
-    Span::styled(
-        value,
-        Style::default()
-            .fg(if focused { Color::Yellow } else { Color::Gray })
-            .add_modifier(if focused {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            }),
-    )
-}
-
 fn render_footer(frame: &mut Frame, area: Rect) {
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                " F2/Esc Return ",
-                Style::default().fg(Color::Black).bg(Color::DarkGray),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " Tab/Shift+Tab Field ",
-                Style::default().fg(Color::Black).bg(Color::DarkGray),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " Alt+key Jump ",
-                Style::default().fg(Color::Black).bg(Color::DarkGray),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " F10 Log/Save ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ])),
+    super::footer::render_hints(
+        frame,
         area,
+        &[
+            ("Ctrl+A", "Select"),
+            ("Ctrl+U", "Clear field"),
+            ("Ctrl+L", "Lookup"),
+            ("Alt+key", "Jump"),
+        ],
     );
 }
 

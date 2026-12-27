@@ -183,6 +183,12 @@ internal sealed class SwitchableEngineClient : IEngineClient, IDisposable
     public Task<IReadOnlyList<QsoRecord>> ListQsosAsync(CancellationToken ct = default) =>
         SnapshotClient().ListQsosAsync(ct);
 
+    public Task<IReadOnlyList<QsoRecord>> ListDeletedQsosAsync(CancellationToken ct = default) =>
+        SnapshotClient().ListDeletedQsosAsync(ct);
+
+    public Task<RestoreQsoResponse> RestoreQsoAsync(string localId, CancellationToken ct = default) =>
+        SnapshotClient().RestoreQsoAsync(localId, ct);
+
     public Task<UpdateQsoResponse> UpdateQsoAsync(
         QsoRecord qso,
         bool syncToQrz = false,
@@ -282,7 +288,7 @@ internal sealed class SwitchableEngineClient : IEngineClient, IDisposable
         }
     }
 
-    private IEngineClient SnapshotClient()
+    internal IEngineClient SnapshotClient()
     {
         lock (_gate)
         {

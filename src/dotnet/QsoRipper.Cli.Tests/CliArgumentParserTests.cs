@@ -7,6 +7,20 @@ namespace QsoRipper.Cli.Tests;
 public class CliArgumentParserTests
 {
     [Fact]
+    public void QsoCommandGroupSupportsTrashWithoutChangingFlatCommands()
+    {
+        var list = CliArgumentParser.Parse(["qso", "list", "--deleted", "--show-id"]);
+        Assert.Equal("list", list.Command);
+        Assert.Equal(["--deleted", "--show-id"], list.RemainingArgs);
+        Assert.Equal(["--include-deleted"], CliArgumentParser.Parse(["qso", "list", "--include-deleted"]).RemainingArgs);
+        var restore = CliArgumentParser.Parse(["qso", "restore", "123"]);
+        Assert.Equal("restore", restore.Command);
+        Assert.Equal("123", restore.Callsign);
+        Assert.Equal("qso", CliArgumentParser.Parse(["restore", "qso"]).Callsign);
+        Assert.Equal("qso", CliArgumentParser.Parse(["qso", "unknown", "restore"]).Command);
+    }
+
+    [Fact]
     public void Parse_reads_command_without_endpoint_override()
     {
         var arguments = CliArgumentParser.Parse(["status"]);

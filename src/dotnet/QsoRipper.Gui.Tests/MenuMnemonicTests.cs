@@ -8,6 +8,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using CommunityToolkit.Mvvm.Input;
 using QsoRipper.Domain;
+using QsoRipper.Gui.Inspection;
 using QsoRipper.Gui.ViewModels;
 using QsoRipper.Gui.Views;
 
@@ -15,6 +16,59 @@ namespace QsoRipper.Gui.Tests;
 
 public sealed class MenuMnemonicTests
 {
+    [Fact]
+    public void TrashRestoresOnlyTheSelectedContactAndKeepsTheLoggerDraft()
+    {
+        Dispatcher.UIThread.Invoke(() =>
+        {
+            EnsureHeadless();
+            var client = new UxFixtureEngineClient(new UxCaptureFixture());
+            using var vm = new MainWindowViewModel(client);
+            var window = new MainWindow { IsInspectionMode = true, DataContext = vm };
+            window.Show();
+            window.Activate();
+            try
+            {
+                vm.RecentQsos.RefreshCommand.Execute(null);
+                Assert.Equal("Trash (0)", window.FindControl<Button>("TrashButton")!.Content);
+                int count = vm.RecentQsos.VisibleItemCount;
+                Assert.True(count > 1);
+                var first = vm.RecentQsos.VisibleItems[0];
+                vm.RecentQsos.SelectedQso = first;
+                vm.RecentQsos.RequestDeleteSelectedQso();
+                vm.RecentQsos.ConfirmDeleteCommand.Execute(null);
+                Assert.Equal(count - 1, vm.RecentQsos.VisibleItemCount);
+                Assert.Equal("Trash (1)", window.FindControl<Button>("TrashButton")!.Content);
+                var logger = window.FindControl<TextBox>("LoggerCallsignBox")!;
+                logger.Focus();
+                window.KeyTextInput("K1ABC");
+                window.KeyPressQwerty(PhysicalKey.T, RawInputModifiers.Control);
+                window.KeyReleaseQwerty(PhysicalKey.T, RawInputModifiers.Control);
+                Dispatcher.UIThread.RunJobs();
+                var trash = Assert.Single(window.OwnedWindows);
+                var grid = trash.FindControl<DataGrid>("TrashGrid")!;
+                Assert.True(grid.IsReadOnly);
+                Assert.Single(grid.ItemsSource.Cast<object>());
+                Assert.Equal(0, grid.SelectedIndex);
+                trash.KeyPressQwerty(PhysicalKey.R, RawInputModifiers.None);
+                trash.KeyReleaseQwerty(PhysicalKey.R, RawInputModifiers.None);
+                Dispatcher.UIThread.RunJobs();
+                Assert.Empty(grid.ItemsSource.Cast<object>());
+                Assert.Equal("Trash (0)", window.FindControl<Button>("TrashButton")!.Content);
+                Assert.Equal(count, vm.RecentQsos.VisibleItemCount);
+                Assert.Contains(vm.RecentQsos.VisibleItems, item => item.LocalId == first.LocalId);
+                trash.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+                Dispatcher.UIThread.RunJobs();
+                Assert.Empty(window.OwnedWindows);
+                Assert.Equal("K1ABC", vm.Logger.Callsign);
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+    }
+
     [Fact]
     public void FileMenuKeepsMnemonicVisibleAfterReopening()
     {

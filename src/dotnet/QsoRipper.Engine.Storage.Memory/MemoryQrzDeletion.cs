@@ -97,8 +97,7 @@ public sealed partial class MemoryStorage
                 return ValueTask.FromResult(false);
             }
             ScrubUploadAuditCore(expected.LocalId);
-            UpdateQrzLogidIndexCore(expected.LocalId, null);
-            return ValueTask.FromResult(_qsos.Remove(expected.LocalId));
+            return ValueTask.FromResult(RemoveQsoCore(expected.LocalId));
         }
     }
 }

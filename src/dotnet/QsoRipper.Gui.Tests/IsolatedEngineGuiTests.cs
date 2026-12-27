@@ -226,11 +226,106 @@ public sealed class IsolatedEngineGuiTests
             Assert.Equal(" original\nvalue=1 ", resolved.ExtraFields["APP_TEST"]);
             Assert.Equal(original.UtcTimestamp, resolved.UtcTimestamp);
             Assert.Equal(original.FrequencyHz, resolved.FrequencyHz);
+
+            Assert.True((await client.DeleteQsoAsync(original.LocalId)).Success);
+            Assert.DoesNotContain(await client.ListQsosAsync(), qso => qso.LocalId == original.LocalId);
+            var trash = vm!.RecentQsos.Trash;
+            await Dispatcher.UIThread.InvokeAsync(trash.RefreshAsync);
+            var deleted = Assert.Single(trash.Rows);
+            Assert.Equal(original.LocalId, deleted.LocalId);
+            Assert.False(deleted.PendingRemoteDelete);
+            Assert.NotEqual("-", deleted.DeletedUtc);
+            await Dispatcher.UIThread.InvokeAsync(trash.RestoreAsync);
+            Assert.Empty(trash.Rows);
+            Assert.Empty(await client.ListDeletedQsosAsync());
+            var restored = (await client.ListQsosAsync()).Single(qso => qso.LocalId == original.LocalId);
+            Assert.Null(restored.DeletedAt);
+            Assert.Equal(resolved.ExtraFields, restored.ExtraFields);
+            Assert.Equal(resolved.Comment, restored.Comment);
+            Assert.Contains(vm.RecentQsos.VisibleItems, row => row.LocalId == original.LocalId);
+            await VerifyStationChangesAsync(vm, client, restored);
         }
         finally
         {
             Dispatcher.UIThread.Invoke(() => { cardWindow?.Close(); window?.Close(); vm?.Dispose(); });
         }
+    }
+
+    private static async Task VerifyStationChangesAsync(MainWindowViewModel vm, EngineGrpcService client, QsoRecord original)
+    {
+        Assert.Equal("K7TST", original.StationCallsign);
+        Assert.Equal("CN87", original.StationSnapshot.Grid);
+        AssertNoRemoteLinks(original);
+
+        await Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            await vm.CheckFirstRunAsync();
+            vm.IsLoggerFocused = true;
+            vm.OpenQsoCardCommand.Execute(null);
+            var draft = Assert.IsType<FullQsoCardViewModel>(vm.FullQsoCard);
+            Assert.Equal("K7TST", draft.SnapshotStationCallsign);
+            draft.WorkedCallsign = "W1CCC";
+            draft.Comment = "New station";
+            await ChangeStationAsync(vm, "K7NEW", "CN85");
+            Assert.Same(draft, vm.FullQsoCard);
+            Assert.Equal("K7NEW", draft.StationCallsign);
+            Assert.Equal("CN85", draft.SnapshotGrid);
+            Assert.Equal("New station", draft.Comment);
+            await draft.SaveCommand.ExecuteAsync(null);
+            Assert.False(vm.IsFullQsoCardOpen, draft.StatusText);
+        });
+
+        var records = await client.ListQsosAsync();
+        Assert.Contains(records, qso => qso.LocalId == original.LocalId);
+        var added = Assert.Single(records, qso => qso.WorkedCallsign == "W1CCC");
+        Assert.Equal("K7NEW", added.StationCallsign);
+        Assert.Equal("K7NEW", added.StationSnapshot.StationCallsign);
+        Assert.Equal("CN85", added.StationSnapshot.Grid);
+        AssertNoRemoteLinks(added);
+
+        await Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            await vm.RecentQsos.RefreshAsync();
+            vm.RecentQsos.SelectedQso = Assert.Single(vm.RecentQsos.VisibleItems, row => row.LocalId == original.LocalId);
+            vm.IsLoggerFocused = false;
+            vm.OpenQsoCardCommand.Execute(null);
+            var edit = Assert.IsType<FullQsoCardViewModel>(vm.FullQsoCard);
+            Assert.True(edit.IsEditingExisting);
+            Assert.Same(vm.OpenSettingsCommand, edit.OpenStationProfileCommand);
+            edit.Comment = "Historical edit";
+            await ChangeStationAsync(vm, "K7NEXT", "CN86");
+            Assert.Equal(original.StationCallsign, edit.StationCallsign);
+            Assert.Equal(original.StationSnapshot.Grid, edit.SnapshotGrid);
+            await edit.SaveCommand.ExecuteAsync(null);
+            Assert.False(vm.IsFullQsoCardOpen, edit.StatusText);
+        });
+
+        var edited = Assert.Single(await client.ListQsosAsync(), qso => qso.LocalId == original.LocalId);
+        Assert.Equal("Historical edit", edited.Comment);
+        Assert.Equal(original.StationCallsign, edited.StationCallsign);
+        Assert.Equal(original.StationSnapshot, edited.StationSnapshot);
+        AssertNoRemoteLinks(edited);
+    }
+
+    private static async Task ChangeStationAsync(MainWindowViewModel vm, string callsign, string grid)
+    {
+        var settings = vm.CreateSettingsViewModel();
+        await settings.LoadAsync();
+        Assert.Equal(0, settings.SelectedSectionIndex);
+        settings.Callsign = callsign;
+        settings.GridSquare = grid;
+        await settings.SaveCommand.ExecuteAsync(null);
+        Assert.True(settings.DidSave, settings.ErrorMessage);
+        await vm.OnSettingsClosedAsync(settings.DidSave);
+        Assert.Equal(callsign, vm.StationCallsign);
+    }
+
+    private static void AssertNoRemoteLinks(QsoRecord qso)
+    {
+        Assert.False(qso.HasLotwSent);
+        Assert.False(qso.HasLotwReceived);
+        Assert.False(qso.HasQrzLogid);
+        Assert.False(qso.HasQrzBookid);
     }
 
     private static string IsolatedDirectory(string variable, string root)

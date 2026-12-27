@@ -89,7 +89,7 @@ internal sealed partial class FullQsoCardView : UserControl
             1 => "LookupOperatorCallsignBox",
             2 => "QslSentStatusBox",
             3 => "ContestIdBox",
-            4 => "StationCallsignSnapshotBox",
+            4 => "OpenStationProfileButton",
             5 => "CwTranscriptBox",
             6 => "ExtraFieldsBox",
             _ => "WorkedCallsignBox"

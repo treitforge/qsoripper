@@ -1,5 +1,6 @@
 //! Logbook workflows built on top of the engine-owned storage ports.
 
+use crate::domain::import::{ImportKey, FINGERPRINT_FIELD};
 use crate::domain::qso::new_local_id;
 use crate::domain::station::{
     materialize_station_snapshot_for_create, station_snapshot_has_values,
@@ -18,7 +19,9 @@ use time::OffsetDateTime;
 
 const ADIF_DUPLICATE_TIME_WINDOW_SECONDS: i64 = 59;
 const ADIF_DUPLICATE_FREQUENCY_TOLERANCE_HZ: u64 = 100;
-const ADIF_IMPORT_FINGERPRINT_FIELD: &str = "APP_QSORIPPER_IMPORT_FINGERPRINT";
+/// Safe status for a collision. The message contains no producer or contact data.
+pub const IMPORT_IDENTITY_CONFLICT: &str =
+    "Import identity conflict. The engine skipped the record.";
 
 /// Coordinates QSO CRUD and sync-status reads through a storage backend.
 #[derive(Clone)]
@@ -466,14 +469,22 @@ impl LogbookEngine {
                     .as_deref()
                     .is_some_and(|grid| !grid.trim().is_empty());
             qso.worked_grid_unverified = has_unverified_grid;
-            let outcome = Box::pin(self.import_single_adif_qso(
+            let outcome = match Box::pin(self.import_single_adif_qso(
                 index + 1,
                 qso,
                 active_station_profile,
                 refresh,
                 diagnostic,
             ))
-            .await?;
+            .await
+            {
+                // Another writer can claim a producer key between lookup and commit.
+                Err(LogbookError::Storage(StorageError::Duplicate {
+                    entity: "external identity",
+                    ..
+                })) => AdifImportOutcome::identity_conflict(index + 1),
+                result => result?,
+            };
 
             match outcome.kind {
                 AdifImportOutcomeKind::Imported => {
@@ -584,6 +595,13 @@ impl LogbookEngine {
         }
 
         if let Some(existing) = self.find_duplicate_import(&qso).await? {
+            if let (Some(old), Some(new)) =
+                (ImportKey::external(&existing), ImportKey::external(&qso))
+            {
+                if old != new {
+                    return Ok(AdifImportOutcome::identity_conflict(record_number));
+                }
+            }
             if existing.deleted_at.is_some() {
                 warnings.push(format!(
                     "Record {record_number}: duplicate skipped; matched a deleted existing QSO and was not resurrected."
@@ -595,6 +613,17 @@ impl LogbookEngine {
                 });
             }
 
+            let original = ImportKey::fingerprint(&existing);
+            if original == ImportKey::fingerprint(&qso)
+                && adif_import_fingerprint(&existing) != adif_import_fingerprint(&qso)
+            {
+                return Ok(AdifImportOutcome::skipped(format!(
+                    "Record {record_number}: duplicate skipped because the local contact changed."
+                )));
+            }
+            if !qsos_match_for_duplicate(&existing, &qso) {
+                return Ok(AdifImportOutcome::identity_conflict(record_number));
+            }
             if refresh {
                 return self
                     .refresh_import_duplicate(record_number, &existing, &qso, diagnostic, warnings)
@@ -658,10 +687,18 @@ impl LogbookEngine {
                         .extra_fields
                         .get(&diagnostic.extra_field_key)
                         .map_or(current_note.as_str(), String::as_str);
+                    if import
+                        .notes
+                        .as_deref()
+                        .is_none_or(|notes| notes.trim().is_empty())
+                    {
+                        import.notes.clone_from(&current.notes);
+                    }
                     set_import_diagnostic(&mut import, diagnostic, effective_note);
                 }
             }
-            let merged = merge_qso_for_refresh(current.clone(), &import);
+            let mut merged = merge_qso_for_refresh(current.clone(), &import);
+            ImportKey::retain_original(&current, &mut merged);
             let mut comparable_current = current.clone();
             comparable_current.updated_at = merged.updated_at;
             if crate::domain::qso::qso_semantically_equal(&comparable_current, &merged) {
@@ -702,19 +739,12 @@ impl LogbookEngine {
         &self,
         candidate: &QsoRecord,
     ) -> Result<Option<QsoRecord>, LogbookError> {
-        if let Some(import_fingerprint) = candidate.extra_fields.get(ADIF_IMPORT_FINGERPRINT_FIELD)
-        {
-            let all_qsos = self
-                .storage
-                .logbook()
-                .list_qsos(&QsoListQuery {
-                    deleted_filter: DeletedRecordsFilter::All,
-                    ..QsoListQuery::default()
-                })
-                .await?;
-            if let Some(existing) = all_qsos.into_iter().find(|existing| {
-                existing.extra_fields.get(ADIF_IMPORT_FINGERPRINT_FIELD) == Some(import_fingerprint)
-            }) {
+        for key in ImportKey::keys(candidate) {
+            let mut matches = self.storage.logbook().find_import_key(&key).await?;
+            if matches.len() > 1 {
+                return Err(StorageError::duplicate("external identity", "ambiguous").into());
+            }
+            if let Some(existing) = matches.pop() {
                 return Ok(Some(existing));
             }
         }
@@ -806,6 +836,7 @@ fn prepare_qso_update(
     validate_client_fields: bool,
 ) -> Result<QsoRecord, LogbookError> {
     qso.local_id.clone_from(&existing.local_id);
+    ImportKey::retain_original(existing, &mut qso);
     qso.station_callsign.clone_from(&existing.station_callsign);
     qso.station_snapshot.clone_from(&existing.station_snapshot);
     qso.deleted_at.clone_from(&existing.deleted_at);
@@ -904,6 +935,12 @@ struct AdifImportOutcome {
 }
 
 impl AdifImportOutcome {
+    fn identity_conflict(record_number: usize) -> Self {
+        Self::skipped(format!(
+            "Record {record_number}: {IMPORT_IDENTITY_CONFLICT}"
+        ))
+    }
+
     fn skipped(warning: String) -> Self {
         Self {
             kind: AdifImportOutcomeKind::Skipped,
@@ -1085,7 +1122,7 @@ fn qsos_match_for_duplicate(existing: &QsoRecord, candidate: &QsoRecord) -> bool
 fn stamp_adif_import_fingerprint(qso: &mut QsoRecord) {
     let fingerprint = adif_import_fingerprint(qso);
     qso.extra_fields
-        .insert(ADIF_IMPORT_FINGERPRINT_FIELD.to_string(), fingerprint);
+        .insert(FINGERPRINT_FIELD.to_string(), fingerprint);
 }
 
 fn adif_import_fingerprint(qso: &QsoRecord) -> String {
@@ -1118,15 +1155,11 @@ fn adif_import_fingerprint(qso: &QsoRecord) -> String {
     .join("\u{1f}")
 }
 
-/// Merge import data onto an existing record for refresh mode.
-///
-/// Non-empty import fields overwrite existing values. Identity fields (`local_id`,
-/// `created_at`, `sync_status`, `qrz_logid`, `qrz_bookid`) and QSL confirmation
-/// fields are always preserved from the existing record. Extra fields are merged
-/// key-by-key (import keys overwrite, existing keys not in import are preserved).
 #[allow(deprecated)]
 fn same_refresh_identity(original: &QsoRecord, current: &QsoRecord) -> bool {
-    original.station_callsign == current.station_callsign
+    ImportKey::external(original) == ImportKey::external(current)
+        && ImportKey::fingerprint(original) == ImportKey::fingerprint(current)
+        && original.station_callsign == current.station_callsign
         && original.worked_callsign == current.worked_callsign
         && original.utc_timestamp == current.utc_timestamp
         && original.band == current.band
@@ -1151,13 +1184,6 @@ fn merge_qso_for_refresh(mut existing: QsoRecord, import: &QsoRecord) -> QsoReco
     merge_optional_u64(&mut existing.frequency_hz, import.frequency_hz);
     merge_optional_str(&mut existing.submode, import.submode.as_deref());
     merge_optional_timestamp(&mut existing.utc_end_timestamp, import.utc_end_timestamp);
-
-    // Station snapshot — import snapshot overwrites if present.
-    if import.station_snapshot.is_some() {
-        existing
-            .station_snapshot
-            .clone_from(&import.station_snapshot);
-    }
 
     // Signal reports — always take from import when present.
     if import.rst_sent.is_some() {

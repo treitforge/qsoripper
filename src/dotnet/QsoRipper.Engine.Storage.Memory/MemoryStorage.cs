@@ -38,11 +38,11 @@ public sealed partial class MemoryStorage : IEngineStorage, ILogbookStore, ILook
 
         lock (_lock)
         {
-            if (!_qsos.TryAdd(qso.LocalId, qso.Clone()))
+            if (_qsos.ContainsKey(qso.LocalId))
             {
                 throw StorageException.Duplicate("QsoRecord", qso.LocalId);
             }
-            UpdateQrzLogidIndexCore(qso.LocalId, qso);
+            PutQsoCore(qso);
         }
 
         return default;
@@ -60,8 +60,7 @@ public sealed partial class MemoryStorage : IEngineStorage, ILogbookStore, ILook
                 return new ValueTask<bool>(false);
             }
 
-            _qsos[qso.LocalId] = qso.Clone();
-            UpdateQrzLogidIndexCore(qso.LocalId, qso);
+            PutQsoCore(qso);
             return new ValueTask<bool>(true);
         }
     }
@@ -84,8 +83,7 @@ public sealed partial class MemoryStorage : IEngineStorage, ILogbookStore, ILook
                 return new ValueTask<bool>(false);
             }
 
-            _qsos[expected.LocalId] = replacement.Clone();
-            UpdateQrzLogidIndexCore(expected.LocalId, replacement);
+            PutQsoCore(replacement);
             return new ValueTask<bool>(true);
         }
     }
@@ -107,8 +105,7 @@ public sealed partial class MemoryStorage : IEngineStorage, ILogbookStore, ILook
                 return ValueTask.FromResult(false);
             }
             EnsureQrzLogidAvailableCore(expected.LocalId, CreateSyncProvider.Qrz, replacement.QrzLogid);
-            _qsos[expected.LocalId] = replacement.Clone();
-            UpdateQrzLogidIndexCore(expected.LocalId, replacement);
+            PutQsoCore(replacement);
             return ValueTask.FromResult(true);
         }
     }
@@ -164,8 +161,7 @@ public sealed partial class MemoryStorage : IEngineStorage, ILogbookStore, ILook
                 throw new InvalidOperationException("Resolve the QSO's pending uploads before deleting it.");
             }
             ScrubUploadAuditCore(localId.Trim());
-            UpdateQrzLogidIndexCore(localId.Trim(), null);
-            return new ValueTask<bool>(_qsos.Remove(localId.Trim()));
+            return new ValueTask<bool>(RemoveQsoCore(localId.Trim()));
         }
     }
 
@@ -380,8 +376,7 @@ public sealed partial class MemoryStorage : IEngineStorage, ILogbookStore, ILook
             foreach (var key in toRemove)
             {
                 ScrubUploadAuditCore(key);
-                UpdateQrzLogidIndexCore(key, null);
-                _qsos.Remove(key);
+                RemoveQsoCore(key);
             }
 
             return new ValueTask<int>(toRemove.Count);
@@ -514,11 +509,11 @@ public sealed partial class MemoryStorage : IEngineStorage, ILogbookStore, ILook
                 }
                 return ValueTask.FromResult(new LogQsoOnceInsertResult(GetOperationSnapshot(operation), false));
             }
-            if (!_qsos.TryAdd(proposed.LocalId, proposed.Clone()))
+            if (_qsos.ContainsKey(proposed.LocalId))
             {
                 throw StorageException.Duplicate("QsoRecord", proposed.LocalId);
             }
-            UpdateQrzLogidIndexCore(proposed.LocalId, proposed);
+            PutQsoCore(proposed);
             operation = new LogQsoOperation((byte[])requestDigest.Clone(), proposed.LocalId,
                 initialQrzState, initialLotwState, null, null);
             _createOperations.Add(operationId, operation);

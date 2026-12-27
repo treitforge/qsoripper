@@ -31,6 +31,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     };
     let block = Block::bordered()
         .title(title)
+        .title_style(super::TITLE)
         .border_style(Style::default().fg(Color::Yellow));
 
     let inner = block.inner(area);
@@ -62,20 +63,25 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     let hints_area = layout.get(8).copied().unwrap_or(inner);
 
     let form = &app.form;
+    let active = !app.search_focused
+        && !app.qso_list_focused
+        && matches!(app.view, crate::app::View::LogEntry);
 
-    render_callsign_row(frame, cs_area, form);
-    render_band_mode_row(frame, band_mode_area, form);
-    render_rst_row(frame, rst_area, form);
-    render_comment_row(frame, comment_area, form);
-    render_notes_row(frame, notes_area, form);
-    render_freq_row(frame, freq_area, form);
+    render_callsign_row(frame, cs_area, form, active);
+    render_band_mode_row(frame, band_mode_area, form, active);
+    render_rst_row(frame, rst_area, form, active);
+    render_comment_row(frame, comment_area, form, active);
+    render_notes_row(frame, notes_area, form, active);
+    render_freq_row(frame, freq_area, form, active);
     render_duration_row(frame, duration_area, app);
-    render_hints_row(frame, hints_area, app.editing_local_id.is_some());
+    if active {
+        render_hints_row(frame, hints_area, app.editing_local_id.is_some());
+    }
 }
 
 /// Render the callsign row.
-fn render_callsign_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm) {
-    let cs_focused = form.focused == Field::Callsign;
+fn render_callsign_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm, active: bool) {
+    let cs_focused = active && form.focused == Field::Callsign;
     let cs_selected = cs_focused && form.field_selected;
     let cs_val = field_value(
         &form.callsign,
@@ -91,23 +97,29 @@ fn render_callsign_row(frame: &mut Frame, area: Rect, form: &crate::form::LogFor
 }
 
 /// Render the band / mode row.
-fn render_band_mode_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm) {
-    let band_val = cycle_value(form.band_str(), form.focused == Field::Band);
-    let mode_val = cycle_value(form.mode_str(), form.focused == Field::Mode);
+fn render_band_mode_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm, active: bool) {
+    let band_val = cycle_value(form.band_str(), active && form.focused == Field::Band);
+    let mode_val = cycle_value(form.mode_str(), active && form.focused == Field::Mode);
     let mut spans: Vec<Span<'static>> = Vec::new();
     spans.extend(label_m("", 'B', "and "));
-    spans.push(styled_cycle(band_val, form.focused == Field::Band));
+    spans.push(styled_cycle(
+        band_val,
+        active && form.focused == Field::Band,
+    ));
     spans.push(Span::raw("  "));
     spans.extend(label_m("", 'M', "ode "));
-    spans.push(styled_cycle(mode_val, form.focused == Field::Mode));
+    spans.push(styled_cycle(
+        mode_val,
+        active && form.focused == Field::Mode,
+    ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// Render the RST sent / RST received row.
-fn render_rst_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm) {
-    let sent_focused = form.focused == Field::RstSent;
+fn render_rst_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm, active: bool) {
+    let sent_focused = active && form.focused == Field::RstSent;
     let sent_selected = sent_focused && form.field_selected;
-    let rcvd_focused = form.focused == Field::RstRcvd;
+    let rcvd_focused = active && form.focused == Field::RstRcvd;
     let rcvd_selected = rcvd_focused && form.field_selected;
     let sent_val = field_value(
         &form.rst_sent,
@@ -133,10 +145,10 @@ fn render_rst_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm) {
 }
 
 /// Render the comment row.
-fn render_comment_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm) {
+fn render_comment_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm, active: bool) {
     let label_len: usize = 9;
     let width = (area.width as usize).saturating_sub(label_len + 2).max(10);
-    let focused = form.focused == Field::Comment;
+    let focused = active && form.focused == Field::Comment;
     let selected = focused && form.field_selected;
     let val = field_value(&form.comment, focused, selected, form.field_cursor, width);
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -146,10 +158,10 @@ fn render_comment_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm
 }
 
 /// Render the notes row.
-fn render_notes_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm) {
+fn render_notes_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm, active: bool) {
     let label_len: usize = 9;
     let width = (area.width as usize).saturating_sub(label_len + 2).max(10);
-    let focused = form.focused == Field::Notes;
+    let focused = active && form.focused == Field::Notes;
     let selected = focused && form.field_selected;
     let val = field_value(&form.notes, focused, selected, form.field_cursor, width);
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -159,12 +171,12 @@ fn render_notes_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm) 
 }
 
 /// Render the frequency / date / time row.
-fn render_freq_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm) {
-    let freq_focused = form.focused == Field::FrequencyMhz;
+fn render_freq_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm, active: bool) {
+    let freq_focused = active && form.focused == Field::FrequencyMhz;
     let freq_selected = freq_focused && form.field_selected;
-    let date_focused = form.focused == Field::Date;
+    let date_focused = active && form.focused == Field::Date;
     let date_selected = date_focused && form.field_selected;
-    let time_focused = form.focused == Field::Time;
+    let time_focused = active && form.focused == Field::Time;
     let time_selected = time_focused && form.field_selected;
     let freq_val = field_value(
         &form.frequency_mhz,
@@ -202,23 +214,13 @@ fn render_freq_row(frame: &mut Frame, area: Rect, form: &crate::form::LogForm) {
 /// Render the live QSO duration row.
 fn render_duration_row(frame: &mut Frame, area: Rect, app: &App) {
     let (label, style) = match app.qso_duration_str() {
-        Some(d) => (
-            d,
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        None if app.form.callsign.is_empty() => {
-            ("---".to_string(), Style::default().fg(Color::DarkGray))
-        }
-        None => (
-            "Press F7 to start timer".to_string(),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Some(d) => (d, Style::default().add_modifier(Modifier::BOLD)),
+        None if app.form.callsign.is_empty() => ("---".to_string(), Style::default()),
+        None => ("Press F7 to start timer".to_string(), Style::default()),
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("QSO duration  ", Style::default().fg(Color::Cyan)),
+            Span::raw("QSO duration  "),
             Span::styled(label, style),
         ])),
         area,
@@ -227,50 +229,20 @@ fn render_duration_row(frame: &mut Frame, area: Rect, app: &App) {
 
 /// Render the action keyboard-hints row.
 fn render_hints_row(frame: &mut Frame, area: Rect, editing: bool) {
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                " F7 Start QSO ",
-                Style::default().fg(Color::Black).bg(Color::DarkGray),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                if editing {
-                    " F10 Update QSO "
-                } else {
-                    " F10 Log QSO "
-                },
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " Esc Clear QSO ",
-                Style::default().fg(Color::Black).bg(Color::DarkGray),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " F2 Advanced ",
-                Style::default().fg(Color::Black).bg(Color::DarkGray),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " F3 QSO List ",
-                Style::default().fg(Color::Black).bg(Color::DarkGray),
-            ),
-        ])),
-        area,
-    );
+    let cancel = if editing { "Cancel edit" } else { "Clear QSO" };
+    let hints = [
+        ("F7", "Timer"),
+        ("Ctrl+A", "Select"),
+        ("Ctrl+U", "Clear field"),
+        ("Ctrl+L", "Lookup"),
+        ("Esc", cancel),
+    ];
+    super::footer::render_hints(frame, area, &hints);
 }
 
-/// Create three spans for a label with one underlined mnemonic character.
-///
-/// Renders as `before` + underlined `mnemonic` + `after`, all in Cyan.
+/// Keep shortcuts visible even when terminal colors are disabled.
 fn label_m(before: &'static str, mnemonic: char, after: &'static str) -> [Span<'static>; 3] {
-    let label_style = Style::default().fg(Color::Cyan);
+    let label_style = Style::default();
     [
         Span::styled(before, label_style),
         Span::styled(
@@ -285,7 +257,13 @@ fn label_m(before: &'static str, mnemonic: char, after: &'static str) -> [Span<'
 ///
 /// When `selected`, shows text padded to width without a cursor.
 /// When focused (not selected), appends `|` cursor and scrolls right when long.
-fn field_value(text: &str, focused: bool, selected: bool, cursor: usize, width: usize) -> String {
+pub(super) fn field_value(
+    text: &str,
+    focused: bool,
+    selected: bool,
+    cursor: usize,
+    width: usize,
+) -> String {
     if selected {
         let len = text.chars().count();
         if len >= width {
@@ -329,7 +307,7 @@ fn text_with_cursor(text: &str, cursor: usize) -> String {
 }
 
 /// Format a cycle selector value with arrow hints.
-fn cycle_value(text: &str, focused: bool) -> String {
+pub(super) fn cycle_value(text: &str, focused: bool) -> String {
     if focused {
         format!("< {text} >")
     } else {
@@ -340,36 +318,19 @@ fn cycle_value(text: &str, focused: bool) -> String {
 /// Styled span for a text-input field value.
 pub(super) fn styled_field(text: String, focused: bool, selected: bool) -> Span<'static> {
     if selected {
-        Span::styled(
-            text,
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::Blue)
-                .add_modifier(Modifier::BOLD),
-        )
+        Span::styled(text, super::SELECTION)
     } else if focused {
-        Span::styled(
-            text,
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
+        Span::styled(text, super::EMPHASIS)
     } else {
-        Span::styled(text, Style::default().fg(Color::Gray))
+        Span::raw(text)
     }
 }
 
-/// Styled span for a cycle selector value.
-fn styled_cycle(text: String, focused: bool) -> Span<'static> {
+pub(super) fn styled_cycle(text: String, focused: bool) -> Span<'static> {
     if focused {
-        Span::styled(
-            text,
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
+        Span::styled(text, super::SELECTION)
     } else {
-        Span::styled(text, Style::default().fg(Color::Gray))
+        Span::raw(text)
     }
 }
 

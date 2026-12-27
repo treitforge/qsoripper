@@ -852,6 +852,7 @@ internal sealed partial class ManagedEngineState
             // UpdateQso is a full replacement of caller-owned fields. Preserve
             // only metadata whose source of truth is the engine.
             qso.LocalId = existing.LocalId;
+            QsoImportKey.RetainOriginal(existing, qso);
             qso.StationCallsign = existing.StationCallsign;
             qso.StationSnapshot = existing.StationSnapshot?.Clone();
             qso.CreatedAt = existing.CreatedAt?.Clone();
@@ -962,6 +963,7 @@ internal sealed partial class ManagedEngineState
                 var qso = request.ResolutionCurrent is null
                     ? analysis.Merged
                     : ManagedQsoMerge.Resolve(analysis, desired, request.Resolutions);
+                QsoImportKey.RetainOriginal(existing, qso);
                 qso.LotwSyncStatus = existing.LotwSyncStatus is LotwSyncStatus.Uploaded or LotwSyncStatus.Confirmed
                     ? LotwSyncStatus.Modified : existing.LotwSyncStatus;
                 qso.SyncStatus = existing.SyncStatus == SyncStatus.Synced ? SyncStatus.Modified : existing.SyncStatus;
@@ -1442,7 +1444,6 @@ internal sealed partial class ManagedEngineState
             uint unverifiedGridCount = 0;
             var affected = new List<WsjtxImportedQsoRef>();
             var activeStationProfile = GetEffectiveActiveProfileNoLock();
-            var allExisting = Sync(_storage.Logbook.ListQsosAsync(new QsoListQuery())).ToList();
 
             for (var index = 0; index < qsos.Count; index++)
             {
@@ -1479,74 +1480,54 @@ internal sealed partial class ManagedEngineState
                     continue;
                 }
 
-                var existingMatch = allExisting.FindIndex(existing => ManagedQsoParity.QsosMatchForDuplicate(existing, qso));
-                if (existingMatch >= 0)
+                qso.ExtraFields[QsoImportKey.FingerprintField] = ImportFingerprint(qso);
+                var (existing, skip) = FindImportMatch(qso);
+                try
                 {
-                    if (refresh)
+                    if (existing is not null)
                     {
-                        QsoRecord? merged = null;
-                        for (var attempt = 0; attempt < 8; attempt++)
+                        if (refresh)
                         {
-                            var current = Sync(_storage.Logbook.GetQsoAsync(allExisting[existingMatch].LocalId));
-                            if (current is null || current.DeletedAt is not null ||
-                                !HasSameImportIdentity(allExisting[existingMatch], current) ||
-                                !ManagedQsoParity.QsosMatchForDuplicate(current, qso))
+                            var (updated, refreshWarning) = RefreshImport(existing, qso, wsjtxImportSource, importedAt);
+                            skip = refreshWarning;
+                            if (updated is not null)
                             {
-                                break;
-                            }
-                            var import = qso.Clone();
-                            if (!string.IsNullOrWhiteSpace(wsjtxImportSource))
-                            {
-                                var newDiagnostic = WsjtxImportDiagnostic.Create(wsjtxImportSource, import, importedAt);
-                                var diagnostic = WsjtxImportDiagnostic.Resolve(current, newDiagnostic);
-                                WsjtxImportDiagnostic.Apply(import, diagnostic);
-                            }
-
-                            var replacement = ManagedQsoParity.MergeQsoForRefresh(current, import);
-                            if (Sync(_storage.Logbook.UpdateQsoIfUnchangedAsync(current, replacement)))
-                            {
-                                merged = replacement;
-                                break;
+                                response.RecordsUpdated++;
+                                affected.Add(new WsjtxImportedQsoRef(updated.LocalId, updated.WorkedCallsign));
+                                response.Warnings.Add($"Record {recordNumber}: refreshed existing record '{updated.LocalId}'.");
                             }
                         }
-                        if (merged is null)
+                        else
                         {
-                            response.RecordsSkipped++;
-                            response.Warnings.Add($"Record {recordNumber}: refresh skipped because the existing QSO changed or is unavailable.");
-                            continue;
+                            skip = "duplicate skipped because the QSO already exists.";
                         }
-                        allExisting[existingMatch] = merged;
-                        response.RecordsUpdated++;
-                        if (hasUnverifiedGrid)
-                        {
-                            unverifiedGridCount++;
-                        }
-                        affected.Add(new WsjtxImportedQsoRef(merged.LocalId, merged.WorkedCallsign));
-                        response.Warnings.Add($"Record {recordNumber}: refreshed existing record '{merged.LocalId}'.");
                     }
-                    else
+                    else if (skip is null)
                     {
-                        response.RecordsSkipped++;
-                        response.Warnings.Add(
-                            $"Record {recordNumber}: duplicate skipped; matched an existing QSO on station_callsign, worked_callsign, compatible utc_timestamp, band, mode, and compatible submode/frequency.");
+                        if (!string.IsNullOrWhiteSpace(wsjtxImportSource))
+                        {
+                            var diagnostic = WsjtxImportDiagnostic.Create(wsjtxImportSource, qso, importedAt);
+                            WsjtxImportDiagnostic.Apply(qso, diagnostic);
+                        }
+                        ValidateQsoNoLock(qso);
+                        FinalizeQsoForWrite(qso, isNew: true);
+                        qso.SyncStatus = SyncStatus.LocalOnly;
+                        Sync(_storage.Logbook.InsertQsoAsync(qso));
+                        affected.Add(new WsjtxImportedQsoRef(qso.LocalId, qso.WorkedCallsign));
+                        response.RecordsImported++;
                     }
-
+                }
+                catch (StorageException ex) when (ex.Kind == StorageErrorKind.Duplicate && QsoImportKey.External(qso) is not null)
+                {
+                    // A concurrent import can claim the producer key after the lookup.
+                    skip = ImportConflict;
+                }
+                if (skip is not null)
+                {
+                    response.RecordsSkipped++;
+                    response.Warnings.Add($"Record {recordNumber}: {skip}");
                     continue;
                 }
-
-                if (!string.IsNullOrWhiteSpace(wsjtxImportSource))
-                {
-                    var diagnostic = WsjtxImportDiagnostic.Create(wsjtxImportSource, qso, importedAt);
-                    WsjtxImportDiagnostic.Apply(qso, diagnostic);
-                }
-
-                ValidateQsoNoLock(qso);
-                FinalizeQsoForWrite(qso, isNew: true);
-                qso.SyncStatus = SyncStatus.LocalOnly;
-                Sync(_storage.Logbook.InsertQsoAsync(qso));
-                allExisting.Add(qso);
-                affected.Add(new WsjtxImportedQsoRef(qso.LocalId, qso.WorkedCallsign));
-                response.RecordsImported++;
                 if (hasUnverifiedGrid)
                 {
                     unverifiedGridCount++;
@@ -2361,7 +2342,9 @@ internal sealed partial class ManagedEngineState
     private static bool HasSameImportIdentity(QsoRecord original, QsoRecord current)
     {
 #pragma warning disable CS0612 // Older records may retain the deprecated frequency field.
-        return original.StationCallsign == current.StationCallsign
+        return QsoImportKey.External(original) == QsoImportKey.External(current)
+            && QsoImportKey.Fingerprint(original) == QsoImportKey.Fingerprint(current)
+            && original.StationCallsign == current.StationCallsign
             && original.WorkedCallsign == current.WorkedCallsign
             && Equals(original.UtcTimestamp, current.UtcTimestamp)
             && original.Band == current.Band

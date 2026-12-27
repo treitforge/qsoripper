@@ -250,6 +250,24 @@ pub trait LogbookStore: Send + Sync {
     /// List QSOs using the provided query object.
     async fn list_qsos(&self, query: &QsoListQuery) -> Result<Vec<QsoRecord>, StorageError>;
 
+    /// Include deleted rows. Two matches suffice to detect an ambiguous legacy key.
+    async fn find_import_key(
+        &self,
+        key: &crate::domain::import::ImportKey,
+    ) -> Result<Vec<QsoRecord>, StorageError> {
+        let rows = self
+            .list_qsos(&QsoListQuery {
+                deleted_filter: crate::storage::DeletedRecordsFilter::All,
+                ..QsoListQuery::default()
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| crate::domain::import::ImportKey::keys(row).any(|k| k == *key))
+            .take(2)
+            .collect())
+    }
+
     /// Return prior QSOs with a worked callsign (exact match, case-insensitive),
     /// excluding soft-deleted rows. Results are ordered most-recent-first and
     /// capped at `limit` entries; the returned `total` reflects the unbounded

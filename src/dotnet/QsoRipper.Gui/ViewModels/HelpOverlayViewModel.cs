@@ -38,7 +38,8 @@ internal sealed partial class HelpOverlayViewModel : ObservableObject
         new("Grid", [
             new("F2", "Edit selected cell"),
             new("Ctrl+S", "Save edits"),
-            new("Ctrl+D / Delete", "Delete selected QSO"),
+            new("Ctrl+D / Delete", "Move selected QSO to trash"),
+            new("Ctrl+T", "Open trash. Press R to restore a QSO."),
             new("F5", "Refresh"),
             new("F8", "Callsign card"),
             new("F9", "CW stats pane"),

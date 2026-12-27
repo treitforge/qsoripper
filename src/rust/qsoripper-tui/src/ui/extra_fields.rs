@@ -2,7 +2,7 @@
 
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
     Frame,
@@ -49,9 +49,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, editor: &ExtraFieldsEditor) 
         .map(|(index, row)| {
             let preview = row.value.replace('\r', "\\r").replace('\n', "\\n");
             let style = if index == selected {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                super::SELECTION
             } else {
                 Style::default()
             };
@@ -74,8 +72,8 @@ pub(super) fn render(frame: &mut Frame, area: Rect, editor: &ExtraFieldsEditor) 
     let row = editor.rows.get(selected);
     let key = row.map_or("", |row| row.key.as_str());
     let value = row.map_or("", |row| row.value.as_str());
-    let active = Style::default().fg(Color::Cyan);
-    let normal = Style::default().fg(Color::DarkGray);
+    let active = super::EMPHASIS.fg(Color::Cyan);
+    let normal = Style::default();
     let key_inner = Block::bordered().inner(key_area);
     let key_prefix = key.chars().take(editor.cursor).collect::<String>();
     let key_column = Line::raw(key_prefix).width();
@@ -85,24 +83,27 @@ pub(super) fn render(frame: &mut Frame, area: Rect, editor: &ExtraFieldsEditor) 
     frame.render_widget(
         Paragraph::new(key)
             .scroll((0, u16::try_from(key_scroll).unwrap_or(u16::MAX)))
-            .block(Block::bordered().title(" Key ").border_style(
-                if editor.column == Column::Key {
-                    active
-                } else {
-                    normal
-                },
-            )),
+            .block(
+                Block::bordered()
+                    .title(" Key ")
+                    .title_style(super::TITLE)
+                    .border_style(if editor.column == Column::Key {
+                        active
+                    } else {
+                        normal
+                    }),
+            ),
         key_area,
     );
 
-    let value_area =
-        Block::bordered()
-            .title(" Value ")
-            .border_style(if editor.column == Column::Value {
-                active
-            } else {
-                normal
-            });
+    let value_area = Block::bordered()
+        .title(" Value ")
+        .title_style(super::TITLE)
+        .border_style(if editor.column == Column::Value {
+            active
+        } else {
+            normal
+        });
     let value_inner = value_area.inner(value_rect);
     let prefix = value.chars().take(editor.cursor).collect::<String>();
     let cursor_line = prefix.chars().filter(|ch| *ch == '\n').count();
@@ -146,7 +147,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, editor: &ExtraFieldsEditor) 
     }
     if let Some(error) = &editor.error {
         frame.render_widget(
-            Paragraph::new(error.as_str()).style(Style::default().fg(Color::Red)),
+            Paragraph::new(error.as_str()).style(super::EMPHASIS),
             errors,
         );
     }

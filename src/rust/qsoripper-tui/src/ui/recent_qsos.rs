@@ -2,7 +2,7 @@
 
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, TableState},
     Frame,
@@ -26,7 +26,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     let total = app.recent_qsos.len();
     let matched = filtered.as_ref().map_or(total, |indices| indices.len());
     let count_str = if app.search_text.is_empty() {
-        format!("{total} QSOs")
+        total.to_string()
     } else {
         format!("{matched}/{total}")
     };
@@ -56,6 +56,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
 
     let block = Block::bordered()
         .title(title)
+        .title_style(super::TITLE)
         .border_style(Style::default().fg(border_color));
 
     let inner = block.inner(area);
@@ -134,32 +135,15 @@ fn render_search_row(app: &App, frame: &mut Frame, area: Rect) {
         }
     }
 
-    let mut spans = vec![
-        Span::styled("Search: ", Style::default().fg(Color::Magenta)),
-        Span::styled(
-            before,
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
+    let mut spans = vec![Span::raw("Search: "), Span::styled(before, super::EMPHASIS)];
     if app.search_focused {
-        spans.push(Span::styled("|", Style::default().fg(Color::Yellow)));
+        spans.push(Span::styled("|", super::SELECTION));
     }
-    spans.push(Span::styled(
-        after,
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    ));
+    spans.push(Span::styled(after, super::EMPHASIS));
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "table layout and rendering are kept together"
-)]
 fn render_table(
     app: &App,
     filtered: &[&crate::app::RecentQso],
@@ -188,30 +172,15 @@ fn render_table(
         "Comment",
     ]
     .iter()
-    .map(|h| {
-        Cell::from(*h).style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-    });
+    .map(|h| Cell::from(*h).style(super::EMPHASIS));
 
     let header = Row::new(header_cells).height(1);
 
-    let rows = filtered.iter().enumerate().map(|(i, qso)| {
-        let row_style = if (i + start) % 2 == 0 {
-            Style::default().fg(Color::White)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
+    let rows = filtered.iter().map(|qso| {
         Row::new(vec![
             Cell::from(qso.date.as_str()),
             Cell::from(qso.utc.as_str()),
-            Cell::from(visible_callsign(&qso.callsign, callsign_width)).style(
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Cell::from(visible_callsign(&qso.callsign, callsign_width)).style(super::EMPHASIS),
             Cell::from(qso.band.as_str()),
             Cell::from(qso.mode.as_str()),
             Cell::from(qso.rst_sent.as_str()),
@@ -220,7 +189,6 @@ fn render_table(
             Cell::from(qso.grid.as_deref().unwrap_or("")),
             Cell::from(qso.source_record.comment.as_deref().unwrap_or("")),
         ])
-        .style(row_style)
         .height(1)
     });
 
@@ -254,20 +222,11 @@ fn render_table(
         wide_widths
     };
 
-    let highlight_style = if app.qso_list_focused {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().add_modifier(Modifier::BOLD)
-    };
-
     let table = Table::new(rows, widths)
         .header(header)
         .highlight_symbol("> ")
         .highlight_spacing(HighlightSpacing::Always)
-        .row_highlight_style(highlight_style);
+        .row_highlight_style(super::SELECTION);
 
     let mut state = TableState::default();
     state.select(if app.qso_list_focused {

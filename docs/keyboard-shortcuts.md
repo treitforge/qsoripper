@@ -28,12 +28,49 @@ shortcuts across surfaces.
 | Jump to mode | Alt+M | Alt+M | Alt+M | Consistent across all surfaces |
 | Open QSO Card | Alt+A or Ctrl+L | - | - | GUI only (overlay form). TUI/Win32 show fields inline |
 
+In Win32, the footer shows F10 Log for a new QSO.
+It shows F10 Update when you edit a saved QSO.
+
 ### Frequency entry
 
 All three surfaces accept decimal MHz and radio-style frequency values.
 For radio-style values, the digits after the second period give the fractional kHz.
 For example, `14.225.1` is 14.225100 MHz, `14.225.12` is 14.225120 MHz,
 and `14.225.123` is 14.225123 MHz.
+
+### TUI contact workflow
+
+The TUI requests recent contacts every 30 seconds.
+A list refresh keeps your draft.
+The TUI asks before it replaces an unsaved draft with a saved QSO.
+An entered end time takes priority over the timer.
+After a save, the next contact keeps the band, mode, and frequency.
+A connected rig can update these values during entry of a new callsign.
+
+Use F4 to search.
+Use Left, Right, Home, and End to move the search cursor.
+The list marks a callsign that is too long for its column.
+Open the QSO to see the full callsign.
+
+Press Ctrl+A to select the text in an entry field.
+Press Ctrl+U to clear the field.
+Ctrl+H and Ctrl+Backspace also clear the field when the terminal sends the control key.
+Some terminals send a plain Backspace instead.
+In that case, Backspace deletes one character or the selected text.
+
+### Callsign lookup for a saved QSO
+
+The TUI shows stored fields when you open a QSO.
+List refresh, selection, and opening do not request provider data.
+Press Ctrl+L in the entry form or advanced card to request a lookup.
+A callsign change also requests a lookup after 250 milliseconds without further changes.
+The callsign must have at least three characters.
+
+The engine can use cached data.
+The TUI ignores repeat requests while a lookup is in progress for that callsign.
+The lookup panel shows the result.
+The list can show a missing operator name until the next refresh.
+The result does not change the saved QSO or its edit fields.
 
 ## Grid / QSO List
 
@@ -43,11 +80,51 @@ and `14.225.123` is 14.225123 MHz.
 | Save pending edits | Ctrl+S | - | - | GUI only (commit grid edits) |
 | Delete selected QSO | Ctrl+D or Delete | D or Delete | D or Delete | GUI requires Ctrl+D or Delete key |
 | Refresh | F5 | - | - | GUI only |
-| Callsign lookup card | F8 | - | - | GUI only (side panel with QRZ data) |
+| Callsign lookup | F8 | Ctrl+L | - | Use the entry form or advanced card in the TUI. |
 | Toggle inspector | Alt+Enter | - | - | GUI only (detail panel) |
 | Zoom in | Ctrl++ | - | - | GUI only |
 | Zoom out | Ctrl+- | - | - | GUI only |
 | Reset zoom | Ctrl+0 | - | - | GUI only |
+
+### Restore a deleted QSO
+
+Press Ctrl+T in the GUI or TUI to open Trash.
+Use the arrow keys to select a QSO.
+Press R to restore the QSO.
+In the TUI, press Y to confirm or N to cancel.
+Press F5 to refresh Trash.
+Press Esc to return to the log.
+
+The active log excludes deleted QSOs.
+Trash shows the deletion time and pending QRZ deletes.
+Restore cancels a pending delete.
+You cannot restore a QSO after a purge.
+
+In the TUI, press P in Trash to review the number of QSOs for permanent deletion.
+The purge excludes QSOs with pending QRZ deletes.
+Press Y to confirm the purge.
+Press Esc or N to cancel.
+Enter does not confirm a purge.
+
+Win32 users can use the CLI.
+Run `qsoripper-cli qso list --deleted --show-id` to find the local ID.
+Run `qsoripper-cli qso restore <local-id>` to restore the QSO.
+
+### Active station profile
+
+In the GUI, press Ctrl+, to open Settings on the Station tab.
+You can also select the station callsign in the status bar.
+In the QSO card, select Station and then Open active station profile.
+The card keeps your draft when you return.
+
+The engine uses the active station profile when you log a new QSO.
+An existing QSO keeps its original station callsign and snapshot.
+The TUI and Win32 station tabs show these values for reference.
+Only the engine can change QRZ links and LoTW confirmations.
+
+Win32 shows read-only values on a gray background.
+Use Tab to select a field.
+Use Left and Right to read a long value.
 
 ## System
 

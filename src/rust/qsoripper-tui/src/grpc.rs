@@ -17,10 +17,10 @@ use qsoripper_core::proto::qsoripper::services::{
     logbook_service_client::LogbookServiceClient, lookup_service_client::LookupServiceClient,
     rig_control_service_client::RigControlServiceClient,
     space_weather_service_client::SpaceWeatherServiceClient, DeleteQsoRequest,
-    GetCurrentSpaceWeatherRequest, GetLogbookIdentityRequest, GetRigSnapshotRequest,
-    ListQsosRequest, ListUnresolvedUploadsRequest, LogQsoOnceRequest, LogQsoOnceResponse,
-    LookupRequest, MergeQsoUpdateRequest, PurgeDeletedQsosRequest, ResolveUnresolvedUploadRequest,
-    UnresolvedUpload,
+    DeletedRecordsFilter, GetCurrentSpaceWeatherRequest, GetLogbookIdentityRequest,
+    GetRigSnapshotRequest, ListQsosRequest, ListUnresolvedUploadsRequest, LogQsoOnceRequest,
+    LogQsoOnceResponse, LookupRequest, MergeQsoUpdateRequest, PurgeDeletedQsosRequest,
+    ResolveUnresolvedUploadRequest, RestoreQsoRequest, UnresolvedUpload,
 };
 
 use crate::app::{CallsignInfo, RecentQso, RigInfo, RigStatus, SpaceWeatherInfo};
@@ -221,12 +221,37 @@ pub(crate) async fn list_recent_qsos(
     channel: Channel,
     limit: u32,
 ) -> anyhow::Result<Vec<RecentQso>> {
+    list_qso_rows(
+        channel,
+        limit,
+        DeletedRecordsFilter::ActiveOnly,
+        recent_qso_from_record,
+    )
+    .await
+}
+
+pub(crate) async fn list_deleted_qsos(channel: Channel) -> anyhow::Result<Vec<crate::trash::Row>> {
+    list_qso_rows(
+        channel,
+        0,
+        DeletedRecordsFilter::DeletedOnly,
+        crate::trash::Row::from_record,
+    )
+    .await
+}
+
+async fn list_qso_rows<T>(
+    channel: Channel,
+    limit: u32,
+    filter: DeletedRecordsFilter,
+    project: impl Fn(QsoRecord) -> T,
+) -> anyhow::Result<Vec<T>> {
     let mut client = LogbookServiceClient::new(channel);
 
     let request = ListQsosRequest {
         limit,
         offset: 0,
-        sort: 0, // QSO_SORT_ORDER_NEWEST_FIRST
+        deleted_filter: i32::from(filter),
         ..Default::default()
     };
 
@@ -235,7 +260,9 @@ pub(crate) async fn list_recent_qsos(
 
     while let Some(response) = stream.message().await? {
         let Some(qso) = response.qso else { continue };
-        result.push(recent_qso_from_record(qso));
+        if qso.deleted_at.is_some() == (filter == DeletedRecordsFilter::DeletedOnly) {
+            result.push(project(qso));
+        }
     }
     Ok(result)
 }
@@ -309,6 +336,8 @@ pub(crate) async fn lookup_callsign(
         skip_cache: false,
     };
 
+    let mut request = tonic::Request::new(request);
+    request.set_timeout(std::time::Duration::from_secs(15));
     let response = client.lookup(request).await?.into_inner();
     parse_lookup_response(callsign, response)
 }
@@ -807,20 +836,52 @@ pub(crate) async fn delete_qso(channel: Channel, local_id: &str) -> anyhow::Resu
         local_id: local_id.to_string(),
         delete_from_qrz: false,
     };
-    client.delete_qso(request).await?;
+    let mut request = tonic::Request::new(request);
+    request.set_timeout(std::time::Duration::from_secs(15));
+    if !client.delete_qso(request).await?.into_inner().success {
+        bail!("The engine did not delete the QSO");
+    }
     Ok(())
 }
 
-/// Permanently purge all soft-deleted QSOs and return the number of records removed.
-pub(crate) async fn purge_deleted_qsos(channel: Channel) -> anyhow::Result<u32> {
+pub(crate) async fn restore_qso(channel: Channel, local_id: String) -> anyhow::Result<()> {
+    let mut client = LogbookServiceClient::new(channel);
+    let mut request = tonic::Request::new(RestoreQsoRequest {
+        local_id: local_id.clone(),
+    });
+    request.set_timeout(std::time::Duration::from_secs(15));
+    let response = client.restore_qso(request).await?.into_inner();
+    if !response.success
+        || !response.restored.is_some_and(|row| {
+            row.local_id == local_id && row.deleted_at.is_none() && !row.pending_remote_delete
+        })
+    {
+        bail!("The engine did not restore the QSO");
+    }
+    Ok(())
+}
+
+/// Limit the purge to the reviewed rows. An empty list would select the entire logbook.
+pub(crate) async fn purge_deleted_qsos(
+    channel: Channel,
+    local_ids: Vec<String>,
+) -> anyhow::Result<u32> {
+    if local_ids.is_empty() || local_ids.iter().any(|id| id.trim().is_empty()) {
+        bail!("No eligible QSOs to purge");
+    }
     let mut client = LogbookServiceClient::new(channel);
     let request = PurgeDeletedQsosRequest {
-        local_ids: vec![],
+        local_ids,
         older_than: None,
         include_pending_remote_deletes: false,
         confirm: true,
     };
+    let mut request = tonic::Request::new(request);
+    request.set_timeout(std::time::Duration::from_secs(15));
     let response = client.purge_deleted_qsos(request).await?.into_inner();
+    if !response.error_summary.is_empty() {
+        bail!("The engine reported a purge error");
+    }
     Ok(response.purged_count)
 }
 

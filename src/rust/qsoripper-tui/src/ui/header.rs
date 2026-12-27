@@ -44,12 +44,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     let title_block = Block::default()
         .borders(Borders::TOP | Borders::LEFT | Borders::BOTTOM)
         .border_style(Style::default().fg(Color::Cyan));
-    let title_text = Line::from(vec![Span::styled(
-        " QsoRipper ",
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )]);
+    let title_text = Line::from(vec![Span::styled(" QsoRipper ", super::EMPHASIS)]);
     frame.render_widget(
         Paragraph::new(title_text)
             .block(title_block)
@@ -64,10 +59,7 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
         .border_style(Style::default().fg(Color::Cyan));
     let engine_line = Line::from(
         if compact && matches!(app.engine_status, EngineStatus::Unreachable { .. }) {
-            vec![Span::styled(
-                "✖ engine down",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            )]
+            vec![Span::styled("✖ engine down", super::SELECTION)]
         } else {
             engine_status_spans(app)
         },
@@ -111,13 +103,8 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
         .borders(Borders::TOP | Borders::RIGHT | Borders::BOTTOM)
         .border_style(Style::default().fg(Color::Cyan));
     let utc_text = Line::from(vec![
-        Span::styled("UTC ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            format!("{} ", app.utc_now),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::raw("UTC "),
+        Span::styled(format!("{} ", app.utc_now), super::EMPHASIS),
     ]);
     frame.render_widget(
         Paragraph::new(utc_text)
@@ -127,9 +114,23 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     );
 }
 
+fn k_index_style(index: Option<f64>) -> Style {
+    let Some(k) = index else {
+        return Style::default();
+    };
+    let color = if k <= 3.0 {
+        Color::LightGreen
+    } else if k <= 5.0 {
+        Color::LightYellow
+    } else {
+        Color::LightRed
+    };
+    Style::default().fg(Color::Black).bg(color)
+}
+
 fn compact_space_weather_line(app: &App) -> Line<'static> {
     let Some(sw) = &app.space_weather else {
-        return Line::from(Span::styled(" W: --", Style::default().fg(Color::DarkGray)));
+        return Line::from(Span::raw(" W: --"));
     };
     let k = sw
         .k_index
@@ -137,30 +138,18 @@ fn compact_space_weather_line(app: &App) -> Line<'static> {
     let sfi = sw
         .solar_flux
         .map_or_else(|| "?".to_string(), |value| format!("{value:.0}"));
-    let k_color = sw.k_index.map_or(Color::DarkGray, |value| {
-        if value <= 3.0 {
-            Color::Green
-        } else if value <= 5.0 {
-            Color::Yellow
-        } else {
-            Color::Red
-        }
-    });
     Line::from(vec![
         Span::raw(" "),
-        Span::styled(format!("K={k}"), Style::default().fg(k_color)),
+        Span::styled(format!("K={k}"), k_index_style(sw.k_index)),
         Span::raw(" "),
-        Span::styled(format!("SFI={sfi}"), Style::default().fg(Color::Cyan)),
+        Span::raw(format!("SFI={sfi}")),
     ])
 }
 
 /// Build the space weather summary line for the header.
 fn space_weather_line(app: &App) -> Line<'static> {
     let Some(sw) = &app.space_weather else {
-        return Line::from(Span::styled(
-            " Space weather unavailable",
-            Style::default().fg(Color::DarkGray),
-        ));
+        return Line::from(Span::raw(" Space weather unavailable"));
     };
 
     let k_str = sw
@@ -173,26 +162,13 @@ fn space_weather_line(app: &App) -> Line<'static> {
         .sunspot_number
         .map_or_else(|| "SN=?".to_string(), |sn| format!("SN={sn}"));
 
-    let k_color = sw.k_index.map_or(Color::DarkGray, |k| {
-        if k <= 3.0 {
-            Color::Green
-        } else if k <= 5.0 {
-            Color::Yellow
-        } else {
-            Color::Red
-        }
-    });
-
     Line::from(vec![
         Span::raw(" "),
-        Span::styled(
-            k_str,
-            Style::default().fg(k_color).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(k_str, k_index_style(sw.k_index)),
         Span::raw("  "),
-        Span::styled(solar_str, Style::default().fg(Color::Cyan)),
+        Span::raw(solar_str),
         Span::raw("  "),
-        Span::styled(spots_str, Style::default().fg(Color::Yellow)),
+        Span::raw(spots_str),
     ])
 }
 
@@ -201,17 +177,11 @@ fn rig_status_line(app: &App, compact: bool) -> Line<'_> {
     use crate::app::RigStatus;
 
     if !app.rig_control_enabled {
-        return Line::from(Span::styled(
-            " Rig: OFF",
-            Style::default().fg(Color::DarkGray),
-        ));
+        return Line::from(Span::raw(" Rig: OFF"));
     }
 
     let Some(ref rig) = app.rig_info else {
-        return Line::from(Span::styled(
-            " Rig: waiting…",
-            Style::default().fg(Color::DarkGray),
-        ));
+        return Line::from(Span::raw(" Rig: waiting…"));
     };
 
     let (status_label, status_color) = match rig.status {
@@ -240,14 +210,12 @@ fn rig_status_line(app: &App, compact: bool) -> Line<'_> {
             Span::raw(padding),
             indicator,
             Span::raw(" "),
-            Span::styled(label, Style::default().fg(status_color)),
+            Span::raw(label),
         ]);
     }
 
     let freq = rig.frequency_display.as_str();
-    let frequency_style = Style::default()
-        .fg(Color::White)
-        .add_modifier(Modifier::BOLD);
+    let frequency_style = super::EMPHASIS;
     if compact {
         let value = freq.trim_end_matches(" MHz");
         if value.len() > 12 {
@@ -271,7 +239,7 @@ fn rig_status_line(app: &App, compact: bool) -> Line<'_> {
         Span::raw(" "),
         Span::styled(freq, frequency_style),
         Span::raw(" "),
-        Span::styled(mode, Style::default().fg(Color::Cyan)),
+        Span::raw(mode),
     ])
 }
 
@@ -289,7 +257,7 @@ fn engine_status_spans(app: &App) -> Vec<Span<'static>> {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled("engine", Style::default().fg(Color::Green)),
+            Span::raw("engine"),
         ],
         EngineStatus::Unreachable { .. } => vec![
             Span::styled(
@@ -299,13 +267,13 @@ fn engine_status_spans(app: &App) -> Vec<Span<'static>> {
             Span::raw(" "),
             Span::styled(
                 format!("engine unreachable @ {}", app.endpoint),
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                super::EMPHASIS,
             ),
         ],
         EngineStatus::Unknown => vec![
             Span::styled("○", Style::default().fg(Color::DarkGray)),
             Span::raw(" "),
-            Span::styled("engine ...", Style::default().fg(Color::DarkGray)),
+            Span::raw("engine ..."),
         ],
     }
 }

@@ -11,6 +11,18 @@ public class ProtoSampleCatalogTests
     private readonly ProtoSampleCatalog _catalog = new();
 
     [Fact]
+    public void TrashMessagesAndFilterAreAvailableInProtobufLab()
+    {
+        var types = _catalog.GetDefinitions().Select(item => item.MessageType).ToArray();
+        Assert.Contains(typeof(RestoreQsoRequest), types);
+        Assert.Contains(typeof(RestoreQsoResponse), types);
+        Assert.Contains(typeof(ListQsosRequest), types);
+        var filter = ListQsosRequest.Descriptor.FindFieldByName("deleted_filter");
+        Assert.Equal(typeof(DeletedRecordsFilter), filter.EnumType.ClrType);
+        Assert.NotNull(filter.EnumType.FindValueByNumber((int)DeletedRecordsFilter.DeletedOnly));
+    }
+
+    [Fact]
     public void Catalog_includes_all_generated_shared_proto_messages()
     {
         var actual = _catalog.GetDefinitions()

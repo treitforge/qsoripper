@@ -948,13 +948,11 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             _lastAutoWorkedOperatorCallsign = WorkedOperatorCallsign;
         }
         ApplyLookupField(nameof(WorkedOperatorName), WorkedOperatorName, BuildName(record), value => WorkedOperatorName = value, replace);
-        if (!WorkedCallsign.Contains('/', StringComparison.Ordinal))
+        // A home grid cannot confirm or replace the location of a portable operation.
+        if (!WorkedCallsign.Contains('/', StringComparison.Ordinal)
+            && !lookupCallsign.Contains('/', StringComparison.Ordinal))
         {
             ApplyLookupField(nameof(WorkedGrid), WorkedGrid, record.GridSquare, value => WorkedGrid = value, replace);
-        }
-        else if (replace)
-        {
-            ApplyLookupField(nameof(WorkedGrid), WorkedGrid, null, value => WorkedGrid = value, true);
         }
         ApplyLookupField(nameof(WorkedCountry), WorkedCountry, FirstNonBlank(record.DxccCountryName, record.Country), value => WorkedCountry = value, replace);
         ApplyLookupField(nameof(WorkedState), WorkedState, record.State, value => WorkedState = value, replace);

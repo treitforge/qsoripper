@@ -890,6 +890,61 @@ public sealed class FullQsoCardViewModelTests
     }
 
     [Fact]
+    public async Task PortableOperatorLookupDoesNotApplyAHomeGrid()
+    {
+        var engine = new RecordingEngineClient();
+        var result = LookupWithGrid("W1AW", "FN31");
+        result.Result.QueriedCallsign = "W1AW/P";
+        result.Result.Record.FirstName = "Pat";
+        engine.LookupResponsesByCallsign["W1AW/P"] = result;
+        using var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "K1ABC" });
+        card.WorkedOperatorCallsign = "W1AW/P";
+
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+
+        Assert.Equal("Pat", card.WorkedOperatorName);
+        Assert.Empty(card.WorkedGrid);
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.False(engine.LastLoggedQso!.HasWorkedGrid);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PortableRefreshKeepsSavedGridAndRespectsManualChanges(bool unverified)
+    {
+        var engine = new RecordingEngineClient();
+        var result = LookupWithGrid("W1AW", "FN31");
+        result.Result.QueriedCallsign = "W1AW/8";
+        result.Result.Record.FirstName = "Pat";
+        engine.LookupResponsesByCallsign["W1AW/8"] = result;
+        using var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "portable",
+            WorkedCallsign = "W1AW/8",
+            WorkedGrid = "EN80",
+            WorkedGridUnverified = unverified,
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        });
+
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("Pat", card.WorkedOperatorName);
+        Assert.Equal("EN80", card.WorkedGrid);
+        Assert.Equal(unverified, card.IsWorkedGridUnverified);
+
+        card.WorkedGrid = "EM79";
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("EM79", card.WorkedGrid);
+        Assert.False(card.IsWorkedGridUnverified);
+        card.WorkedGrid = string.Empty;
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.False(engine.LastUpdatedQso!.HasWorkedGrid);
+    }
+
+    [Fact]
     public async Task ChangingOperatorImmediatelyDropsOnlyFieldsFromThePreviousLookup()
     {
         var engine = new RecordingEngineClient();

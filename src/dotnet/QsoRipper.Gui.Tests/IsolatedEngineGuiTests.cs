@@ -5,6 +5,7 @@ using Avalonia.Input;
 using Avalonia.Input.Raw;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using Google.Protobuf.WellKnownTypes;
 using Grpc.Net.Client;
 using QsoRipper.Domain;
 using QsoRipper.Gui.Services;
@@ -243,12 +244,54 @@ public sealed class IsolatedEngineGuiTests
             Assert.Equal(resolved.ExtraFields, restored.ExtraFields);
             Assert.Equal(resolved.Comment, restored.Comment);
             Assert.Contains(vm.RecentQsos.VisibleItems, row => row.LocalId == original.LocalId);
+            await VerifyHistoricalCommentEditAsync(vm, client);
             await VerifyStationChangesAsync(vm, client, restored);
         }
         finally
         {
             Dispatcher.UIThread.Invoke(() => { cardWindow?.Close(); window?.Close(); vm?.Dispose(); });
         }
+    }
+
+    private static async Task VerifyHistoricalCommentEditAsync(MainWindowViewModel vm, EngineGrpcService client)
+    {
+        var record = new QsoRecord
+        {
+            StationCallsign = "K7TST",
+            WorkedCallsign = "W1HIS",
+            UtcTimestamp = Timestamp.FromDateTime(new DateTime(2024, 12, 31, 23, 59, 37, DateTimeKind.Utc)),
+            UtcEndTimestamp = Timestamp.FromDateTime(new DateTime(2025, 1, 1, 0, 0, 17, DateTimeKind.Utc)),
+            FrequencyHz = 14_074_123,
+            Band = Band._20M,
+            Mode = Mode.Mfsk,
+            Submode = "FT4",
+            RstSent = new RstReport { Raw = "-12" },
+            RstReceived = new RstReport { Readability = 5, Strength = 7, Tone = 9 },
+            Notes = "  first line\n" + new string('N', 2048) + "  ",
+        };
+        record.ExtraFields["APP_TEST"] = "  a=b\nSECOND=two\n  ";
+        await client.LogQsoAsync(record);
+        var original = Assert.Single(await client.ListQsosAsync(), qso => qso.WorkedCallsign == record.WorkedCallsign);
+        Assert.Equal(record.Notes, original.Notes);
+        Assert.Equal(record.RstReceived, original.RstReceived);
+        Assert.Equal(record.ExtraFields, original.ExtraFields);
+        await Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            await vm.RecentQsos.RefreshAsync();
+            vm.RecentQsos.SelectedQso = Assert.Single(vm.RecentQsos.VisibleItems, row => row.LocalId == original.LocalId);
+            vm.IsLoggerFocused = false;
+            vm.OpenQsoCardCommand.Execute(null);
+            var card = Assert.IsType<FullQsoCardViewModel>(vm.FullQsoCard);
+            Assert.True(card.IsEditingExisting);
+            card.Comment = "Worked after midnight";
+            await card.SaveCommand.ExecuteAsync(null);
+            Assert.False(vm.IsFullQsoCardOpen, card.StatusText);
+        });
+        var edited = Assert.Single(await client.ListQsosAsync(), qso => qso.LocalId == original.LocalId);
+        var expected = original.Clone();
+        expected.Comment = "Worked after midnight";
+        expected.UpdatedAt = edited.UpdatedAt;
+        Assert.Equal(expected, edited);
     }
 
     private static async Task VerifyStationChangesAsync(MainWindowViewModel vm, EngineGrpcService client, QsoRecord original)

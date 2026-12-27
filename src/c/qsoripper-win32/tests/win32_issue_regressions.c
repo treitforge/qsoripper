@@ -70,6 +70,8 @@ void qsr_test_set_log_in_progress(int active);
 void qsr_test_set_backend_ffi_get_delete_weather(struct QsrClient *client, fn_qsr_get_qso get_qso_fn, fn_qsr_delete_qso delete_qso_fn, fn_qsr_get_space_weather get_space_weather_fn);
 void qsr_test_set_form_basics(const char *callsign, const char *date, const char *time_str);
 void qsr_test_capture_submitted_form(void);
+void qsr_test_pending_result(const char *id, int recovery, int success);
+void qsr_test_delete_field(enum Field field);
 void qsr_test_complete_log(int success);
 const char *qsr_test_get_callsign(void);
 void qsr_test_set_automatic_timestamp(const char *date, const char *time_str);
@@ -789,6 +791,117 @@ static int test_report_input_and_change_tracking(void)
     qsr_test_complete_log(1);
     if (strcmp(qsr_test_get_callsign(), "K1ABC") || strcmp(qsr_test_get_rst_sent(), value))
         return fail("save completion cleared a newer explicit report edit");
+    return 0;
+}
+
+static int test_recovered_request_clears_only_its_own_unchanged_form(void)
+{
+    const char *id = "11111111-1111-4111-8111-111111111111";
+    const char *other = "22222222-2222-4222-8222-222222222222";
+    qsr_test_reset_state();
+    qsr_test_set_form_basics("K1FIRST", "2026-01-02", "03:04");
+    qsr_test_capture_submitted_form();
+    qsr_test_pending_result(id, 0, 0);
+    if (!strstr(qsr_test_get_status(), "File > Pending QSOs")) return fail("missing retry shortcut");
+    qsr_test_pending_result(other, 1, 1);
+    if (strcmp(qsr_test_get_callsign(), "K1FIRST")) return fail("unrelated replay cleared the current draft");
+    qsr_test_pending_result(id, 1, 0);
+    if (strcmp(qsr_test_get_callsign(), "K1FIRST")) return fail("second timeout cleared the draft");
+    qsr_test_pending_result(id, 1, 1);
+    if (qsr_test_get_callsign()[0]) return fail("successful replay left the same QSO ready to log again");
+
+    qsr_test_set_form_basics("K1FIRST", "2026-01-02", "03:04");
+    qsr_test_capture_submitted_form();
+    qsr_test_pending_result(id, 0, 0);
+    qsr_test_insert_char(FIELD_COMMENT, 'x');
+    qsr_test_pending_result(id, 1, 1);
+    if (strcmp(qsr_test_get_callsign(), "K1FIRST")) return fail("replay discarded a later edit");
+    return 0;
+}
+
+static int test_saved_selector_values_survive_other_edits(void)
+{
+    const char *json = "{\"qso\":{\"localId\":\"id-1\",\"workedCallsign\":\"N0TST\","
+        "\"band\":\"BAND_23CM\",\"mode\":\"MODE_MFSK\",\"submode\":\"FT4\"}}";
+    qsr_test_reset_state();
+    if (!qsr_test_cli_load_qso_json(json)) return fail("could not load an unlisted band and mode");
+    qsr_test_cli_set_field("comment", "updated");
+    QsrLogQsoRequest req = {0};
+    qsr_test_fill_log_request(&req);
+    if (strcmp((const char *)req.band, "23CM") || strcmp((const char *)req.mode, "MFSK") ||
+        strcmp((const char *)req.submode, "FT4")) return fail("FFI replaced an unlisted band or mode");
+    char cmd[4096];
+    if (!qsr_test_cli_build(cmd, sizeof(cmd), 1) || strstr(cmd, "--band") ||
+        strstr(cmd, "--mode") || strstr(cmd, "--submode")) return fail("CLI changed an unlisted band or mode");
+
+    qsr_test_select_next_value(FIELD_MODE);
+    qsr_test_fill_log_request(&req);
+    if (strcmp((const char *)req.mode, "RTTY") || req.submode[0]) return fail("FT4 did not cycle to RTTY");
+    if (!qsr_test_cli_build(cmd, sizeof(cmd), 1) || !strstr(cmd, "--mode \"RTTY\"") ||
+        strstr(cmd, "--submode")) return fail("CLI did not clear the old submode");
+    qsr_test_select_next_value(FIELD_MODE);
+    qsr_test_fill_log_request(&req);
+    if (strcmp((const char *)req.mode, "PSK") || strcmp((const char *)req.submode, "PSK31"))
+        return fail("PSK31 selection did not produce PSK and PSK31");
+    qsr_test_set_band_mode_indices(-1, 2);
+    qsr_test_select_next_value(FIELD_MODE);
+    qsr_test_fill_log_request(&req);
+    if (strcmp((const char *)req.mode, "MFSK") || strcmp((const char *)req.submode, "FT4"))
+        return fail("FT4 selection did not produce MFSK and FT4");
+    const char *psk = "{\"qso\":{\"localId\":\"id-2\",\"workedCallsign\":\"N0TST\","
+        "\"band\":\"BAND_20M\",\"mode\":\"MODE_PSK\",\"submode\":\"PSK31\"}}";
+    if (!qsr_test_cli_load_qso_json(psk)) return fail("could not load PSK31");
+    qsr_test_select_next_value(FIELD_MODE);
+    qsr_test_fill_log_request(&req);
+    if (strcmp((const char *)req.mode, "AM") || req.submode[0]) return fail("PSK31 did not cycle to AM");
+    return 0;
+}
+
+static int test_long_saved_text_has_a_read_only_preview(void)
+{
+    char notes[301], json[768];
+    memset(notes, 'N', sizeof(notes) - 1);
+    notes[sizeof(notes) - 1] = 0;
+    snprintf(json, sizeof(json), "{\"qso\":{\"localId\":\"id-1\",\"workedCallsign\":\"N0TST\","
+        "\"band\":\"BAND_20M\",\"mode\":\"MODE_SSB\",\"comment\":\"foo\\nbar\",\"notes\":\"%s\"}}", notes);
+    qsr_test_reset_state();
+    if (!qsr_test_cli_load_qso_json(json)) return fail("could not load long saved notes");
+    qsr_test_select_all_field(FIELD_NOTES);
+    qsr_test_insert_char(FIELD_NOTES, 'x');
+    if (!strstr(qsr_test_get_status(), "Read-only")) return fail("could overwrite the notes preview");
+    qsr_test_delete_field(FIELD_COMMENT);
+    QsrLogQsoRequest req = {0};
+    qsr_test_fill_log_request(&req);
+    if (strcmp((const char *)req.comment, "foo\nbar") || strlen((const char *)req.notes) != sizeof(req.notes) - 1)
+        return fail("saved text changed through the preview");
+    return 0;
+}
+
+static int test_long_field_is_clipped_and_scrolls_to_cursor(void)
+{
+    qsr_test_reset_state();
+    qsr_test_cli_set_field("comment", "Long test text that exceeds the width of the field and ends in WWWWWW");
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bitmap = CreateBitmap(480, 56, 1, 32, NULL);
+    if (!dc || !bitmap) {
+        if (dc) DeleteDC(dc);
+        if (bitmap) DeleteObject(bitmap);
+        return fail("could not create a test surface for the comment");
+    }
+    HGDIOBJ previous = SelectObject(dc, bitmap);
+    PatBlt(dc, 0, 0, 480, 56, BLACKNESS);
+    qsr_test_select_all_field(FIELD_COMMENT);
+    qsr_test_paint_advanced_field(dc, FIELD_COMMENT, 1);
+    COLORREF outside = GetPixel(dc, 310, 12);
+    qsr_test_select_next_value(FIELD_COMMENT);
+    qsr_test_paint_advanced_field(dc, FIELD_COMMENT, 1);
+    COLORREF cursor = GetPixel(dc, 290, 12);
+    COLORREF beyond = GetPixel(dc, 310, 12);
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    if (outside != RGB(0, 0, 0) || beyond != RGB(0, 0, 0)) return fail("comment escaped its field");
+    if (cursor != RGB(0, 0, 0)) return fail("cursor at the end of a long comment is not visible");
     return 0;
 }
 
@@ -1677,6 +1790,10 @@ int main(void)
     if (test_legacy_report_clear_shows_backend_limit() != 0) failures++;
     if (test_report_input_and_change_tracking() != 0) failures++;
     if (test_unsupported_band_or_mode_blocks_save() != 0) failures++;
+    if (test_saved_selector_values_survive_other_edits() != 0) failures++;
+    if (test_long_saved_text_has_a_read_only_preview() != 0) failures++;
+    if (test_long_field_is_clipped_and_scrolls_to_cursor() != 0) failures++;
+    if (test_recovered_request_clears_only_its_own_unchanged_form() != 0) failures++;
     if (test_missing_frequency_and_reports_remain_empty() != 0) failures++;
     if (test_valid_frequency_forms_are_accepted() != 0) failures++;
     if (test_engine_managed_field_rejects_edits() != 0) failures++;

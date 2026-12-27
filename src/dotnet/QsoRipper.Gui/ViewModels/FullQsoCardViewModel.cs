@@ -79,8 +79,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     internal QsoRecord? LastCommittedQso { get; private set; }
     private string _lastAutoWorkedOperatorCallsign = string.Empty;
     private CancellationTokenSource? _lookupCts;
-    private CallsignRecord? _lastLookupRecord;
-    private readonly HashSet<string> _lookupOwnedFields = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Previous, Action<string> Apply)> _lookupOwnedFields = new(StringComparer.Ordinal);
     private readonly HashSet<string> _lookupManualFields = new(StringComparer.Ordinal);
     private bool _applyingLookup;
     private bool _initialized;
@@ -395,6 +394,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         if (_initialized && !_applyingLookup)
         {
             DisposeLookupCts();
+            PrepareForLookup(NormalizeToken(FirstNonBlank(value, WorkedCallsign), uppercase: true));
             IsLookingUp = false;
             LookupStatusText = string.Empty;
         }
@@ -794,23 +794,6 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
                 LookupStatusText = status;
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-        }
-        catch (RpcException)
-        {
-            if (IsCurrentLookup(generation, ct))
-            {
-                LookupStatusText = "Lookup error";
-            }
-        }
-        catch (InvalidOperationException)
-        {
-            if (IsCurrentLookup(generation, ct))
-            {
-                LookupStatusText = "Lookup error";
-            }
-        }
         finally
         {
             if (generation == _lookupGeneration)
@@ -958,7 +941,6 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     {
         var replace = refreshExisting || (_sourceQso is not null
             && !string.Equals(lookupCallsign, _sourceQso.WorkedCallsign, StringComparison.OrdinalIgnoreCase));
-        _lastLookupRecord = record;
         _lookupCallsign = lookupCallsign;
         ApplyLookupField(nameof(WorkedOperatorCallsign), WorkedOperatorCallsign, FirstNonBlank(record.Callsign, record.CrossRef, WorkedCallsign), value => WorkedOperatorCallsign = value);
         if (!_lookupManualFields.Contains(nameof(WorkedOperatorCallsign)))
@@ -998,7 +980,8 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         try
         { set(candidate ?? string.Empty); }
         finally { _applyingLookup = false; }
-        _lookupOwnedFields.Add(field);
+        // A refresh can replace a saved value. Keep the value from before the first suggestion.
+        _lookupOwnedFields.TryAdd(field, (current, set));
     }
 
     private static string BuildLookupStatusText(string lookupCallsign, LookupResult result)
@@ -1045,30 +1028,10 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         PrepareForLookup(callsign);
         LookupStatusText = "Looking up...";
 
-        try
+        var status = await ExecuteLookupAsync(callsign, updateStatusText: false, generation, ct);
+        if (IsCurrentLookup(generation, ct))
         {
-            var status = await ExecuteLookupAsync(callsign, updateStatusText: false, generation, ct);
-            if (IsCurrentLookup(generation, ct))
-            {
-                LookupStatusText = status;
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-        }
-        catch (RpcException)
-        {
-            if (IsCurrentLookup(generation, ct))
-            {
-                LookupStatusText = "Lookup error";
-            }
-        }
-        catch (InvalidOperationException)
-        {
-            if (IsCurrentLookup(generation, ct))
-            {
-                LookupStatusText = "Lookup error";
-            }
+            LookupStatusText = status;
         }
     }
 
@@ -1077,13 +1040,20 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private async Task<string> ExecuteLookupAsync(string lookupCallsign, bool updateStatusText, long generation, CancellationToken ct)
     {
-        var response = await _engine.LookupCallsignAsync(lookupCallsign, ct);
+        LookupResult? result;
+        try
+        {
+            result = (await _engine.LookupCallsignAsync(lookupCallsign, ct)).Result;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or RpcException or InvalidOperationException)
+        {
+            result = null;
+        }
         if (!IsCurrentLookup(generation, ct))
         {
             return LookupStatusText;
         }
 
-        var result = response.Result;
         if (result is null || !LookupValidation.MatchesQuery(result, lookupCallsign))
         {
             ClearAppliedLookupFields();
@@ -1106,11 +1076,6 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private void PrepareForLookup(string lookupCallsign)
     {
-        if (_lastLookupRecord is null)
-        {
-            return;
-        }
-
         if (string.Equals(_lookupCallsign, lookupCallsign, StringComparison.OrdinalIgnoreCase))
         {
             return;
@@ -1121,35 +1086,21 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private void ClearAppliedLookupFields()
     {
-        if (_lastLookupRecord is null)
+        _applyingLookup = true;
+        try
         {
-            return;
+            foreach (var (previous, apply) in _lookupOwnedFields.Values)
+            {
+                apply(previous);
+            }
+        }
+        finally
+        {
+            _applyingLookup = false;
         }
 
-        ClearAutoField(nameof(WorkedOperatorName), value => WorkedOperatorName = value);
-        ClearAutoField(nameof(WorkedGrid), value => WorkedGrid = value);
-        ClearAutoField(nameof(WorkedCountry), value => WorkedCountry = value);
-        ClearAutoField(nameof(WorkedState), value => WorkedState = value);
-        ClearAutoField(nameof(WorkedCounty), value => WorkedCounty = value);
-        ClearAutoField(nameof(WorkedContinent), value => WorkedContinent = value);
-        ClearAutoField(nameof(WorkedIota), value => WorkedIota = value);
-        ClearAutoField(nameof(WorkedDxcc), value => WorkedDxcc = value);
-        ClearAutoField(nameof(WorkedCqZone), value => WorkedCqZone = value);
-        ClearAutoField(nameof(WorkedItuZone), value => WorkedItuZone = value);
-
-        _lastLookupRecord = null;
+        _lookupOwnedFields.Clear();
         _lookupCallsign = string.Empty;
-    }
-
-    private void ClearAutoField(string field, Action<string> clear)
-    {
-        if (_lookupOwnedFields.Remove(field))
-        {
-            _applyingLookup = true;
-            try
-            { clear(string.Empty); }
-            finally { _applyingLookup = false; }
-        }
     }
 
     public void Dispose()

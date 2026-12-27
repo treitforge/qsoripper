@@ -890,6 +890,90 @@ public sealed class FullQsoCardViewModelTests
     }
 
     [Fact]
+    public async Task ChangingOperatorImmediatelyDropsOnlyFieldsFromThePreviousLookup()
+    {
+        var engine = new RecordingEngineClient();
+        var first = LookupWithGrid("K1OLD", "FN31");
+        first.Result.Record.FirstName = "First";
+        first.Result.Record.Country = "United States";
+        first.Result.Record.CqZone = 5;
+        engine.LookupResponsesByCallsign["K1OLD"] = first;
+        using var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "W1AW" });
+        card.WorkedOperatorCallsign = "K1OLD";
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("FN31", card.WorkedGrid);
+        Assert.Equal("First", card.WorkedOperatorName);
+        card.WorkedCountry = "Canada";
+        card.WorkedCqZone = string.Empty;
+
+        card.WorkedOperatorCallsign = "VE3NEW";
+        await card.SaveCommand.ExecuteAsync(null);
+
+        Assert.Equal("VE3NEW", engine.LastLoggedQso!.WorkedOperatorCallsign);
+        Assert.False(engine.LastLoggedQso.HasWorkedOperatorName);
+        Assert.False(engine.LastLoggedQso.HasWorkedGrid);
+        Assert.Equal("Canada", engine.LastLoggedQso.WorkedCountry);
+        Assert.False(engine.LastLoggedQso.HasWorkedCqZone);
+    }
+
+    [Fact]
+    public async Task FailedRefreshRemovesOnlySuggestionsForTheCurrentCallsign()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["W1AW"] = LookupWithGrid("W1AW", "FN31");
+        using var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "W1AW" });
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("FN31", card.WorkedGrid);
+        card.WorkedOperatorName = "Copied on air";
+        var failed = new TaskCompletionSource<LookupResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.PendingLookups["W1AW"] = failed;
+        var refresh = card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        failed.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test")));
+        await refresh;
+
+        Assert.Empty(card.WorkedGrid);
+        Assert.Equal("Copied on air", card.WorkedOperatorName);
+        Assert.Equal("Lookup error", card.LookupStatusText);
+        Assert.False(card.IsLookingUp);
+    }
+
+    [Fact]
+    public async Task FailedRefreshRestoresSavedFieldsAfterMultipleSuggestions()
+    {
+        var engine = new RecordingEngineClient();
+        var original = new QsoRecord
+        {
+            LocalId = "historical",
+            WorkedCallsign = "K1TEST",
+            WorkedGrid = "EM74",
+            WorkedOperatorName = "Saved",
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        };
+        using var card = FullQsoCardViewModel.ForEdit(engine, original);
+        foreach (var grid in new[] { "FN31", "CN87" })
+        {
+            var response = LookupWithGrid("K1TEST", grid);
+            response.Result.Record.FirstName = "Suggestion";
+            engine.LookupResponsesByCallsign["K1TEST"] = response;
+            await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+            Assert.Equal(grid, card.WorkedGrid);
+            Assert.Equal("Suggestion", card.WorkedOperatorName);
+        }
+
+        card.WorkedOperatorName = string.Empty;
+        engine.LookupResponsesByCallsign.Clear();
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("EM74", card.WorkedGrid);
+        Assert.Empty(card.WorkedOperatorName);
+        Assert.Contains("not found", card.LookupStatusText, StringComparison.Ordinal);
+        await card.SaveCommand.ExecuteAsync(null);
+        Assert.Equal("EM74", engine.LastUpdatedQso!.WorkedGrid);
+        Assert.False(engine.LastUpdatedQso.HasWorkedOperatorName);
+    }
+
+    [Fact]
     public async Task ManualLookupUsesOperatorCallsignAndDiscardsObsoleteResults()
     {
         var engine = new RecordingEngineClient();

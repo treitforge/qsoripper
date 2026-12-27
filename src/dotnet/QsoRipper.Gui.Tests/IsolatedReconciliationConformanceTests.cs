@@ -135,9 +135,18 @@ public sealed class IsolatedReconciliationConformanceTests
         Assert.True(resolvedLotw.LotwSent);
         Assert.Equal(LotwSyncStatus.Modified, resolvedLotw.LotwSyncStatus);
 
-        await Task.WhenAll(
-            Resolve(client, identity, saved.CombinedId, RemoteUploadProvider.Qrz, saved.CombinedQrzRevision, UploadReconciliationAction.AlreadyUploaded, "54321"),
-            Resolve(client, identity, saved.CombinedId, RemoteUploadProvider.Lotw, saved.CombinedLotwRevision, UploadReconciliationAction.AlreadyUploaded));
+        Task ResolveQrz() => Resolve(client, identity, saved.CombinedId, RemoteUploadProvider.Qrz, saved.CombinedQrzRevision, UploadReconciliationAction.AlreadyUploaded, "54321");
+        Task ResolveLotw() => Resolve(client, identity, saved.CombinedId, RemoteUploadProvider.Lotw, saved.CombinedLotwRevision, UploadReconciliationAction.AlreadyUploaded);
+        // The providers can share a SQLite guard. Only independent guards allow concurrent writes.
+        if (Stripe(identity, RemoteUploadProvider.Qrz, saved.CombinedId) == Stripe(identity, RemoteUploadProvider.Lotw, saved.CombinedId))
+        {
+            await ResolveQrz();
+            await ResolveLotw();
+        }
+        else
+        {
+            await Task.WhenAll(ResolveQrz(), ResolveLotw());
+        }
         var combined = await Get(client, saved.CombinedId);
         Assert.Equal("54321", combined.QrzLogid);
         Assert.Equal(SyncStatus.Synced, combined.SyncStatus);

@@ -30,6 +30,21 @@ shortcuts across surfaces.
 
 In Win32, the footer shows F10 Log for a new QSO.
 It shows F10 Update when you edit a saved QSO.
+The Win32 form shows a read-only preview for long text or text with more than one line.
+Use the GUI card to edit these notes, comments, or CW transcripts.
+
+### Pending saves
+
+If a save times out, the engine can already have the QSO.
+Use Retry pending QSO in the GUI or File > Pending QSOs in Win32.
+The retry uses the original request.
+When the engine confirms the save, the form keeps later input.
+
+In the TUI, press F9 to retry a save with an unknown result.
+After confirmation, press F10 to log a different callsign as a new QSO.
+To correct the saved QSO, press F3.
+Select the QSO.
+Press Enter to open it for editing.
 
 ### Frequency entry
 
@@ -144,8 +159,16 @@ Use Left and Right to read a long value.
 | Switch to tab N | Alt+1..6 | 1=Core, 2=Lookup, 3=QSL, 4=Contest, 5=Station, 6=Metadata |
 | Next tab | Ctrl+Tab | Wraps around |
 | Previous tab | Ctrl+Shift+Tab | Wraps around |
-| Save QSO | Ctrl+Enter, Ctrl+S | Saves and closes card |
+| Save QSO | Ctrl+Enter, Ctrl+S | Saves the open card. F10 has no effect while the card is open. |
 | Close card | Esc | Discards changes |
+
+When you save a new QSO, you can enter a different callsign before the engine replies.
+The card shows which callsign the engine saved.
+The next save creates a new QSO for the different callsign.
+To correct the first callsign, open the saved QSO from the list.
+
+If you keep the same callsign and change other fields during the save, the card stays open in Edit mode.
+When you open a saved QSO for editing, a callsign change updates that QSO.
 
 ## Settings (GUI only)
 
@@ -197,6 +220,6 @@ Examples include "Sort Ctrl+Shift+S", "Cols Ctrl+H", and "Sync F6".
 Users do not have to point at a button to find its shortcut.
 
 ### Post-Log Focus Return (GUI)
-After you log a QSO with F10 or Ctrl+Enter, the GUI clears the form.
+After you log a QSO with F10 or Ctrl+Enter, the logger clears the form if you made no further changes.
 It returns focus to the callsign field for the next contact.
-This matches the TUI behavior for rapid contest logging.
+If you started another contact, the logger keeps your new draft.

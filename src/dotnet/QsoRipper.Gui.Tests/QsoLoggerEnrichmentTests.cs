@@ -39,6 +39,8 @@ public sealed class QsoLoggerEnrichmentTests
         var logger = new QsoLoggerViewModel(engine) { Callsign = "K1TEST", Comment = "original" };
         await logger.LogQsoCommand.ExecuteAsync(null);
         Assert.Single(logger.PendingQsos, item => item.IsRejected);
+        Assert.Equal("REJECTED", logger.PendingQsoText);
+        Assert.False(logger.RetryPendingQsoCommand.CanExecute(null));
         Assert.Equal("K1TEST", logger.Callsign);
         Assert.Contains("validation", logger.LogStatusText, StringComparison.OrdinalIgnoreCase);
         logger.Comment = "corrected";
@@ -582,6 +584,100 @@ public sealed class QsoLoggerEnrichmentTests
 
         Assert.NotNull(engine.LastLoggedQso);
         Assert.False(engine.LastLoggedQso.HasFrequencyHz);
+    }
+
+    [Fact]
+    public async Task SaveAllowsRetryOnlyAfterAnUnknownOutcome()
+    {
+        var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var save = logger.LogQsoCommand.ExecuteAsync(null);
+        var operation = Assert.Single(logger.PendingQsos);
+        Assert.Contains("Saving", logger.PendingQsoText, StringComparison.OrdinalIgnoreCase);
+        Assert.False(logger.RetryPendingQsoCommand.CanExecute(null));
+        await logger.RetryPendingQsoCommand.ExecuteAsync(null);
+        Assert.DoesNotContain("logbook", logger.LogStatusText, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(engine.OnceRequests);
+
+        engine.PendingLog.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.DeadlineExceeded, "test")));
+        await save;
+        Assert.Contains("UNKNOWN", logger.PendingQsoText, StringComparison.Ordinal);
+        Assert.True(logger.RetryPendingQsoCommand.CanExecute(null));
+
+        engine.PendingLog = new TaskCompletionSource<LogQsoResponse>();
+        var retry = logger.RetryPendingQsoCommand.ExecuteAsync(null);
+        Assert.Contains("Saving", logger.PendingQsoText, StringComparison.OrdinalIgnoreCase);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => logger.PendingOperations.RetryAsync(operation));
+        engine.PendingLog.SetResult(new LogQsoResponse());
+        await retry;
+        Assert.Equal(2, engine.OnceRequests.Count);
+        Assert.Equal(engine.OnceRequests[0], engine.OnceRequests[1]);
+        Assert.Empty(logger.PendingQsos);
+        Assert.Empty(logger.PendingQsoText);
+        Assert.False(logger.RetryPendingQsoCommand.CanExecute(null));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoggerAndCardCannotBothSubmitWhileCheckingIdentity(bool cardFirst)
+    {
+        var engine = new FakeEngineClient { PendingIdentity = new TaskCompletionSource<GetLogbookIdentityResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var card = FullQsoCardViewModel.ForNew(engine, logger);
+        var first = cardFirst ? card.SaveCommand : logger.LogQsoCommand;
+        var second = cardFirst ? logger.LogQsoCommand : card.SaveCommand;
+
+        var save = first.ExecuteAsync(null);
+        var duplicate = second.ExecuteAsync(null);
+        engine.PendingIdentity.SetResult(new GetLogbookIdentityResponse { LogbookId = engine.LogbookId });
+        await Task.WhenAll(save, duplicate);
+        Assert.Equal("K1FIRST", Assert.Single(engine.OnceRequests).Qso.WorkedCallsign);
+        Assert.Empty(logger.PendingQsos);
+    }
+
+    [Fact]
+    public async Task PreparingOneCallsignLeavesOtherPendingRequestsAvailable()
+    {
+        var engine = new FakeEngineClient { PendingLog = new TaskCompletionSource<LogQsoResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var first = logger.LogQsoCommand.ExecuteAsync(null);
+        engine.PendingLog.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test")));
+        await first;
+        var unknown = Assert.Single(logger.PendingQsos);
+
+        logger.Callsign = "K2NEXT";
+        engine.PendingLog = new TaskCompletionSource<LogQsoResponse>();
+        var second = logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Equal(2, logger.PendingQsos.Count);
+        Assert.Same(unknown, logger.SelectedPendingQso);
+        Assert.True(logger.RetryPendingQsoCommand.CanExecute(null));
+        Assert.Contains("UNKNOWN", logger.PendingQsoText, StringComparison.Ordinal);
+        logger.SelectedPendingQso = logger.PendingQsos[1];
+        Assert.False(logger.RetryPendingQsoCommand.CanExecute(null));
+        Assert.Contains("Saving", logger.PendingQsoText, StringComparison.Ordinal);
+        engine.PendingLog.SetResult(new LogQsoResponse());
+        await second;
+        Assert.Same(unknown, logger.SelectedPendingQso);
+        Assert.True(logger.RetryPendingQsoCommand.CanExecute(null));
+    }
+
+    [Fact]
+    public async Task FailedIdentityCheckReleasesCallsignAndDoesNotSendQso()
+    {
+        var engine = new FakeEngineClient { PendingIdentity = new TaskCompletionSource<GetLogbookIdentityResponse>() };
+        var logger = new QsoLoggerViewModel(engine) { Callsign = "K1FIRST" };
+        var save = logger.LogQsoCommand.ExecuteAsync(null);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => logger.PendingOperations.SubmitAsync(
+            new QsoRecord { WorkedCallsign = " k1first " }));
+        engine.PendingIdentity.SetException(new Grpc.Core.RpcException(new Grpc.Core.Status(Grpc.Core.StatusCode.Unavailable, "test")));
+        await save;
+        Assert.Empty(engine.OnceRequests);
+        Assert.Equal("K1FIRST", logger.Callsign);
+        Assert.Contains("No QSO was sent", logger.LogStatusText, StringComparison.Ordinal);
+        engine.PendingIdentity = null;
+        await logger.LogQsoCommand.ExecuteAsync(null);
+        Assert.Single(engine.OnceRequests);
     }
 
     [Fact]
@@ -1356,6 +1452,7 @@ public sealed class QsoLoggerEnrichmentTests
     {
         public QsoRecord? LastLoggedQso { get; private set; }
         public TaskCompletionSource<LogQsoResponse>? PendingLog { get; set; }
+        public TaskCompletionSource<GetLogbookIdentityResponse>? PendingIdentity { get; set; }
         public string LogbookId { get; set; } = "test-logbook";
         public List<LogQsoOnceRequest> OnceRequests { get; } = [];
         public LogQsoOnceResponse? OnceResponseOverride { get; set; }
@@ -1378,7 +1475,7 @@ public sealed class QsoLoggerEnrichmentTests
         }
 
         public Task<GetLogbookIdentityResponse> GetLogbookIdentityAsync(CancellationToken ct = default) =>
-            Task.FromResult(new GetLogbookIdentityResponse { LogbookId = LogbookId });
+            PendingIdentity?.Task ?? Task.FromResult(new GetLogbookIdentityResponse { LogbookId = LogbookId });
 
         public async Task<LogQsoOnceResponse> LogQsoOnceAsync(LogQsoOnceRequest request, CancellationToken ct = default)
         {

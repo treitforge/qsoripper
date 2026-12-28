@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 
 struct MockLotwApi {
     report: LotwReport,
+    edit_on_fetch: Option<(Arc<MemoryStorage>, QsoRecord)>,
     upload_error: Option<&'static str>,
     fetch_error: Option<&'static str>,
     fetched_since: Mutex<Vec<Option<String>>>,
@@ -222,6 +223,7 @@ impl MockLotwApi {
     fn successful(report: LotwReport) -> Self {
         Self {
             report,
+            edit_on_fetch: None,
             upload_error: None,
             fetch_error: None,
             fetched_since: Mutex::new(Vec::new()),
@@ -232,6 +234,7 @@ impl MockLotwApi {
     fn failing(upload_error: Option<&'static str>, fetch_error: Option<&'static str>) -> Self {
         Self {
             report: LotwReport::default(),
+            edit_on_fetch: None,
             upload_error,
             fetch_error,
             fetched_since: Mutex::new(Vec::new()),
@@ -262,6 +265,9 @@ impl LotwApi for MockLotwApi {
             .push(since.map(str::to_string));
         if let Some(message) = self.fetch_error {
             return Err(LotwError::Network(message.to_string()));
+        }
+        if let Some((store, edit)) = &self.edit_on_fetch {
+            assert!(store.update_qso(edit).await.expect("edit during download"));
         }
         Ok(self.report.clone())
     }
@@ -360,6 +366,90 @@ async fn sync_uploads_and_confirms_without_replacing_notes() {
             .as_deref(),
         Some("2026-08-09 12:34:56")
     );
+}
+
+#[tokio::test]
+async fn confirmation_keeps_local_grid_and_flags_only_new_portable_grids() {
+    for (call, initial, marked, expected, expected_marker) in [
+        ("W1AW/8", None, false, "FN31", true),
+        ("W1AW/8", Some("EN80"), false, "EN80", false),
+        ("W1AW/8", Some("EN80"), true, "EN80", true),
+        ("W1AW", None, false, "FN31", false),
+        ("W1AW", Some("EM79"), false, "EM79", false),
+    ] {
+        let store = MemoryStorage::new();
+        let mut local = qso("local", 1_786_157_400);
+        local.worked_callsign = call.into();
+        local.worked_grid = initial.map(String::from);
+        local.worked_grid_unverified = marked;
+        local.worked_state = Some("OH".into());
+        local.worked_cq_zone = Some(4);
+        store.insert_qso(&local).await.expect("insert");
+        let mut confirmation = qso("report", 1_786_157_400);
+        confirmation.worked_callsign = call.into();
+        confirmation.worked_grid = Some("FN31".into());
+        confirmation.worked_state = Some("CT".into());
+        confirmation.worked_cq_zone = Some(5);
+        confirmation.worked_dxcc = Some(291);
+        let api = MockLotwApi::successful(LotwReport {
+            confirmations: vec![confirmation],
+            high_water: None,
+        });
+        let result = execute_sync(&api, &store, false, false, true)
+            .await
+            .expect("sync");
+        assert_eq!(result.confirmed_records, 1);
+        let saved = store.get_qso("local").await.expect("read").expect("QSO");
+        assert_eq!(saved.worked_grid.as_deref(), Some(expected));
+        assert_eq!(saved.worked_grid_unverified, expected_marker);
+        assert_eq!(saved.worked_state.as_deref(), Some("OH"));
+        assert_eq!(saved.worked_cq_zone, Some(4));
+        assert_eq!(saved.worked_dxcc, Some(291));
+    }
+}
+
+#[tokio::test]
+async fn repeated_confirmation_write_conflicts_do_not_report_success() {
+    let store = ContendedStore(MemoryStorage::new());
+    let local = qso("local", 1_786_157_400);
+    store.insert_qso(&local).await.expect("insert");
+    let api = MockLotwApi::successful(LotwReport {
+        confirmations: vec![local],
+        high_water: None,
+    });
+    let result = execute_sync(&api, &store, false, false, true)
+        .await
+        .expect("sync");
+    assert_eq!(result.confirmed_records, 0);
+    assert_eq!(result.unmatched_records, 0);
+    assert_eq!(result.conflict_records, 1);
+    let saved = store.get_qso("local").await.expect("read").expect("QSO");
+    assert_ne!(saved.lotw_received, Some(true));
+}
+
+#[tokio::test]
+async fn confirmation_cannot_attach_a_home_grid_after_a_portable_correction() {
+    let store = Arc::new(MemoryStorage::new());
+    let mut local = qso("local", 1_786_157_400);
+    store.insert_qso(&local).await.expect("insert");
+    let mut confirmation = local.clone();
+    confirmation.worked_grid = Some("FN31".into());
+    let mut api = MockLotwApi::successful(LotwReport {
+        confirmations: vec![confirmation],
+        high_water: None,
+    });
+    local.worked_callsign.push_str("/8");
+    api.edit_on_fetch = Some((store.clone(), local.clone()));
+
+    let result = execute_sync(&api, store.as_ref(), false, false, true)
+        .await
+        .expect("sync");
+    assert_eq!(result.confirmed_records, 0);
+    assert_eq!(result.unmatched_records, 1);
+    let saved = store.get_qso("local").await.expect("read").expect("QSO");
+    assert_eq!(saved.worked_callsign, local.worked_callsign);
+    assert!(saved.worked_grid.is_none());
+    assert_ne!(saved.lotw_received, Some(true));
 }
 
 #[tokio::test]

@@ -52,7 +52,11 @@ public sealed class LotwSyncEngineTests
         var locks = new QsoUploadLocks();
         var first = CreateQso("local-1", "KC7AVA", "N7XAK", ParseUtc("2026-08-08T02:50:00Z"));
         var second = CreateQso("local-2", "KC7AVA", "W1AW", ParseUtc("2026-08-08T02:51:00Z"));
-        while (ReferenceEquals(locks.Get(first.LocalId), locks.Get(second.LocalId)))
+        // Independent uploads need different process locks and different storage guards.
+        var logbook = await storage.Logbook.GetLogbookIdentityAsync();
+        var firstGuard = UploadGuardStripe.Get(logbook, CreateSyncProvider.Lotw, first.LocalId);
+        while (ReferenceEquals(locks.Get(first.LocalId), locks.Get(second.LocalId))
+            || UploadGuardStripe.Get(logbook, CreateSyncProvider.Lotw, second.LocalId) == firstGuard)
         {
             second.LocalId += "x";
         }
@@ -73,6 +77,25 @@ public sealed class LotwSyncEngineTests
             api.Release.TrySetResult();
             await bulk.WaitAsync(TimeSpan.FromSeconds(10));
         }
+    }
+
+    [Fact]
+    public async Task SingleUploadRequiresTheStorageGuardAndCanRetryAfterRelease()
+    {
+        var storage = new MemoryStorage();
+        var qso = CreateQso("local-1", "KC7AVA", "N7XAK", ParseUtc("2026-08-08T02:50:00Z"));
+        await storage.Logbook.InsertQsoAsync(qso);
+        var api = new FakeLotwApi(new LotwReport([], null));
+        var engine = new LotwSyncEngine(api, storage.Logbook);
+        using (var guard = await storage.Logbook.TryAcquireUploadGuardAsync(qso.LocalId, CreateSyncProvider.Lotw))
+        {
+            Assert.NotNull(guard);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleAsync(qso, CancellationToken.None));
+            Assert.Equal(0, api.UploadCount);
+            Assert.Empty(await storage.Logbook.ListUploadClaimsAsync());
+        }
+        await engine.UploadSingleAsync(qso, CancellationToken.None);
+        Assert.Equal(1, api.UploadCount);
     }
 
     [Theory]
@@ -187,6 +210,88 @@ public sealed class LotwSyncEngineTests
         Assert.Equal("2026-08-09 12:34:56", metadata.LotwLastQsl);
     }
 
+    [Theory]
+    [InlineData("W1AW/8", null, false, "FN31", true)]
+    [InlineData("W1AW/8", "EN80", false, "EN80", false)]
+    [InlineData("W1AW/8", "EN80", true, "EN80", true)]
+    [InlineData("W1AW", null, false, "FN31", false)]
+    [InlineData("W1AW", "EM79", false, "EM79", false)]
+    public async Task ConfirmationKeepsLocalGridAndFlagsOnlyNewPortableGrids(
+        string call, string? initial, bool marked, string expected, bool expectedMarker)
+    {
+        var storage = new MemoryStorage();
+        var time = ParseUtc("2026-08-08T02:50:00Z");
+        var local = CreateQso("local", "KC7AVA", call, time);
+        local.WorkedState = "OH";
+        local.WorkedCqZone = 4;
+        if (initial is not null)
+        {
+            local.WorkedGrid = initial;
+            local.WorkedGridUnverified = marked;
+        }
+        await storage.Logbook.InsertQsoAsync(local);
+        var confirmation = CreateQso("report", "KC7AVA", call, time);
+        confirmation.WorkedGrid = "FN31";
+        confirmation.WorkedState = "CT";
+        confirmation.WorkedCqZone = 5;
+        confirmation.WorkedDxcc = 291;
+        var engine = new LotwSyncEngine(new FakeLotwApi(new LotwReport([confirmation], null)), storage.Logbook);
+
+        var result = await engine.SyncAsync(fullSync: false, upload: false, download: true, CancellationToken.None);
+
+        Assert.Equal(1, result.ConfirmedRecords);
+        var saved = await storage.Logbook.GetQsoAsync("local");
+        Assert.NotNull(saved);
+        Assert.Equal(expected, saved.WorkedGrid);
+        Assert.Equal(expectedMarker, saved.WorkedGridUnverified);
+        Assert.Equal("OH", saved.WorkedState);
+        Assert.Equal(4u, saved.WorkedCqZone);
+        Assert.Equal(291u, saved.WorkedDxcc);
+    }
+
+    [Fact]
+    public async Task RepeatedConfirmationWriteConflictsDoNotReportSuccess()
+    {
+        var storage = new MemoryStorage();
+        var local = CreateQso("local", "KC7AVA", "W1AW/8", ParseUtc("2026-08-08T02:50:00Z"));
+        await storage.Logbook.InsertQsoAsync(local);
+        var proxy = DispatchProxy.Create<ILogbookStore, UploadConflictProxy>();
+        ((UploadConflictProxy)proxy).Inner = storage.Logbook;
+        var engine = new LotwSyncEngine(new FakeLotwApi(new LotwReport([local], null)), proxy);
+
+        var result = await engine.SyncAsync(fullSync: false, upload: false, download: true, CancellationToken.None);
+
+        Assert.Equal(0, result.ConfirmedRecords);
+        Assert.Equal(0, result.UnmatchedRecords);
+        Assert.Equal(1, result.ConflictRecords);
+        Assert.False((await storage.Logbook.GetQsoAsync("local"))!.LotwReceived);
+    }
+
+    [Fact]
+    public async Task ConfirmationCannotAttachAHomeGridAfterAPortableCorrection()
+    {
+        var storage = new MemoryStorage();
+        var time = ParseUtc("2026-08-08T02:50:00Z");
+        var local = CreateQso("local", "KC7AVA", "N7XAK", time);
+        await storage.Logbook.InsertQsoAsync(local);
+        var confirmation = CreateQso("report", "KC7AVA", "N7XAK", time);
+        confirmation.WorkedGrid = "FN31";
+        var edit = local.Clone();
+        edit.WorkedCallsign = "N7XAK/8";
+        var api = new FakeLotwApi(new LotwReport([confirmation], null), () => storage.Logbook.UpdateQsoAsync(edit));
+        var engine = new LotwSyncEngine(api, storage.Logbook);
+
+        var result = await engine.SyncAsync(fullSync: false, upload: false, download: true, CancellationToken.None);
+
+        Assert.Equal(0, result.ConfirmedRecords);
+        Assert.Equal(1, result.UnmatchedRecords);
+        var saved = await storage.Logbook.GetQsoAsync("local");
+        Assert.NotNull(saved);
+        Assert.Equal(edit.WorkedCallsign, saved.WorkedCallsign);
+        Assert.False(saved.HasWorkedGrid);
+        Assert.False(saved.LotwReceived);
+    }
+
     [Fact]
     public async Task SyncAsyncMarksAmbiguousMatchesAsConflict()
     {
@@ -275,7 +380,7 @@ public sealed class LotwSyncEngineTests
     private static DateTimeOffset ParseUtc(string value) =>
         DateTimeOffset.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
 
-    private sealed class FakeLotwApi(LotwReport report) : ILotwApi
+    private sealed class FakeLotwApi(LotwReport report, Func<ValueTask<bool>>? editOnFetch = null) : ILotwApi
     {
         public string? LastSince { get; private set; }
         public int UploadCount { get; private set; }
@@ -286,10 +391,14 @@ public sealed class LotwSyncEngineTests
             return Task.FromResult(qsos.Count);
         }
 
-        public Task<LotwReport> FetchConfirmationsAsync(string? since, CancellationToken cancellationToken)
+        public async Task<LotwReport> FetchConfirmationsAsync(string? since, CancellationToken cancellationToken)
         {
             LastSince = since;
-            return Task.FromResult(report);
+            if (editOnFetch is not null)
+            {
+                await editOnFetch();
+            }
+            return report;
         }
     }
 
@@ -324,6 +433,10 @@ public class UploadConflictProxy : DispatchProxy
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
     {
         ArgumentNullException.ThrowIfNull(targetMethod);
+        if (targetMethod.Name == nameof(ILogbookStore.UpdateQsoIfUnchangedAsync))
+        {
+            return ValueTask.FromResult(false);
+        }
         return targetMethod.Name == nameof(ILogbookStore.CompleteUploadClaimAsync)
             ? ValueTask.FromException(new InvalidOperationException("Simulated storage failure."))
             : targetMethod.Invoke(Inner, args);

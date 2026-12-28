@@ -42,21 +42,18 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     private double? _rigTxPowerWatts;
     private CallsignRecord? _lastLookupRecord;
     private ulong _draftGeneration;
-    private DraftSnapshot? _pendingLogDraft;
+    private ulong _radioInputRevision;
     private PendingQsoOperation? _rejectedLogDraft;
     private readonly Dictionary<PendingQsoOperation, (DraftSnapshot Draft, DateTimeOffset Start, DateTimeOffset End)> _pendingDrafts = [];
-    private readonly Dictionary<PendingQsoOperation, ulong> _pendingCardDrafts = [];
+    private readonly Dictionary<PendingQsoOperation, DraftSnapshot> _pendingCardDrafts = [];
 
+    // A poll can change every radio field while the operator is still on the same draft.
     internal readonly record struct DraftSnapshot(
-        string Callsign, int Band, int Mode, string Sent, string Received,
-        string Frequency, string Comment, string Notes, string Contest,
-        string Exchange, bool TimerRunning, DateTimeOffset StartTime,
-        ulong? ReceiveFrequency, Band ReceiveBand, double? Power, ulong Generation);
+        ulong Generation, ulong RadioInputRevision, string Comment, string Notes, string Contest,
+        string Exchange, bool TimerRunning, DateTimeOffset StartTime);
 
     internal DraftSnapshot CaptureDraft() => new(
-        Callsign, SelectedBandIndex, SelectedModeIndex, RstSent, RstRcvd,
-        FrequencyMhz, Comment, Notes, ContestId, ExchangeSent, _timerRunning,
-        _qsoStartTime, _rigFrequencyRxHz, _rigBandRx, _rigTxPowerWatts, _draftGeneration);
+        _draftGeneration, _radioInputRevision, Comment, Notes, ContestId, ExchangeSent, _timerRunning, _qsoStartTime);
 
     // ── Observable properties ────────────────────────────────────────────
 
@@ -122,9 +119,14 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     {
         _engine = engine;
         PendingOperations = pendingOperations ?? new PendingQsoOperations(engine);
-        PendingOperations.Resolved += (operation, _) =>
+        PendingOperations.Resolved += (operation, response) =>
         {
-            _pendingCardDrafts.Remove(operation);
+            // A retry can finish after the operator closes the card.
+            if (_pendingCardDrafts.Remove(operation, out var original)
+                && response.QsoState == LogQsoOnceQsoState.Active && original == CaptureDraft())
+            {
+                Clear();
+            }
             OnPropertyChanged(nameof(PendingQsoText));
             OnPropertyChanged(nameof(IsSelectedRejected));
         };
@@ -170,17 +172,31 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
 
     private void OnPendingOperationChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
     {
-        if (args.PropertyName == nameof(PendingQsoOperation.IsRejected))
+        if (sender == SelectedPendingQso && args.PropertyName is nameof(PendingQsoOperation.IsRejected) or nameof(PendingQsoOperation.IsSaving))
         {
             OnPropertyChanged(nameof(PendingQsoText));
             OnPropertyChanged(nameof(IsSelectedRejected));
+            RetryPendingQsoCommand.NotifyCanExecuteChanged();
         }
     }
-    internal bool HasPendingForCurrentDraft => _pendingDrafts.Values.Any(item => item.Draft.Generation == _draftGeneration)
-        || _pendingCardDrafts.ContainsValue(_draftGeneration);
+    internal string? GetCreateBlockReason(string callsign)
+    {
+        if (PendingOperations.IsSavingCallsign(callsign))
+        {
+            return "This QSO save is in progress.";
+        }
+        if (PendingOperations.HasPendingCallsign(callsign)
+            || _pendingDrafts.Values.Any(item => item.Draft.Generation == _draftGeneration)
+            || _pendingCardDrafts.Values.Any(draft => draft.Generation == _draftGeneration))
+        {
+            return "This QSO is pending. Retry its original save.";
+        }
+        return null;
+    }
+
     internal PendingQsoOperation? RejectedCurrentDraft => _rejectedLogDraft;
     internal void TrackCardPending(PendingQsoOperation operation, DraftSnapshot snapshot) =>
-        _pendingCardDrafts[operation] = snapshot.Generation;
+        _pendingCardDrafts[operation] = snapshot;
     public ObservableCollection<PendingQsoOperation> PendingQsos => PendingOperations.Pending;
 
     [ObservableProperty]
@@ -198,21 +214,30 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     {
         ConfirmDiscardRejected = false;
         OnPropertyChanged(nameof(IsSelectedRejected));
+        OnPropertyChanged(nameof(PendingQsoText));
+        RetryPendingQsoCommand.NotifyCanExecuteChanged();
     }
 
-    public string PendingQsoText => PendingOperations.LoadError
-        ? "A pending QSO file could not be read. Check the pending QSO directory."
-        : PendingOperations.Pending.Count == 0
-            ? string.Empty
-            : PendingOperations.Pending.Any(operation => !operation.IsRejected)
-                ? $"UNKNOWN: {PendingOperations.Pending.Count} QSO draft{(PendingOperations.Pending.Count == 1 ? string.Empty : "s")}."
-                : $"REJECTED: {PendingOperations.Pending.Count} QSO draft{(PendingOperations.Pending.Count == 1 ? string.Empty : "s")}.";
-
-    internal void ClearIfUnchanged(DraftSnapshot snapshot)
+    public string PendingQsoText
     {
-        if (snapshot == CaptureDraft())
+        get
         {
-            Clear();
+            if (PendingOperations.LoadError)
+            {
+                return "A pending QSO file could not be read. Check the pending QSO directory.";
+            }
+            if (PendingQsos.Count == 0)
+            {
+                return string.Empty;
+            }
+            var state = SelectedPendingQso switch
+            {
+                { IsRejected: true } => "REJECTED",
+                { IsSaving: true } => "Saving QSO...",
+                not null => "UNKNOWN",
+                _ => "Select a QSO",
+            };
+            return PendingQsos.Count == 1 ? state : $"{state} ({PendingQsos.Count} drafts)";
         }
     }
 
@@ -335,8 +360,21 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         _ = DebouncedLookupAsync(value.Trim(), _lookupCts.Token);
     }
 
+    private void TrackRadioInput()
+    {
+        if (!_applyingRigSnapshot)
+        {
+            _radioInputRevision++;
+        }
+    }
+
+    partial void OnFrequencyMhzChanged(string value) => TrackRadioInput();
+    partial void OnRstSentChanged(string value) => TrackRadioInput();
+    partial void OnRstRcvdChanged(string value) => TrackRadioInput();
+
     partial void OnSelectedBandIndexChanged(int value)
     {
+        TrackRadioInput();
         if (value < 0 || value >= OperatorOptions.Bands.Length)
             return;
 
@@ -351,6 +389,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
 
     partial void OnSelectedModeIndexChanged(int oldValue, int newValue)
     {
+        TrackRadioInput();
         if (newValue < 0 || newValue >= OperatorOptions.Modes.Length)
             return;
 
@@ -411,9 +450,9 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     [RelayCommand]
     private async Task LogQsoAsync()
     {
-        if (HasPendingForCurrentDraft || PendingOperations.HasPendingCallsign(Callsign))
+        if (GetCreateBlockReason(Callsign) is { } reason)
         {
-            LogStatusText = "This QSO is pending. Retry its original save.";
+            LogStatusText = reason;
             return;
         }
         var callsign = Callsign.Trim().ToUpperInvariant();
@@ -512,7 +551,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         EnrichFromLookup(qso, _lastLookupRecord);
         EnrichFromCwDecoder(qso, utcStart, utcEnd);
 
-        _pendingLogDraft = CaptureDraft();
+        var submittedDraft = CaptureDraft();
 
         LogStatusText = "Logging\u2026";
         IsLogEnabled = false;
@@ -523,7 +562,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             var (_, response) = await PendingOperations.SubmitAsync(qso, operation =>
             {
                 staged = operation;
-                _pendingDrafts[operation] = (_pendingLogDraft!.Value, utcStart, utcEnd);
+                _pendingDrafts[operation] = (submittedDraft, utcStart, utcEnd);
                 if (_rejectedLogDraft is { } rejected && string.Equals(rejected.Request.Qso.WorkedCallsign, qso.WorkedCallsign, StringComparison.OrdinalIgnoreCase))
                 {
                     PendingOperations.RetireRejectedAfterStaging(rejected);
@@ -553,7 +592,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             // (if attached) can finalize the episode against the actual QSO.
             var boundaryStart = utcStart;
             var boundaryEnd = utcEnd;
-            if (_pendingLogDraft == CaptureDraft())
+            if (submittedDraft == CaptureDraft())
             {
                 Clear();
                 FocusLogger();
@@ -577,19 +616,18 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
                 : "UNKNOWN: The save may have completed. Retry the pending QSO.";
             UpdateLogEnabled();
         }
-        finally
-        {
-            _pendingLogDraft = null;
-        }
     }
 
-    [RelayCommand]
+    private bool CanRetryPendingQso() => SelectedPendingQso is { IsRejected: false, IsSaving: false };
+
+    [RelayCommand(CanExecute = nameof(CanRetryPendingQso))]
     private async Task RetryPendingQsoAsync()
     {
-        if (SelectedPendingQso is not { } operation)
+        if (SelectedPendingQso is not { IsRejected: false, IsSaving: false } operation)
         {
             return;
         }
+        LogStatusText = $"Saving {operation.Request.Qso.WorkedCallsign}...";
         try
         {
             var response = await PendingOperations.RetryAsync(operation);
@@ -919,7 +957,6 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             return;
         }
 
-        var before = CaptureDraft();
         _applyingRigSnapshot = true;
         try
         {
@@ -940,35 +977,13 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             && snapshot.TxPowerWatts >= 0
                 ? snapshot.TxPowerWatts
                 : null;
-
-        TrackAutomaticRigChange(before);
     }
 
     internal void ClearRigSnapshotData()
     {
-        var before = CaptureDraft();
         _rigFrequencyRxHz = null;
         _rigBandRx = Band.Unspecified;
         _rigTxPowerWatts = null;
-        TrackAutomaticRigChange(before);
-    }
-
-    private void TrackAutomaticRigChange(DraftSnapshot before)
-    {
-        // A rig poll can also arrive after a timeout. Only advance the display
-        // snapshot for a matching draft. The stored request stays frozen.
-        if (_pendingLogDraft == before)
-        {
-            _pendingLogDraft = CaptureDraft();
-        }
-        foreach (var (operation, pending) in _pendingDrafts)
-        {
-            if (pending.Draft == before)
-            {
-                _pendingDrafts[operation] = (CaptureDraft(), pending.Start, pending.End);
-                break;
-            }
-        }
     }
 
     /// <summary>Request the view to focus the callsign entry field.</summary>

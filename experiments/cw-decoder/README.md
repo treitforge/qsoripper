@@ -570,7 +570,7 @@ The custom streaming decoder (`src\streaming.rs`) is a chain of stages, each add
          └─── watchdog drop ─────────────────┘
 ```
 
-Char-class events (`Char`, `Garbled`, `Word`, `WpmUpdate`):
+The decoder uses these rules for `Char`, `Garbled`, and `Word` events.
 
 | State      | Treatment of decoded chars |
 |------------|----------------------------|
@@ -862,31 +862,24 @@ WAV size is roughly 330 MB/hour (48 kHz mono, 16-bit) and is not rotated in
 round 1. Disable diagnostics or prune `%LOCALAPPDATA%\QsoRipper\diagnostics`
 manually between debug sessions.
 
-### WPM emission smoothing (#326)
+### Speed updates in the streaming decoder (#326)
 
-The first diagnostics capture found a failure in `current_wpm()`.
-During a sustained signal degradation, raw WPM decreased from 11.3 to 6.75 in approximately six seconds.
-The pitch lock continued to report a good condition.
-The pitch-quality watchdog operated approximately six seconds after the WPM decrease.
-Thus, the displayed speed decreased from approximately 13 WPM to 6 WPM during the QSO.
+The first diagnostic recording showed a decrease from 11.3 to 6.75 WPM in approximately six seconds.
+The decoder still had a pitch lock during this interval.
 
-`StreamingDecoder` now emits a smoothed value instead of the raw
-`current_wpm()` in `StreamEvent::WpmUpdate`:
+For `stream-live` and `decode-and-play`, the decoder sends `WpmUpdate` only in the `Locked` state.
+The keying intervals must also pass the rhythm check.
+A failed pitch check stops speed updates immediately.
+The watchdog can keep the pitch lock for two failed checks.
+The decoder resumes speed updates when the checks pass again.
 
-1. **Median over the last `WPM_SMOOTH_WINDOW` (=7) raw samples.** Rejects
-   single degenerate calibration windows where one mis-classified
-   character produces a wild dot-length estimate.
-2. **Rate cap of `WPM_MAX_REL_DELTA_PER_EMIT` (=3%) per emit.** Real
-   operators cannot change keying speed by more than this between adjacent
-   characters. A larger change shows that dit-cluster calibration follows
-   noise instead of the operator. Genuine WPM changes converge in
-   approximately three seconds. A calibration failure becomes slow enough
-   for the watchdog to drop the lock first.
+The decoder discards speed estimates from probation and failed checks.
+It calculates the median of up to seven accepted samples.
+Each update can change the indicated speed by a maximum of 3 percent.
+The final summary and harvest output still use the raw value from `current_wpm()`.
 
-The internal `current_wpm()` is unchanged.
-End-of-run summaries and harvest output continue to use it.
-In a replay of the captured session, displayed WPM stays above 9.5.
-Before the fix, it decreased to 6.75 in the same interval.
+The tests use the reported speed sequence and a simulated signal fade.
+They also check that clean keying at 8 WPM produces speed updates.
 
 ## Current labeled corpus
 

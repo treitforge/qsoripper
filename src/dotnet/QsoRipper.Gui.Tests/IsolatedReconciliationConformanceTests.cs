@@ -83,6 +83,7 @@ public sealed class IsolatedReconciliationConformanceTests
         Assert.Contains(all, item => item.LocalId == saved.LotwId && item.Revision == saved.LotwRevision && item.State == UnresolvedUploadState.Unknown);
 
         var portableQso = await Get(client, saved.PortableId);
+        AssertPortableReferences(portableQso);
         Assert.Equal("FN31", portableQso.WorkedGrid);
         Assert.Equal(Band._20M, portableQso.Band);
         Assert.Equal(7_100_123ul, portableQso.FrequencyHz);
@@ -96,7 +97,10 @@ public sealed class IsolatedReconciliationConformanceTests
         Assert.Equal(7_100_123ul, portableQso.FrequencyHz);
         portableQso.WorkedGrid = "CN87";
         await client.UpdateQsoAsync(new UpdateQsoRequest { Qso = portableQso });
-        Assert.False((await Get(client, saved.PortableId)).WorkedGridUnverified);
+        var corrected = await Get(client, saved.PortableId);
+        Assert.Equal("CN87", corrected.WorkedGrid);
+        Assert.False(corrected.WorkedGridUnverified);
+        AssertPortableReferences(corrected);
 
         var originalQrz = await Get(client, saved.QrzId);
         var changedQrz = originalQrz.Clone();
@@ -131,9 +135,18 @@ public sealed class IsolatedReconciliationConformanceTests
         Assert.True(resolvedLotw.LotwSent);
         Assert.Equal(LotwSyncStatus.Modified, resolvedLotw.LotwSyncStatus);
 
-        await Task.WhenAll(
-            Resolve(client, identity, saved.CombinedId, RemoteUploadProvider.Qrz, saved.CombinedQrzRevision, UploadReconciliationAction.AlreadyUploaded, "54321"),
-            Resolve(client, identity, saved.CombinedId, RemoteUploadProvider.Lotw, saved.CombinedLotwRevision, UploadReconciliationAction.AlreadyUploaded));
+        Task ResolveQrz() => Resolve(client, identity, saved.CombinedId, RemoteUploadProvider.Qrz, saved.CombinedQrzRevision, UploadReconciliationAction.AlreadyUploaded, "54321");
+        Task ResolveLotw() => Resolve(client, identity, saved.CombinedId, RemoteUploadProvider.Lotw, saved.CombinedLotwRevision, UploadReconciliationAction.AlreadyUploaded);
+        // The providers can share a SQLite guard. Only independent guards allow concurrent writes.
+        if (Stripe(identity, RemoteUploadProvider.Qrz, saved.CombinedId) == Stripe(identity, RemoteUploadProvider.Lotw, saved.CombinedId))
+        {
+            await ResolveQrz();
+            await ResolveLotw();
+        }
+        else
+        {
+            await Task.WhenAll(ResolveQrz(), ResolveLotw());
+        }
         var combined = await Get(client, saved.CombinedId);
         Assert.Equal("54321", combined.QrzLogid);
         Assert.Equal(SyncStatus.Synced, combined.SyncStatus);
@@ -318,16 +331,27 @@ public sealed class IsolatedReconciliationConformanceTests
         Assert.NotNull((await Get(client, id)).DeletedAt);
     }
 
+    private const string PortableProducerId = "CEA35B44-3DE6-4451-97FB-5EF23EF6489F";
+
+    private static void AssertPortableReferences(QsoRecord qso)
+    {
+        Assert.Equal(PortableProducerId, qso.ExtraFields["APP_POTACAT_UUID"]);
+        Assert.Equal("US-1234", qso.ExtraFields["POTA_REF"]);
+        Assert.Equal("W8O/NE-001", qso.ExtraFields["SOTA_REF"]);
+    }
+
     private static async Task<QsoRecord> ImportPortable(LogbookService.LogbookServiceClient client)
     {
         using var import = client.ImportAdif();
         // Preserve a legacy band mismatch during import, an engine switch, and an unrelated edit.
-        var adif = "<CALL:6>W1AW/8<GRIDSQUARE:4>FN31<QSO_DATE:8>20260415<TIME_ON:6>120000<BAND:3>20M<FREQ:8>7.100123<MODE:2>CW<EOR>";
+        // A reference alone cannot verify that the supplied grid belongs to the operation.
+        var adif = "<CALL:6>W1AW/8<GRIDSQUARE:4>FN31<QSO_DATE:8>20260415<TIME_ON:6>120000<BAND:3>20M<FREQ:8>7.100123<MODE:2>CW"
+            + $"<APP_POTACAT_UUID:36>{PortableProducerId}<POTA_REF:7>US-1234<SOTA_REF:10>W8O/NE-001<EOR>";
         await import.RequestStream.WriteAsync(new ImportAdifRequest { Chunk = new AdifChunk { Data = ByteString.CopyFromUtf8(adif) } });
         await import.RequestStream.CompleteAsync();
         var response = await import.ResponseAsync;
         Assert.Equal(1u, response.RecordsImported);
-        Assert.NotEmpty(response.Warnings);
+        Assert.Contains(response.Warnings, warning => warning.Contains("unverified grid", StringComparison.OrdinalIgnoreCase));
         using var list = client.ListQsos(new ListQsosRequest { CallsignFilter = "W1AW/8" });
         var matches = new List<QsoRecord>();
         await foreach (var item in list.ResponseStream.ReadAllAsync())
@@ -335,6 +359,7 @@ public sealed class IsolatedReconciliationConformanceTests
             matches.Add(item.Qso);
         }
         var qso = Assert.Single(matches);
+        AssertPortableReferences(qso);
         Assert.True(qso.WorkedGridUnverified);
         Assert.Equal(Band._20M, qso.Band);
         Assert.Equal(7_100_123ul, qso.FrequencyHz);

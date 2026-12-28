@@ -883,6 +883,16 @@ fn build_qso_update(req: &QsrLogQsoRequest, existing: QsoRecord) -> Result<QsoRe
     build_qso_update_with_frequency(req, existing, None)
 }
 
+fn original_mode(req: &QsrLogQsoRequest, detail: &QsrQsoDetail, original: i32) -> Option<Mode> {
+    // The ABI has seven bytes for the mode name. CONTESTI and DIGITALVOICE exceed that limit.
+    if buf_to_str(&req.mode) != buf_to_str(&detail.mode) {
+        return None;
+    }
+    Mode::try_from(original)
+        .ok()
+        .filter(|mode| *mode != Mode::Unspecified)
+}
+
 fn build_qso_update_inner(
     req: &QsrLogQsoRequest,
     existing: QsoRecord,
@@ -893,7 +903,8 @@ fn build_qso_update_inner(
     populate_qso_detail(&existing, &mut detail);
     let preserve_extra =
         force_preserve_extra || buf_to_str(&req.extra_fields) == buf_to_str(&detail.extra_fields);
-    let edited = parse_qso_record(req, preserve_extra, frequency_hz)?;
+    let unchanged_mode = original_mode(req, &detail, existing.mode);
+    let edited = parse_qso_record(req, preserve_extra, frequency_hz, unchanged_mode)?;
     let old_frequency = transmit_hz(&existing);
     let unchanged_frequency = match frequency_hz {
         Some(hz) => old_frequency == (hz != 0).then_some(hz),
@@ -924,7 +935,9 @@ fn build_qso_update_inner(
     preserve_unchanged!(worked_itu_zone, worked_itu_zone, worked_itu_zone);
     preserve_unchanged!(worked_continent, worked_continent, worked_continent);
     preserve_unchanged!(tx_power, tx_power, tx_power);
-    preserve_unchanged!(submode, submode, submode);
+    if buf_to_str(&req.submode) == buf_to_str(&detail.submode) {
+        merged.submode = existing.submode.filter(|_| merged.mode == existing.mode);
+    }
     preserve_unchanged!(contest_id, contest_id, contest_id);
     preserve_unchanged!(serial_sent, serial_sent, serial_sent);
     preserve_unchanged!(serial_rcvd, serial_rcvd, serial_received);
@@ -1065,7 +1078,7 @@ fn build_qso_record_inner(
     frequency_hz: Option<u64>,
     reports: Option<(&str, &str)>,
 ) -> Result<QsoRecord, String> {
-    let mut qso = parse_qso_record(req, skip_extra, frequency_hz)?;
+    let mut qso = parse_qso_record(req, skip_extra, frequency_hz, None)?;
     if let Some((sent, received)) = reports {
         qso.rst_sent = report_from_text(sent);
         qso.rst_received = report_from_text(received);
@@ -1078,6 +1091,7 @@ fn parse_qso_record(
     req: &QsrLogQsoRequest,
     skip_extra: bool,
     frequency_hz: Option<u64>,
+    unchanged_mode: Option<Mode>,
 ) -> Result<QsoRecord, String> {
     let callsign = buf_to_str(&req.callsign);
     let station_callsign = buf_to_str(&req.station_callsign);
@@ -1092,7 +1106,8 @@ fn parse_qso_record(
 
     let band = band_from_adif(&band_str.to_uppercase())
         .ok_or_else(|| format!("Unknown band: {band_str}"))?;
-    let mode = mode_from_adif(&mode_str.to_uppercase())
+    let mode = unchanged_mode
+        .or_else(|| mode_from_adif(mode_str))
         .ok_or_else(|| format!("Unknown mode: {mode_str}"))?;
 
     let timestamp = parse_datetime(datetime_str)?;
@@ -2076,7 +2091,7 @@ mod tests {
     };
     use crate::types::{str_to_buf, QsrLogQsoRequest, QsrRstReport};
     use qsoripper_core::proto::qsoripper::domain::{
-        Band, QslStatus, QsoCompletion, QsoRecord, StationSnapshot,
+        Band, Mode, QslStatus, QsoCompletion, QsoRecord, StationSnapshot,
     };
 
     fn disconnected_test_client() -> super::QsrClient {
@@ -2343,6 +2358,53 @@ mod tests {
             tone: 0,
         };
         req
+    }
+
+    #[test]
+    fn comment_edits_preserve_all_stored_bands_and_modes() {
+        let mut source = build_qso_record(&baseline_request()).unwrap();
+        for value in 1..=i32::from(Mode::Wspr) {
+            let mode = Mode::try_from(value).unwrap();
+            source.mode = mode.into();
+            source.submode = (mode == Mode::Mfsk).then(|| "FT4".into());
+            let mut detail = crate::types::QsrQsoDetail::default();
+            super::populate_qso_detail(&source, &mut detail);
+            let mut req = baseline_request();
+            req.mode = detail.mode;
+            req.submode = detail.submode;
+            str_to_buf("new comment", &mut req.comment);
+            let updated = build_qso_update(&req, source.clone()).unwrap();
+            assert_eq!(updated.mode, source.mode);
+            assert_eq!(updated.submode, source.submode);
+            assert_eq!(updated.comment.as_deref(), Some("new comment"));
+        }
+
+        source.mode = Mode::Ssb.into();
+        for value in 1..=i32::from(Band::Submm) {
+            source.band = Band::try_from(value).unwrap().into();
+            let mut detail = crate::types::QsrQsoDetail::default();
+            super::populate_qso_detail(&source, &mut detail);
+            let mut req = baseline_request();
+            req.band = detail.band;
+            str_to_buf("new comment", &mut req.comment);
+            let updated = build_qso_update(&req, source.clone()).unwrap();
+            assert_eq!(updated.band, source.band);
+        }
+    }
+
+    #[test]
+    fn changing_mode_clears_only_the_previous_submode() {
+        let mut existing = build_qso_record(&baseline_request()).unwrap();
+        existing.mode = Mode::Mfsk.into();
+        existing.submode = Some("FT4".into());
+        let mut req = baseline_request();
+        str_to_buf("FT4", &mut req.submode);
+        let updated = build_qso_update(&req, existing.clone()).unwrap();
+        assert_eq!(updated.mode, i32::from(Mode::Ssb));
+        assert_eq!(updated.submode, None);
+        str_to_buf("USB", &mut req.submode);
+        let updated = build_qso_update(&req, existing).unwrap();
+        assert_eq!(updated.submode.as_deref(), Some("USB"));
     }
 
     #[test]

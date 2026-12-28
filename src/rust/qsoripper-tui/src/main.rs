@@ -54,6 +54,85 @@ mod safe_create_tests {
     }
 
     #[tokio::test]
+    async fn completed_create_only_blocks_the_saved_callsign_in_a_changed_draft() {
+        use qsoripper_core::proto::qsoripper::services::{
+            LogQsoOnceDisposition, LogQsoOnceQsoState, LogQsoOnceResponse, LogQsoOnceSyncState,
+        };
+        for (retry, later_call, state) in [
+            (false, "K1FIRST", LogQsoOnceQsoState::Active),
+            (true, "K1FIRST", LogQsoOnceQsoState::Active),
+            (false, "K2NEXT", LogQsoOnceQsoState::Active),
+            (true, "K2NEXT", LogQsoOnceQsoState::Active),
+            (true, "K1FIRST", LogQsoOnceQsoState::Deleted),
+            (true, "K1FIRST", LogQsoOnceQsoState::Purged),
+            (true, "K2NEXT", LogQsoOnceQsoState::Purged),
+        ] {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let channel = grpc::create_channel("http://127.0.0.1:1").unwrap();
+            let temp = private_tempdir();
+            let mut app = App::new(String::new());
+            app.operation_dir = Some(temp.path().into());
+            app.form.callsign = "K1FIRST".into();
+            spawn_log_qso(&mut app, &tx, &channel);
+            let mut pending = app.pending_create.take().unwrap();
+            pending.request.expected_logbook_id = uuid::Uuid::new_v4().to_string();
+            let original = pending.request.clone();
+            safe_create::persist(temp.path(), &original).unwrap();
+            app.form.callsign = later_call.into();
+            app.form.comment = "Next contact".into();
+            app.draft_generation += 1;
+            if retry {
+                retain_unknown_create(&mut app, pending);
+                spawn_log_qso(&mut app, &tx, &channel);
+                assert!(app.pending_create.is_none());
+                retry_create(&mut app, &tx, &channel);
+                assert_eq!(app.pending_create.as_ref().unwrap().request, original);
+            } else {
+                app.pending_create = Some(pending);
+            }
+            handle_create_completed(
+                &mut app,
+                &LogQsoOnceResponse {
+                    local_id: uuid::Uuid::new_v4().to_string(),
+                    disposition: i32::from(if retry {
+                        LogQsoOnceDisposition::Replayed
+                    } else {
+                        LogQsoOnceDisposition::Inserted
+                    }),
+                    qso_state: i32::from(state),
+                    qrz_sync_state: i32::from(LogQsoOnceSyncState::NotRequested),
+                    lotw_sync_state: i32::from(LogQsoOnceSyncState::NotRequested),
+                    ..Default::default()
+                },
+                &tx,
+                &channel,
+            );
+            assert_eq!(app.form.callsign, later_call);
+            assert!(app.editing_local_id.is_none());
+            let status = &app.status_message.as_ref().unwrap().text;
+            assert!(status.contains("K1FIRST"));
+            if later_call == "K2NEXT" {
+                assert!(status.contains("F10"));
+            } else if state == LogQsoOnceQsoState::Active {
+                assert!(status.contains("F3"));
+            } else {
+                assert!(status.contains("Esc"));
+                assert!(!status.contains("F3"));
+            }
+            app.form.callsign = "k1first".into();
+            spawn_log_qso(&mut app, &tx, &channel);
+            assert!(app.pending_create.is_none());
+            app.form.callsign = "K2NEXT".into();
+            spawn_log_qso(&mut app, &tx, &channel);
+            let next = &app.pending_create.as_ref().unwrap().request;
+            assert_ne!(next.operation_id, original.operation_id);
+            let next_qso = next.qso.as_ref().unwrap();
+            assert_eq!(next_qso.worked_callsign, "K2NEXT");
+            assert_eq!(next_qso.comment.as_deref(), Some("Next contact"));
+        }
+    }
+
+    #[tokio::test]
     async fn normal_save_cannot_repeat_an_unknown_draft_even_after_restart() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let (lookup_tx, _lookup_rx) = watch::channel(None);
@@ -2897,8 +2976,8 @@ fn spawn_log_qso(
         app.set_error("A QSO save is already in progress");
         return;
     }
-    if app.editing_local_id.is_none() && app.resolved_draft_session == Some(app.draft_session) {
-        app.set_error("QSO saved. Esc starts a new draft; load the saved QSO to edit");
+    if app.is_saved_draft_call() {
+        app.set_error("QSO already logged. Change the callsign or clear the basic form with Esc");
         return;
     }
     if app.editing_local_id.is_none()
@@ -3307,10 +3386,18 @@ fn handle_create_completed(
         reset_saved_form(app);
     }
     if modified_saved_draft {
-        app.resolved_draft_session = Some(app.draft_session);
-        app.set_error(
-            "QSO saved. Draft changed; Esc starts a new QSO or load the saved QSO to edit",
-        );
+        if let Some(saved) = &pending.request.qso {
+            let call = saved.worked_callsign.trim();
+            app.saved_draft_call = Some((app.draft_session, call.to_owned()));
+            let action = if !app.is_saved_draft_call() {
+                "F10 logs a new QSO"
+            } else if state == Some(LogQsoOnceQsoState::Active) {
+                "Use F3 and Enter to edit the saved QSO"
+            } else {
+                "Esc clears the basic form"
+            };
+            app.set_status(format!("{call} {label}. {action}{suffix}"));
+        }
     }
     refresh_recent_qsos(app, event_tx, channel);
 }

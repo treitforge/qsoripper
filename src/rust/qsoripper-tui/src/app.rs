@@ -257,7 +257,8 @@ pub(crate) struct App {
     pub(crate) reconciliation_session: u64,
     pub(crate) unresolved_draft_generations: Vec<(String, u64, u64)>,
     pub(crate) draft_session: u64,
-    pub(crate) resolved_draft_session: Option<u64>,
+    /// A delayed save can finish after the operator starts typing the next callsign.
+    pub(crate) saved_draft_call: Option<(u64, String)>,
     pub(crate) create_notice: Option<String>,
     pub(crate) update_unknown: Option<String>,
     pub(crate) operation_dir: Option<std::path::PathBuf>,
@@ -341,7 +342,7 @@ impl App {
             reconciliation_session: 0,
             unresolved_draft_generations: Vec::new(),
             draft_session: 0,
-            resolved_draft_session: None,
+            saved_draft_call: None,
             create_notice: None,
             update_unknown: None,
             operation_dir: None,
@@ -438,6 +439,17 @@ impl App {
             return None;
         }
         Some(format_qso_duration(self.qso_started_at.elapsed()))
+    }
+
+    pub(crate) fn is_saved_draft_call(&self) -> bool {
+        self.editing_local_id.is_none()
+            && self
+                .saved_draft_call
+                .as_ref()
+                .is_some_and(|(session, call)| {
+                    *session == self.draft_session
+                        && call.eq_ignore_ascii_case(self.form.callsign.trim())
+                })
     }
 
     /// Set a success status message, replacing any current message.

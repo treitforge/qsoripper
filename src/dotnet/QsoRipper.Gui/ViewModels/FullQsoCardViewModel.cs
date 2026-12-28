@@ -75,11 +75,11 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private PendingQsoOperation? _rejectedCreate;
     private QsoRecord? _pendingDisplayedSubmission;
     private bool _createFinished;
+    private bool _disposed;
     internal QsoRecord? LastCommittedQso { get; private set; }
     private string _lastAutoWorkedOperatorCallsign = string.Empty;
     private CancellationTokenSource? _lookupCts;
-    private CallsignRecord? _lastLookupRecord;
-    private readonly HashSet<string> _lookupOwnedFields = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Previous, Action<string> Apply)> _lookupOwnedFields = new(StringComparer.Ordinal);
     private readonly HashSet<string> _lookupManualFields = new(StringComparer.Ordinal);
     private bool _applyingLookup;
     private bool _initialized;
@@ -131,7 +131,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     public string CardTitle => IsEditingExisting ? "QSO Card - Edit" : "QSO Card - New";
     public string CardSubtitle => IsEditingExisting
         ? "Editing the selected QSO. Ctrl+Enter saves, Esc closes."
-        : "Advanced entry for a new QSO. Ctrl+Enter / F10 logs, Esc closes.";
+        : "New QSO. Ctrl+Enter or Ctrl+S saves the contact. Esc closes the card.";
     public string SaveButtonText => IsEditingExisting ? "Save Changes" : "Log QSO";
     public string ModeBadgeText => IsEditingExisting ? "Edit Existing" : "New Contact";
     public string SectionHint { get; } = SectionHintText;
@@ -394,6 +394,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         if (_initialized && !_applyingLookup)
         {
             DisposeLookupCts();
+            PrepareForLookup(NormalizeToken(FirstNonBlank(value, WorkedCallsign), uppercase: true));
             IsLookingUp = false;
             LookupStatusText = string.Empty;
         }
@@ -537,21 +538,15 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return;
         }
 
-        if (!IsEditingExisting && _logger?.HasPendingForCurrentDraft == true)
+        if (!IsEditingExisting && _logger?.GetCreateBlockReason(WorkedCallsign) is { } reason)
         {
-            StatusText = "This draft has a pending QSO. Retry the original save in the logger.";
+            StatusText = reason;
             return;
         }
 
         if (!TryBuildQso(out var qso, out var error))
         {
             StatusText = error ?? "Unable to build QSO.";
-            return;
-        }
-
-        if (!IsEditingExisting && _logger?.PendingOperations.HasPendingCallsign(qso.WorkedCallsign) == true)
-        {
-            StatusText = "This callsign has a pending QSO. Retry the original save first.";
             return;
         }
 
@@ -669,7 +664,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private void WatchPendingCreate()
     {
-        if (_pendingCreate is not null && _logger is not null)
+        if (!_disposed && _pendingCreate is not null && _logger is not null)
         {
             _logger.PendingOperations.Resolved -= OnPendingCreateResolved;
             _logger.PendingOperations.Resolved += OnPendingCreateResolved;
@@ -679,11 +674,12 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     [RelayCommand]
     private async Task RetryPendingCreateAsync()
     {
-        if (_pendingCreate is not { } operation || _logger is null || IsSaving)
+        if (_pendingCreate is not { IsSaving: false } operation || _logger is null || IsSaving)
         {
             return;
         }
         IsSaving = true;
+        StatusText = "Logging QSO...";
         try
         {
             await _logger.PendingOperations.RetryAsync(operation);
@@ -723,12 +719,30 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             StatusText = "QSO validation failed. Correct the draft and save again.";
             return;
         }
+        var notice = PendingQsoOperations.SyncNotice(response);
+        var callsign = displayedSubmission.WorkedCallsign;
+        var logged = response.QsoState switch
+        {
+            LogQsoOnceQsoState.Deleted => $"{callsign} was logged and is now deleted.",
+            LogQsoOnceQsoState.Purged => $"{callsign} was logged and is now purged.",
+            _ => $"Logged {callsign}.",
+        };
+        if (_logger is not null && _loggerDraft.HasValue)
+        {
+            _logger.LogStatusText = logged + notice;
+        }
+
+        // A different callsign entered during creation must not inherit the saved contact's ID.
+        if (!operation.Matches(WorkedCallsign))
+        {
+            StatusText = $"{logged} Save this card to log a new QSO.{notice}";
+            Saved?.Invoke(this, EventArgs.Empty);
+            return;
+        }
         if (response.QsoState != LogQsoOnceQsoState.Active)
         {
             _createFinished = true;
-            StatusText = response.QsoState == LogQsoOnceQsoState.Deleted
-                ? "This QSO was logged and is now deleted."
-                : "This QSO was logged and is now purged.";
+            StatusText = logged;
             return;
         }
 
@@ -744,17 +758,12 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             OnPropertyChanged(nameof(CardSubtitle));
             OnPropertyChanged(nameof(SaveButtonText));
             OnPropertyChanged(nameof(ModeBadgeText));
-            StatusText = $"Logged {displayedSubmission.WorkedCallsign}. Your newer edits are still here.{PendingQsoOperations.SyncNotice(response)}";
+            StatusText = $"{logged} Your newer edits are still here.{notice}";
             Saved?.Invoke(this, EventArgs.Empty);
             return;
         }
 
-        StatusText = $"Logged {displayedSubmission.WorkedCallsign}.{PendingQsoOperations.SyncNotice(response)}";
-        if (_logger is not null && _loggerDraft is { } original)
-        {
-            _logger.ClearIfUnchanged(original);
-            _logger.LogStatusText = StatusText;
-        }
+        StatusText = logged + notice;
         _createFinished = true;
         Saved?.Invoke(this, EventArgs.Empty);
         CloseRequested?.Invoke(this, EventArgs.Empty);
@@ -786,23 +795,6 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             if (IsCurrentLookup(generation, ct))
             {
                 LookupStatusText = status;
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-        }
-        catch (RpcException)
-        {
-            if (IsCurrentLookup(generation, ct))
-            {
-                LookupStatusText = "Lookup error";
-            }
-        }
-        catch (InvalidOperationException)
-        {
-            if (IsCurrentLookup(generation, ct))
-            {
-                LookupStatusText = "Lookup error";
             }
         }
         finally
@@ -952,7 +944,6 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     {
         var replace = refreshExisting || (_sourceQso is not null
             && !string.Equals(lookupCallsign, _sourceQso.WorkedCallsign, StringComparison.OrdinalIgnoreCase));
-        _lastLookupRecord = record;
         _lookupCallsign = lookupCallsign;
         ApplyLookupField(nameof(WorkedOperatorCallsign), WorkedOperatorCallsign, FirstNonBlank(record.Callsign, record.CrossRef, WorkedCallsign), value => WorkedOperatorCallsign = value);
         if (!_lookupManualFields.Contains(nameof(WorkedOperatorCallsign)))
@@ -960,13 +951,11 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             _lastAutoWorkedOperatorCallsign = WorkedOperatorCallsign;
         }
         ApplyLookupField(nameof(WorkedOperatorName), WorkedOperatorName, BuildName(record), value => WorkedOperatorName = value, replace);
-        if (!WorkedCallsign.Contains('/', StringComparison.Ordinal))
+        // A home grid cannot confirm or replace the location of a portable operation.
+        if (!WorkedCallsign.Contains('/', StringComparison.Ordinal)
+            && !lookupCallsign.Contains('/', StringComparison.Ordinal))
         {
             ApplyLookupField(nameof(WorkedGrid), WorkedGrid, record.GridSquare, value => WorkedGrid = value, replace);
-        }
-        else if (replace)
-        {
-            ApplyLookupField(nameof(WorkedGrid), WorkedGrid, null, value => WorkedGrid = value, true);
         }
         ApplyLookupField(nameof(WorkedCountry), WorkedCountry, FirstNonBlank(record.DxccCountryName, record.Country), value => WorkedCountry = value, replace);
         ApplyLookupField(nameof(WorkedState), WorkedState, record.State, value => WorkedState = value, replace);
@@ -992,7 +981,8 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         try
         { set(candidate ?? string.Empty); }
         finally { _applyingLookup = false; }
-        _lookupOwnedFields.Add(field);
+        // A refresh can replace a saved value. Keep the value from before the first suggestion.
+        _lookupOwnedFields.TryAdd(field, (current, set));
     }
 
     private static string BuildLookupStatusText(string lookupCallsign, LookupResult result)
@@ -1039,30 +1029,10 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         PrepareForLookup(callsign);
         LookupStatusText = "Looking up...";
 
-        try
+        var status = await ExecuteLookupAsync(callsign, updateStatusText: false, generation, ct);
+        if (IsCurrentLookup(generation, ct))
         {
-            var status = await ExecuteLookupAsync(callsign, updateStatusText: false, generation, ct);
-            if (IsCurrentLookup(generation, ct))
-            {
-                LookupStatusText = status;
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-        }
-        catch (RpcException)
-        {
-            if (IsCurrentLookup(generation, ct))
-            {
-                LookupStatusText = "Lookup error";
-            }
-        }
-        catch (InvalidOperationException)
-        {
-            if (IsCurrentLookup(generation, ct))
-            {
-                LookupStatusText = "Lookup error";
-            }
+            LookupStatusText = status;
         }
     }
 
@@ -1071,13 +1041,20 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private async Task<string> ExecuteLookupAsync(string lookupCallsign, bool updateStatusText, long generation, CancellationToken ct)
     {
-        var response = await _engine.LookupCallsignAsync(lookupCallsign, ct);
+        LookupResult? result;
+        try
+        {
+            result = (await _engine.LookupCallsignAsync(lookupCallsign, ct)).Result;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or RpcException or InvalidOperationException)
+        {
+            result = null;
+        }
         if (!IsCurrentLookup(generation, ct))
         {
             return LookupStatusText;
         }
 
-        var result = response.Result;
         if (result is null || !LookupValidation.MatchesQuery(result, lookupCallsign))
         {
             ClearAppliedLookupFields();
@@ -1100,11 +1077,6 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private void PrepareForLookup(string lookupCallsign)
     {
-        if (_lastLookupRecord is null)
-        {
-            return;
-        }
-
         if (string.Equals(_lookupCallsign, lookupCallsign, StringComparison.OrdinalIgnoreCase))
         {
             return;
@@ -1115,39 +1087,26 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
 
     private void ClearAppliedLookupFields()
     {
-        if (_lastLookupRecord is null)
+        _applyingLookup = true;
+        try
         {
-            return;
+            foreach (var (previous, apply) in _lookupOwnedFields.Values)
+            {
+                apply(previous);
+            }
+        }
+        finally
+        {
+            _applyingLookup = false;
         }
 
-        ClearAutoField(nameof(WorkedOperatorName), value => WorkedOperatorName = value);
-        ClearAutoField(nameof(WorkedGrid), value => WorkedGrid = value);
-        ClearAutoField(nameof(WorkedCountry), value => WorkedCountry = value);
-        ClearAutoField(nameof(WorkedState), value => WorkedState = value);
-        ClearAutoField(nameof(WorkedCounty), value => WorkedCounty = value);
-        ClearAutoField(nameof(WorkedContinent), value => WorkedContinent = value);
-        ClearAutoField(nameof(WorkedIota), value => WorkedIota = value);
-        ClearAutoField(nameof(WorkedDxcc), value => WorkedDxcc = value);
-        ClearAutoField(nameof(WorkedCqZone), value => WorkedCqZone = value);
-        ClearAutoField(nameof(WorkedItuZone), value => WorkedItuZone = value);
-
-        _lastLookupRecord = null;
+        _lookupOwnedFields.Clear();
         _lookupCallsign = string.Empty;
-    }
-
-    private void ClearAutoField(string field, Action<string> clear)
-    {
-        if (_lookupOwnedFields.Remove(field))
-        {
-            _applyingLookup = true;
-            try
-            { clear(string.Empty); }
-            finally { _applyingLookup = false; }
-        }
     }
 
     public void Dispose()
     {
+        _disposed = true;
         if (_logger is not null)
         {
             _logger.PendingOperations.Resolved -= OnPendingCreateResolved;

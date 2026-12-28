@@ -86,7 +86,7 @@
                 Classes="accent"
                 IsEnabled="{Binding !IsSaving}"
                 Command="{Binding SaveCommand}"
-                ToolTip.Tip="Save and close (Ctrl+Enter / Ctrl+S)" />
+                ToolTip.Tip="Save QSO (Ctrl+Enter / Ctrl+S)" />
       </Grid>
 
       <TabControl x:Name="CardTabs"

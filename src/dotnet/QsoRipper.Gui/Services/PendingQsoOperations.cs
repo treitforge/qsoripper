@@ -16,7 +16,7 @@ internal sealed class PendingQsoOperations
         | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
     private readonly IEngineClient _engine;
     private readonly string? _directory;
-    private readonly HashSet<PendingQsoOperation> _inFlight = [];
+    private readonly HashSet<string> _preparing = new(StringComparer.OrdinalIgnoreCase);
 
     internal PendingQsoOperations(IEngineClient engine, string? directory = null)
     {
@@ -82,9 +82,11 @@ internal sealed class PendingQsoOperations
     internal bool LoadError { get; }
     internal event Action<PendingQsoOperation, LogQsoOnceResponse>? Resolved;
 
-    internal bool HasPendingCallsign(string? callsign) =>
-        !string.IsNullOrWhiteSpace(callsign)
-        && Pending.Any(operation => !operation.IsRejected && string.Equals(operation.Request.Qso.WorkedCallsign.Trim(), callsign.Trim(), StringComparison.OrdinalIgnoreCase));
+    internal bool IsSavingCallsign(string callsign) =>
+        _preparing.Contains(callsign.Trim()) || Pending.Any(operation => operation.IsSaving && operation.Matches(callsign));
+
+    internal bool HasPendingCallsign(string callsign) =>
+        Pending.Any(operation => !operation.IsRejected && operation.Matches(callsign));
 
     internal static string DefaultDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "QsoRipper", "pending-gui-qsos");
@@ -96,35 +98,58 @@ internal sealed class PendingQsoOperations
         {
             throw new InvalidDataException("A pending QSO file could not be read.");
         }
-        var identity = await _engine.GetLogbookIdentityAsync();
-        if (string.IsNullOrWhiteSpace(identity.LogbookId))
+        // The logger and the full card share this reservation before a durable request exists.
+        var callsign = qso.WorkedCallsign.Trim();
+        if (HasPendingCallsign(callsign) || !_preparing.Add(callsign))
         {
-            throw new InvalidDataException("The engine returned an empty logbook identity.");
+            throw new InvalidOperationException("This callsign already has a pending QSO.");
         }
-        var operation = new PendingQsoOperation(new LogQsoOnceRequest
+        PendingQsoOperation operation;
+        try
         {
-            OperationId = Guid.NewGuid().ToString("D"),
-            ExpectedLogbookId = identity.LogbookId,
-            Qso = qso.Clone(),
-        });
-        Save(operation);
-        Pending.Add(operation);
-        staged?.Invoke(operation);
-        return (operation, await RetryAsync(operation));
+            var draft = qso.Clone();
+            var identity = await _engine.GetLogbookIdentityAsync();
+            if (string.IsNullOrWhiteSpace(identity.LogbookId))
+            {
+                throw new InvalidDataException("The engine returned an empty logbook identity.");
+            }
+            operation = new PendingQsoOperation(new LogQsoOnceRequest
+            {
+                OperationId = Guid.NewGuid().ToString("D"),
+                ExpectedLogbookId = identity.LogbookId,
+                Qso = draft,
+            });
+            Save(operation);
+        }
+        finally
+        {
+            _preparing.Remove(callsign);
+        }
+        return (operation, await SendAsync(operation, isNew: true, staged));
     }
 
-    internal async Task<LogQsoOnceResponse> RetryAsync(PendingQsoOperation operation)
+    internal Task<LogQsoOnceResponse> RetryAsync(PendingQsoOperation operation) =>
+        SendAsync(operation, isNew: false);
+
+    private async Task<LogQsoOnceResponse> SendAsync(
+        PendingQsoOperation operation, bool isNew, Action<PendingQsoOperation>? staged = null)
     {
         if (operation.IsRejected)
         {
             throw new InvalidOperationException("This QSO was rejected. Restore or discard its draft.");
         }
-        if (!_inFlight.Add(operation))
+        if (operation.IsSaving)
         {
             throw new InvalidOperationException("This QSO save is already in progress.");
         }
+        operation.IsSaving = true;
         try
         {
+            if (isNew)
+            {
+                Pending.Add(operation);
+                staged?.Invoke(operation);
+            }
             var identity = await _engine.GetLogbookIdentityAsync();
             if (!string.Equals(identity.LogbookId, operation.Request.ExpectedLogbookId, StringComparison.Ordinal))
             {
@@ -159,7 +184,7 @@ internal sealed class PendingQsoOperations
             Resolved?.Invoke(operation, response);
             return response;
         }
-        finally { _inFlight.Remove(operation); }
+        finally { operation.IsSaving = false; }
     }
 
     private static bool ValidSyncState(bool requested, LogQsoOnceSyncState state) => requested
@@ -397,7 +422,16 @@ internal sealed class PendingQsoOperation(LogQsoOnceRequest request, bool isReje
 {
     private readonly LogQsoOnceRequest _request = request.Clone();
     private bool _isRejected = isRejected;
+    private bool _isSaving;
     internal LogQsoOnceRequest Request => _request.Clone();
+    internal bool Matches(string callsign) =>
+        string.Equals(_request.Qso.WorkedCallsign.Trim(), callsign.Trim(), StringComparison.OrdinalIgnoreCase);
+    internal bool IsSaving
+    {
+        get => _isSaving;
+        set => SetProperty(ref _isSaving, value);
+    }
+
     public bool IsRejected
     {
         get => _isRejected;

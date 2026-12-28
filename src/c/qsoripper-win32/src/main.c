@@ -500,6 +500,7 @@ typedef struct {
 
 static AppState g_state;
 static AppState g_submitted_form;
+static char g_submitted_operation_id[37];
 static AppState g_loaded_form;
 static int FormMatchesSubmitted(AppState *submitted);
 
@@ -668,6 +669,7 @@ static void ReleaseFfiClient(void);
 static char *FieldBuffer(enum Field f);
 static int   FieldMaxLen(enum Field f);
 static void  DrawField(HDC, int, int, int, const char *, int, int, int, int);
+static void  DrawTextField(HDC, enum Field, int, int, int, int, int, int);
 static void  DrawCycleField(HDC, int, int, int, const char *, int, int, int);
 static void  ApplyModeDefaults(void);
 static void  InsertChar(enum Field f, char c);
@@ -1077,6 +1079,7 @@ UINT qsr_test_ui_text_codepage(void)
 void qsr_test_reset_state(void)
 {
     InitState();
+    g_submitted_operation_id[0] = 0;
     ZeroMemory(&g_backend, sizeof(g_backend));
     g_restored_rejected_id[0] = 0;
 }
@@ -1293,6 +1296,11 @@ void qsr_test_select_next_value(enum Field field)
 {
     g_state.focused_field = field;
     OnKeyDown(NULL, VK_RIGHT, 0);
+}
+void qsr_test_delete_field(enum Field field)
+{
+    qsr_test_select_all_field(field);
+    OnKeyDown(NULL, VK_BACK, 0);
 }
 int qsr_test_ffi_reports_supported(void) { return FfiReportsSupported(); }
 void qsr_test_set_time_off(const char *value) { safe_strcpy(g_state.time_off, sizeof(g_state.time_off), value); }
@@ -1599,6 +1607,32 @@ static int CliEndTimestamp(char *buffer, size_t size)
     return snprintf(buffer, size, "%04u-%02u-%02uT%s:00Z", year, month, day, g_state.time_off) > 0;
 }
 
+static const char *FormBand(const AppState *form)
+{
+    return form->band_requires_selection ? form->unsupported_band : BANDS[form->band_idx];
+}
+
+static const char *FormMode(const AppState *form)
+{
+    if (form->mode_requires_selection) return form->unsupported_mode;
+    const char *mode = MODES[form->mode_idx];
+    if (strcmp(mode, "FT4") == 0) return "MFSK";
+    if (strcmp(mode, "PSK31") == 0) return "PSK";
+    return mode;
+}
+
+static const char *ModeLabel(const char *mode, const char *submode)
+{
+    if (_stricmp(mode, "MFSK") == 0 && _stricmp(submode, "FT4") == 0) return "FT4";
+    if (_stricmp(mode, "PSK") == 0 && _stricmp(submode, "PSK31") == 0) return "PSK31";
+    return mode;
+}
+
+static const char *DisplayMode(const AppState *form)
+{
+    return ModeLabel(FormMode(form), form->submode);
+}
+
 static int BuildCliSaveCommand(char *cmd, size_t size, int is_update)
 {
     safe_strcpy(cmd, size, is_update ? "update" : "log");
@@ -1610,16 +1644,16 @@ static int BuildCliSaveCommand(char *cmd, size_t size, int is_update)
     else safe_strcat(cmd, size, " --protected-stdin-v1");
     size_t base_length = strlen(cmd);
     if (!is_update) {
-        if (!AppendArg(cmd, size, "", BANDS[g_state.band_idx]) ||
-            !AppendArg(cmd, size, "", MODES[g_state.mode_idx])) return 0;
+        if (!AppendArg(cmd, size, "", FormBand(&g_state)) ||
+            !AppendArg(cmd, size, "", FormMode(&g_state))) return 0;
         safe_strcat(cmd, size, " --no-enrich");
     } else {
         if (strcmp(g_state.callsign, g_loaded_form.callsign) != 0 &&
             !AppendArg(cmd, size, "--call", g_state.callsign)) return 0;
-        if (g_state.band_idx != g_loaded_form.band_idx &&
-            !AppendArg(cmd, size, "--band", BANDS[g_state.band_idx])) return 0;
-        if (g_state.mode_idx != g_loaded_form.mode_idx &&
-            !AppendArg(cmd, size, "--mode", MODES[g_state.mode_idx])) return 0;
+        if (strcmp(FormBand(&g_state), FormBand(&g_loaded_form)) != 0 &&
+            !AppendArg(cmd, size, "--band", FormBand(&g_state))) return 0;
+        if (strcmp(FormMode(&g_state), FormMode(&g_loaded_form)) != 0 &&
+            !AppendArg(cmd, size, "--mode", FormMode(&g_state))) return 0;
     }
 
     if (!is_update || strcmp(g_state.date, g_loaded_form.date) != 0 ||
@@ -1653,6 +1687,8 @@ static int BuildCliSaveCommand(char *cmd, size_t size, int is_update)
         const char *value = FieldBufferForState(&g_state, field);
         const char *original = FieldBufferForState(&g_loaded_form, field);
         if (!value || !original || (is_update ? strcmp(value, original) == 0 : !value[0])) continue;
+        if (field == FIELD_SUBMODE && is_update && !value[0] &&
+            strcmp(FormMode(&g_state), FormMode(&g_loaded_form)) != 0) continue;
         const char *option = CliFieldOption(field, is_update);
         if (!option) { SetStatus("This backend cannot save that field", 1); return 0; }
         if ((field == FIELD_RST_SENT || field == FIELD_RST_RCVD) && !CliReportSupported(value)) {
@@ -1791,6 +1827,46 @@ static void DrawChip(HDC hdc, int x, int y, COLORREF bg, COLORREF fg,
 
 /* ── Draw a text field (owner-drawn edit box) ──────────────────────────── */
 
+static int NeedsFullEditor(enum Field field)
+{
+    if (!g_state.editing_local_id[0] ||
+        (field != FIELD_COMMENT && field != FIELD_NOTES && field != FIELD_CW_TRANSCRIPT))
+        return 0;
+    const char *original = FieldBufferForState(&g_loaded_form, field);
+    return original && (strlen(original) >= (size_t)FieldMaxLen(field) || strpbrk(original, "\r\n") != NULL);
+}
+
+static void DrawFieldValue(HDC hdc, RECT area, const char *value, COLORREF fg,
+                           int cursor, int editable, int selected)
+{
+    WCHAR text[1024];
+    int length = value ? (int)strlen(value) : 0;
+    int count = length ? UiTextToWide(value, length, text, ARRAYSIZE(text)) : 0;
+    for (int i = 0; i < count; i++)
+        if (text[i] == L'\r' || text[i] == L'\n' || text[i] == L'\t') text[i] = L' ';
+
+    SetTextColor(hdc, selected ? CLR_HILITE_FG : fg);
+    SetBkMode(hdc, TRANSPARENT);
+    if (cursor < 0) {
+        if (selected) {
+            SetBkColor(hdc, CLR_HIGHLIGHT);
+            SetBkMode(hdc, OPAQUE);
+        }
+        if (count) DrawTextW(hdc, text, count, &area, DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SetBkMode(hdc, TRANSPARENT);
+        return;
+    }
+
+    /* The form tracks byte offsets. Measure the displayed prefix for a UTF-8 value. */
+    int chars = cursor >= length ? count : UiTextToWide(value, cursor, NULL, 0);
+    SIZE extent = {0};
+    if (chars > 0 && chars <= count) GetTextExtentPoint32W(hdc, text, chars, &extent);
+    int width = area.right - area.left - (editable ? 2 : 0);
+    int offset = extent.cx > width ? extent.cx - width : 0;
+    if (count) ExtTextOutW(hdc, area.left - offset, area.top, ETO_CLIPPED, &area, text, (UINT)count, NULL);
+    if (editable) FillRect_Color(hdc, area.left + extent.cx - offset, area.top, 2, area.bottom - area.top, CLR_TEXT);
+}
+
 static void DrawField(HDC hdc, int x, int y, int width_chars,
                       const char *value, int cursor, int focused,
                       int cw, int ch)
@@ -1819,26 +1895,9 @@ static void DrawField(HDC hdc, int x, int y, int width_chars,
         DeleteObject(dark); DeleteObject(light);
     }
 
-    /* Text and cursor */
-    if (focused && g_state.field_all_selected && value && value[0]) {
-        int text_w = (int)strlen(value) * cw;
-        FillRect_Color(hdc, x + 3, y + 2, text_w, ch, CLR_HIGHLIGHT);
-        DrawText_A_BG(hdc, x + 3, y + 2, CLR_HILITE_FG, CLR_HIGHLIGHT, value);
-    } else {
-        if (value)
-            DrawText_A_BG(hdc, x + 3, y + 2, fg, bg, value);
-
-        /* Cursor */
-        if (focused) {
-            int cx = x + 3 + cursor * cw;
-            HPEN pen = CreatePen(PS_SOLID, 2, CLR_TEXT);
-            HPEN old = (HPEN)SelectObject(hdc, pen);
-            MoveToEx(hdc, cx, y + 2, NULL);
-            LineTo(hdc, cx, y + 2 + ch);
-            SelectObject(hdc, old);
-            DeleteObject(pen);
-        }
-    }
+    int selected = focused && g_state.field_all_selected && value && value[0];
+    RECT area = { x + 3, y + 2, x + box_w - 3, y + box_h - 2 };
+    DrawFieldValue(hdc, area, value, fg, focused && !selected ? cursor : -1, 1, selected);
 }
 
 /* Draw a cycle selector (Band/Mode) with ◀ ▶ indicators */
@@ -1868,13 +1927,13 @@ static void DrawCycleField(HDC hdc, int x, int y, int width_chars,
 
     COLORREF fg = focused ? CLR_HIGHLIGHT : CLR_DARKGRAY;
 
-    /* Arrow indicators */
-    if (focused) {
+    RECT area = { x + 3, y + 2, x + box_w - 3, y + box_h - 2 };
+    if (focused && (int)strlen(value) + 4 <= width_chars) {
         char buf[64];
         snprintf(buf, sizeof(buf), "< %s >", value);
-        DrawText_A_BG(hdc, x + 3, y + 2, fg, bg, buf);
+        DrawFieldValue(hdc, area, buf, fg, -1, 0, 0);
     } else {
-        DrawText_A_BG(hdc, x + 3, y + 2, fg, bg, value);
+        DrawFieldValue(hdc, area, value, fg, -1, 0, 0);
     }
 }
 
@@ -1899,6 +1958,7 @@ static void SetFocusField(enum Field f)
     g_state.focused_field = f;
     g_state.field_all_selected = (f != FIELD_BAND && f != FIELD_MODE);
     if (FieldIsEngineManaged(f)) SetStatus("Read-only: managed by the engine", 0);
+    else if (NeedsFullEditor(f)) SetStatus("Read-only preview. Use the GUI to edit long or multiline text.", 0);
     else if (f == FIELD_EXTRA_FIELDS) SetStatus("Press Enter to edit extra fields", 0);
 }
 
@@ -2015,7 +2075,6 @@ static void ClearForm(void)
     g_state.worked_itu_zone[0] = 0;
     g_state.worked_continent[0] = 0;
     g_state.tx_power[0] = 0;
-    g_state.submode[0] = 0;
     g_state.contest_id[0] = 0;
     g_state.serial_sent[0] = 0;
     g_state.serial_rcvd[0] = 0;
@@ -2042,6 +2101,9 @@ static void ClearFormAfterSave(void)
 static void ApplyModeDefaults(void)
 {
     const char *mode = MODES[g_state.mode_idx];
+    const char *submode = strcmp(mode, "FT4") == 0 || strcmp(mode, "PSK31") == 0 ? mode : "";
+    safe_strcpy(g_state.submode, sizeof(g_state.submode), submode);
+    g_state.cursor_pos[FIELD_SUBMODE] = (int)strlen(submode);
     const char *rst = (_stricmp(mode, "CW") == 0 || _stricmp(mode, "RTTY") == 0)
                       ? "599" : "59";
     if (!g_state.rst_sent_manual) {
@@ -2069,8 +2131,8 @@ static void fill_log_request(QsrLogQsoRequest *req)
     memset(req, 0, sizeof(*req));
     safe_strcpy((char *)req->callsign, sizeof(req->callsign), g_state.callsign);
     safe_strcpy((char *)req->station_callsign, sizeof(req->station_callsign), g_state.station_callsign);
-    safe_strcpy((char *)req->band, sizeof(req->band), BANDS[g_state.band_idx]);
-    safe_strcpy((char *)req->mode, sizeof(req->mode), MODES[g_state.mode_idx]);
+    safe_strcpy((char *)req->band, sizeof(req->band), FormBand(&g_state));
+    safe_strcpy((char *)req->mode, sizeof(req->mode), FormMode(&g_state));
 
     char dt[64];
     snprintf(dt, sizeof(dt), "%s %s", g_state.date, g_state.time_str);
@@ -2220,8 +2282,8 @@ typedef struct {
 static int FormMatchesSnapshot(AppState *submitted, unsigned long long extra_revision)
 {
     if (g_extra_revision != extra_revision ||
-        g_state.band_idx != submitted->band_idx ||
-        g_state.mode_idx != submitted->mode_idx ||
+        strcmp(FormBand(&g_state), FormBand(submitted)) != 0 ||
+        strcmp(FormMode(&g_state), FormMode(submitted)) != 0 ||
         g_state.qso_timer_active != submitted->qso_timer_active ||
         g_state.qso_started_at != submitted->qso_started_at ||
         g_state.rst_sent_revision != submitted->rst_sent_revision ||
@@ -2242,6 +2304,18 @@ static int FormMatchesSnapshot(AppState *submitted, unsigned long long extra_rev
 static int FormMatchesSubmitted(AppState *submitted)
 {
     return FormMatchesSnapshot(submitted, g_submitted_extra_revision);
+}
+
+static void CaptureSubmittedForm(void)
+{
+    g_submitted_form = g_state;
+    g_submitted_extra_revision = g_extra_revision;
+    g_submitted_operation_id[0] = 0;
+}
+
+static int TrackingSubmittedForm(void)
+{
+    return (g_state.log_in_progress || g_submitted_operation_id[0]) && FormMatchesSubmitted(&g_submitted_form);
 }
 
 /* The FFI supplies the lengths again on the copy pass. Check both passes. */
@@ -2489,7 +2563,9 @@ static void ApplyLogQsoResult(LogQsoResultMsg *res)
         } else if (res->rejected) {
             SetStatus("QSO rejected. Review pending QSOs to restore or discard the draft", 1);
         } else if (res->unknown) {
-            SetStatus(res->error_text[0] ? res->error_text :
+            if (!res->is_update && !res->is_recovery && IsOperationId(res->pending_id))
+                safe_strcpy(g_submitted_operation_id, sizeof(g_submitted_operation_id), res->pending_id);
+            SetStatus(res->is_update ? "Update result unknown. Check the saved QSO before trying again." :
                       "Save result unknown. Use File > Pending QSOs to retry", 1);
         } else if (res->error_text[0]) {
             SetStatus(res->error_text, 1);
@@ -2501,12 +2577,28 @@ static void ApplyLogQsoResult(LogQsoResultMsg *res)
     } else {
         SetStatus("Failed to log QSO", 1);
     }
-    if (res && !res->is_recovery && res->success && FormMatchesSubmitted(&g_submitted_form))
+    if (!res) return;
+    /* A recovered request can belong to another draft or a previous session. */
+    int same_request = g_submitted_operation_id[0] && !strcmp(res->pending_id, g_submitted_operation_id);
+    if (res->success && (!res->is_recovery || (same_request && res->qso_state == 1)) &&
+        FormMatchesSubmitted(&g_submitted_form))
         ClearFormAfterSave();
+    if (same_request && (res->success || res->rejected)) g_submitted_operation_id[0] = 0;
 }
 
 #ifdef QSORIPPER_WIN32_TESTING
-void qsr_test_capture_submitted_form(void) { g_submitted_form = g_state; g_submitted_extra_revision = g_extra_revision; g_state.log_in_progress = 1; }
+void qsr_test_capture_submitted_form(void) { CaptureSubmittedForm(); g_state.log_in_progress = 1; }
+void qsr_test_pending_result(const char *id, int recovery, int success)
+{
+    LogQsoResultMsg result = {0};
+    result.is_recovery = recovery;
+    result.success = success;
+    result.unknown = !success;
+    result.qso_state = success ? 1 : 0;
+    safe_strcpy(result.pending_id, sizeof(result.pending_id), id);
+    g_state.log_in_progress = 0;
+    ApplyLogQsoResult(&result);
+}
 const char *qsr_test_get_callsign(void) { return g_state.callsign; }
 void qsr_test_complete_log(int success)
 {
@@ -3287,7 +3379,10 @@ static void LogQso(void)
         return;
     }
 
-    if (g_state.band_requires_selection || g_state.mode_requires_selection) {
+    int is_update = g_state.editing_local_id[0] != 0;
+    /* A protected edit has the complete source record, even for values outside the selectors. */
+    if ((g_state.band_requires_selection || g_state.mode_requires_selection) &&
+        (!is_update || (!g_edit_session && !g_cli_base_qso) || !FormBand(&g_state)[0] || !FormMode(&g_state)[0])) {
         SetStatus("unsupported band or mode: select a supported value", 1);
         return;
     }
@@ -3314,7 +3409,10 @@ static void LogQso(void)
         return;
     }
 
-    int is_update = g_state.editing_local_id[0] != 0;
+    if (g_state.log_in_progress) {
+        SetStatus("Log/update already in progress", 1);
+        return;
+    }
     int reports_available = is_update ? (g_backend.pf_edit_save_structured != NULL || g_backend.pf_update_qso_hz_reports != NULL)
                                       : (g_backend.pf_log_qso_structured != NULL || g_backend.pf_log_qso_hz_reports != NULL);
     if (g_backend.mode == BACKEND_FFI && !is_update && g_extra_modified && !g_backend.pf_log_qso_structured) {
@@ -3352,10 +3450,6 @@ static void LogQso(void)
     }
 
     if (g_backend.mode == BACKEND_FFI) {
-        if (g_state.log_in_progress) {
-            SetStatus("Log/update already in progress", 1);
-            return;
-        }
         if (!is_update && (!g_backend.pf_log_qso_once_structured || !g_backend.pf_pending_create_count ||
                            !g_backend.pf_pending_create_details || !g_backend.pf_pending_create_open ||
                            !g_backend.pf_retry_pending_create || !g_backend.pf_ack_pending_create)) {
@@ -3393,8 +3487,7 @@ static void LogQso(void)
         safe_strcpy(arg->rst_sent, sizeof(arg->rst_sent), g_state.rst_sent);
         safe_strcpy(arg->rst_rcvd, sizeof(arg->rst_rcvd), g_state.rst_rcvd);
         arg->report_changes = ReportChanges();
-        g_submitted_form = g_state;
-        g_submitted_extra_revision = g_extra_revision;
+        CaptureSubmittedForm();
         arg->replace_extra = g_extra_modified ? 1u : 0u;
         if (!extra_map_clone(&arg->extra_fields, &g_extra_map)) {
             free(arg);
@@ -3464,6 +3557,7 @@ static void LogQso(void)
             SetStatus("Could not prepare extra fields", 1);
             return;
         }
+        if (!is_update) CaptureSubmittedForm();
         char *out = RunQrCommandWithInputExit(cmd, frame, frame_len, &exit_code, NULL);
         free(frame);
         if (is_update && exit_code == 2 && out)
@@ -3480,6 +3574,8 @@ static void LogQso(void)
             ? json_get_string(out, "operationId") : NULL;
         const char *new_id = saved ? saved_id : rejected ? rejected_id : unknown_id;
         if (new_id) AckReplacedRejected(g_state.hwnd, replaced_id, new_id);
+        if (unknown_id && IsOperationId(unknown_id))
+            safe_strcpy(g_submitted_operation_id, sizeof(g_submitted_operation_id), unknown_id);
         free(unknown_id);
         if (out && exit_code == 0 && (is_update || saved)) {
             if (is_update)
@@ -3852,7 +3948,7 @@ static void ApplyLookupResult(LookupResultMsg *res)
         free(res);
         return;
     }
-    int submitted_unchanged = g_state.log_in_progress && FormMatchesSubmitted(&g_submitted_form);
+    int submitted_unchanged = TrackingSubmittedForm();
     if (_stricmp(res->callsign, g_state.callsign) == 0) {
         if (res->has_data) {
             safe_strcpy(g_state.lookup_name, sizeof(g_state.lookup_name), res->name);
@@ -4061,7 +4157,7 @@ static unsigned __stdcall RigPollThread(void *param)
 static void ApplyRigPollResult(const RigPollResult *res)
 {
     if (!res) return;
-    int submitted_unchanged = g_state.log_in_progress && FormMatchesSubmitted(&g_submitted_form);
+    int submitted_unchanged = TrackingSubmittedForm();
     if (g_state.rig_enabled) {
         g_state.rig_connected = res->connected;
         if (res->connected) {
@@ -4239,9 +4335,9 @@ static void ApplyLoadedQsoDetail(const char *local_id, const QsrQsoDetail *detai
 
     /* Match mode to index */
     {
-        const char *m = (const char *)detail->mode;
+        const char *m = ModeLabel((const char *)detail->mode, (const char *)detail->submode);
         g_state.mode_requires_selection = 1;
-        safe_strcpy(g_state.unsupported_mode, sizeof(g_state.unsupported_mode), m);
+        safe_strcpy(g_state.unsupported_mode, sizeof(g_state.unsupported_mode), (const char *)detail->mode);
         for (int i = 0; i < NUM_MODES; i++) {
             if (_stricmp(MODES[i], m) == 0) { g_state.mode_idx = i; g_state.mode_requires_selection = 0; break; }
         }
@@ -4640,14 +4736,14 @@ static int PaintLogForm(HDC hdc, int y_start, int w)
         DrawLabelWithHotkey(hdc, bx, y + 3, CLR_LABEL, "Band", FieldHotkey(FIELD_BAND), cw, ch);
         int bfw = 8 * cw + 6;
         DrawCycleField(hdc, bx + 5 * cw, y, 8,
-                       g_state.band_requires_selection ? g_state.unsupported_band : BANDS[g_state.band_idx],
+                       FormBand(&g_state),
                        focused_form && g_state.focused_field == FIELD_BAND, cw, ch);
         SetRect(&g_state.field_rects[FIELD_BAND], bx + 5 * cw, y, bx + 5 * cw + bfw, y + fh);
 
         int mx = bx + 5 * cw + 8 * cw + 16;
         DrawLabelWithHotkey(hdc, mx, y + 3, CLR_LABEL, "Mode", FieldHotkey(FIELD_MODE), cw, ch);
         DrawCycleField(hdc, mx + 5 * cw, y, 8,
-                       g_state.mode_requires_selection ? g_state.unsupported_mode : MODES[g_state.mode_idx],
+                       DisplayMode(&g_state),
                        focused_form && g_state.focused_field == FIELD_MODE, cw, ch);
         SetRect(&g_state.field_rects[FIELD_MODE], mx + 5 * cw, y, mx + 5 * cw + bfw, y + fh);
     }
@@ -4674,9 +4770,8 @@ static int PaintLogForm(HDC hdc, int y_start, int w)
         if (field_chars > 60) field_chars = 60;
         if (field_chars < 10) field_chars = 10;
         DrawLabelWithHotkey(hdc, pad, y + 3, CLR_LABEL, "Comment", FieldHotkey(FIELD_COMMENT), cw, ch);
-        DrawField(hdc, pad + label_w, y, field_chars,
-                  g_state.comment, g_state.cursor_pos[FIELD_COMMENT],
-                  focused_form && g_state.focused_field == FIELD_COMMENT, cw, ch);
+        DrawTextField(hdc, FIELD_COMMENT, pad + label_w, y, field_chars,
+                      focused_form && g_state.focused_field == FIELD_COMMENT, cw, ch);
     }
     y += row_h;
 
@@ -4686,9 +4781,8 @@ static int PaintLogForm(HDC hdc, int y_start, int w)
         if (field_chars > 60) field_chars = 60;
         if (field_chars < 10) field_chars = 10;
         DrawLabelWithHotkey(hdc, pad, y + 3, CLR_LABEL, "Notes", FieldHotkey(FIELD_NOTES), cw, ch);
-        DrawField(hdc, pad + label_w, y, field_chars,
-                  g_state.notes, g_state.cursor_pos[FIELD_NOTES],
-                  focused_form && g_state.focused_field == FIELD_NOTES, cw, ch);
+        DrawTextField(hdc, FIELD_NOTES, pad + label_w, y, field_chars,
+                      focused_form && g_state.focused_field == FIELD_NOTES, cw, ch);
     }
     y += row_h;
 
@@ -5008,35 +5102,22 @@ static void DrawCardPanel(HDC hdc, int x, int y, int w, int h,
         DrawText_A(hdc, x + cw, y + ch + 6, CLR_GRAY, subtitle);
 }
 
-static void DrawStoredValue(HDC hdc, enum Field field, int x, int y, int w, int h, int focused)
+static void DrawTextField(HDC hdc, enum Field field, int x, int y, int width_chars,
+                          int focused, int cw, int ch)
 {
-    FillRect_Color(hdc, x, y, w, h, CLR_BG);
-    DrawBox(hdc, x, y, w, h, focused ? CLR_HIGHLIGHT : CLR_FORM_BORDER);
     const char *value = FieldBuffer(field);
-    if (!value || !value[0]) return;
-
-    RECT area = { x + 3, y + 2, x + w - 3, y + h - 2 };
-    WCHAR text[1024];
-    int len = (int)strlen(value);
-    int count = UiTextToWide(value, len, text, ARRAYSIZE(text));
-    if (!count) return;
-    SetTextColor(hdc, CLR_TEXT);
-    SetBkMode(hdc, TRANSPARENT);
-    if (!focused || g_state.field_all_selected) {
-        DrawTextW(hdc, text, count, &area, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (!FieldIsEngineManaged(field) && !NeedsFullEditor(field)) {
+        DrawField(hdc, x, y, width_chars, value, g_state.cursor_pos[field], focused, cw, ch);
         return;
     }
 
-    /* Arrow keys can reveal a long value without an insertion cursor. */
-    int offset = 0;
-    int pos = g_state.cursor_pos[field];
-    if (pos > 0) {
-        int chars = pos >= len ? count : UiTextToWide(value, pos, NULL, 0);
-        SIZE extent;
-        if (GetTextExtentPoint32W(hdc, text, chars, &extent) && extent.cx > w - 6)
-            offset = extent.cx - (w - 6);
-    }
-    ExtTextOutW(hdc, area.left - offset, area.top, ETO_CLIPPED, &area, text, (UINT)count, NULL);
+    int w = width_chars * cw + 6;
+    int h = ch + 4;
+    FillRect_Color(hdc, x, y, w, h, CLR_BG);
+    DrawBox(hdc, x, y, w, h, focused ? CLR_HIGHLIGHT : CLR_FORM_BORDER);
+    RECT area = { x + 3, y + 2, x + w - 3, y + h - 2 };
+    int cursor = focused && !g_state.field_all_selected ? g_state.cursor_pos[field] : -1;
+    DrawFieldValue(hdc, area, value, CLR_TEXT, cursor, 0, 0);
 }
 
 static void DrawAdvancedEditorField(HDC hdc, enum Field f, int x, int y,
@@ -5047,22 +5128,17 @@ static void DrawAdvancedEditorField(HDC hdc, enum Field f, int x, int y,
     int box_w = field_chars * cw + 6;
     int box_h = ch + 4;
 
-    int stored = FieldIsEngineManaged(f);
+    int stored = FieldIsEngineManaged(f) || NeedsFullEditor(f);
     DrawLabelWithHotkey(hdc, x, y + 3, stored ? CLR_GRAY : CLR_LABEL, AdvancedFieldLabel(f),
                         FieldHotkey(f), cw, ch);
-    if (stored) {
-        DrawStoredValue(hdc, f, field_x, y, box_w, box_h, focused_form && g_state.focused_field == f);
-    } else if (f == FIELD_BAND) {
-        DrawCycleField(hdc, field_x, y, field_chars, g_state.band_requires_selection ? g_state.unsupported_band : BANDS[g_state.band_idx],
+    if (f == FIELD_BAND) {
+        DrawCycleField(hdc, field_x, y, field_chars, FormBand(&g_state),
                        focused_form && g_state.focused_field == f, cw, ch);
     } else if (f == FIELD_MODE) {
-        DrawCycleField(hdc, field_x, y, field_chars, g_state.mode_requires_selection ? g_state.unsupported_mode : MODES[g_state.mode_idx],
+        DrawCycleField(hdc, field_x, y, field_chars, DisplayMode(&g_state),
                        focused_form && g_state.focused_field == f, cw, ch);
     } else {
-        char *buf = FieldBuffer(f);
-        DrawField(hdc, field_x, y, field_chars, buf ? buf : "",
-                  g_state.cursor_pos[f],
-                  focused_form && g_state.focused_field == f, cw, ch);
+        DrawTextField(hdc, f, field_x, y, field_chars, focused_form && g_state.focused_field == f, cw, ch);
     }
 
     SetRect(&g_state.field_rects[f], field_x, y, field_x + box_w, y + box_h);
@@ -5614,12 +5690,22 @@ static int FieldIsEngineManaged(enum Field f)
         f == FIELD_CREATED_AT || f == FIELD_UPDATED_AT;
 }
 
-static void InsertChar(enum Field f, char c)
+static int CanEditField(enum Field f)
 {
     if (FieldIsEngineManaged(f)) {
         SetStatus("This field is managed by the engine", 1);
-        return;
+        return 0;
     }
+    if (NeedsFullEditor(f)) {
+        SetStatus("Read-only preview. Use the GUI to edit long or multiline text.", 1);
+        return 0;
+    }
+    return 1;
+}
+
+static void InsertChar(enum Field f, char c)
+{
+    if (!CanEditField(f)) return;
     g_state.lookup_field_manual[f] = 1;
     if (f == FIELD_RST_SENT) g_state.rst_sent_manual = 1;
     if (f == FIELD_RST_RCVD) g_state.rst_rcvd_manual = 1;
@@ -5673,10 +5759,7 @@ static void InsertChar(enum Field f, char c)
 
 static void DeleteChar(enum Field f)
 {
-    if (FieldIsEngineManaged(f)) {
-        SetStatus("This field is managed by the engine", 1);
-        return;
-    }
+    if (!CanEditField(f)) return;
     g_state.lookup_field_manual[f] = 1;
     if (f == FIELD_RST_SENT) g_state.rst_sent_manual = 1;
     if (f == FIELD_RST_RCVD) g_state.rst_rcvd_manual = 1;
@@ -5731,6 +5814,7 @@ static void TypeSelectMode(char c)
     for (int attempt = 0; attempt < NUM_MODES; attempt++) {
         int idx = (g_state.mode_idx + 1 + attempt) % NUM_MODES;
         if (toupper((unsigned char)MODES[idx][0]) == c) {
+            if (idx == g_state.mode_idx && !g_state.mode_requires_selection) return;
             g_state.mode_idx = idx;
             g_state.mode_requires_selection = 0;
             ApplyModeDefaults();
@@ -6452,14 +6536,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
 
     case WM_SYSKEYDOWN:
-        /* VK_MENU (Alt key itself), Space, F4, F, H must reach DefWindowProc
-           so the menu bar, Alt+F4 close, and system menu work correctly.
-           Kill the timer first so the 100ms tick and any pending lookup
-           subprocess cannot block DefWindowProc's modal menu loop.
-           NOTE: break exits to return 0 — must use explicit DefWindowProcW. */
+        /* Let Windows handle menu keys and Alt+F4. Field shortcuts also start with Alt. */
         if (wParam == VK_MENU || wParam == VK_SPACE || wParam == VK_F4 ||
             wParam == 'F'     || wParam == 'H') {
-            KillTimer(hwnd, TIMER_ID);
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
         /* Handle our custom Alt+key field-navigation shortcuts */
@@ -6478,8 +6557,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         /* Suppress the error beep when an Alt+key has no matching menu item */
         return MAKELRESULT(0, MNC_CLOSE);
 
+    case WM_ENTERMENULOOP:
+        /* Only a real menu loop has a matching exit to resume rig and lookup work. */
+        KillTimer(hwnd, TIMER_ID);
+        break;
+
     case WM_EXITMENULOOP:
-        /* Restart the timer that was suspended in WM_SYSKEYDOWN */
         SetTimer(hwnd, TIMER_ID, TIMER_MS, NULL);
         break;
 
@@ -7019,6 +7102,13 @@ static void ShutdownBackend(void)
 /* ── Entry point ───────────────────────────────────────────────────────── */
 
 #ifdef QSORIPPER_WIN32_TESTING
+int qsr_test_timer_after_message(HWND hwnd, UINT message, WPARAM key, int start_timer)
+{
+    if (start_timer && !SetTimer(hwnd, TIMER_ID, TIMER_MS, NULL)) return -1;
+    WndProc(hwnd, message, key, 0);
+    return KillTimer(hwnd, TIMER_ID) ? 1 : 0;
+}
+
 void qsr_test_cli_set_sample(void)
 {
     InitState();

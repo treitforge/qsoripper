@@ -156,6 +156,42 @@ async fn activity_validates_dedicated_fields_on_create_and_update() -> Result {
 }
 
 #[test]
+fn activity_preserves_invalid_shadows_and_exports_each_tag_once() {
+    let mut qso = QsoRecord {
+        my_sota_ref: Some("G/LD-003".into()),
+        my_pota_refs: vec!["US-4321".into()],
+        extra_fields: std::collections::HashMap::from([
+            ("pota_ref".into(), "US-0002".into()),
+            ("POTA_REF".into(), "US-0001".into()),
+            ("MY_POTA_REF".into(), " US-4321,, ".into()),
+            ("MY_SOTA_REF".into(), "bad".into()),
+            ("sota_ref".into(), "duplicate".into()),
+            ("SOTA_REF".into(), "unknown".into()),
+        ]),
+        ..Default::default()
+    };
+    qsoripper_core::domain::activity::normalize(&mut qso);
+    assert_eq!(qso.pota_refs, ["US-0001"]);
+    assert_eq!(qso.extra_fields.len(), 4);
+    assert_eq!(qso.extra_fields["MY_POTA_REF"], " US-4321,, ");
+    assert_eq!(qso.extra_fields["MY_SOTA_REF"], "bad");
+    let fields = AdifMapper::qso_to_adif_fields(&qso);
+    for (tag, value) in [
+        ("POTA_REF", "US-0001"),
+        ("MY_POTA_REF", "US-4321"),
+        ("MY_SOTA_REF", "G/LD-003"),
+        ("SOTA_REF", "unknown"),
+    ] {
+        let matches: Vec<_> = fields
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(tag))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(matches, [value]);
+    }
+}
+
+#[test]
 fn activity_uses_the_adif_reference_shapes() {
     assert!(valid_pota("8P-0012@CA-AB"));
     assert!(valid_pota("AB12-12345@GB-A12"));

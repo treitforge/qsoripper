@@ -629,9 +629,11 @@ In a protected merge, compare each list as one ordered value.
 Do not merge worked references across different worked callsigns.
 
 On ADIF import or storage read, move valid legacy values from `extra_fields` to empty dedicated fields.
-Keep an invalid source field in full in `extra_fields` when no dedicated value exists.
+Keep an invalid source field in full in `extra_fields`, even when a dedicated value exists.
 This includes a list with an empty or invalid item.
-Remove shadow copies when a dedicated value exists.
+Remove valid shadow copies when a dedicated value exists.
+For different case variants of one tag, use the first valid key in ordinal order.
+If all variants are invalid, export only the first key in ordinal order.
 An import refresh replaces each supplied valid list or summit and keeps omitted fields.
 Export each standard field once.
 Preserve `SIG`, `SIG_INFO`, `MY_SIG`, and `MY_SIG_INFO` independently in `extra_fields`, including their original whitespace.

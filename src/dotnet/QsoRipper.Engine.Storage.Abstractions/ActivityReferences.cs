@@ -78,14 +78,14 @@ public static class ActivityReferences
 
     private static bool PromoteParks(string value, RepeatedField<string> parks)
     {
+        // Keep malformed source data even when a dedicated field wins on export.
+        var items = value.Split(',');
+        if (!items.All(item => IsPark(item.AsSpan().Trim(Padding))))
+        {
+            return false;
+        }
         if (parks.Count == 0)
         {
-            // A partial promotion would hide the malformed part on export.
-            var items = value.Split(',');
-            if (!items.All(item => IsPark(item.AsSpan().Trim(Padding))))
-            {
-                return false;
-            }
             parks.AddRange(items);
         }
         return true;
@@ -101,42 +101,50 @@ public static class ActivityReferences
         {
             return PromoteParks(value, qso.PotaRefs);
         }
+        if (!IsSummit(value.AsSpan().Trim(Padding)))
+        {
+            return false;
+        }
         if (key.Equals("MY_SOTA_REF", StringComparison.OrdinalIgnoreCase))
         {
-            if (!qso.HasMySotaRef && IsSummit(value.AsSpan().Trim(Padding)))
+            if (!qso.HasMySotaRef)
             {
                 qso.MySotaRef = value;
             }
-            return qso.HasMySotaRef;
         }
-        if (key.Equals("SOTA_REF", StringComparison.OrdinalIgnoreCase))
+        else if (!qso.HasSotaRef)
         {
-            if (!qso.HasSotaRef && IsSummit(value.AsSpan().Trim(Padding)))
-            {
-                qso.SotaRef = value;
-            }
-            return qso.HasSotaRef;
+            qso.SotaRef = value;
         }
-        return false;
+        return true;
     }
+
+    private static bool ActivityKey(string key) =>
+        key.Equals("MY_POTA_REF", StringComparison.OrdinalIgnoreCase) || key.Equals("POTA_REF", StringComparison.OrdinalIgnoreCase)
+        || key.Equals("MY_SOTA_REF", StringComparison.OrdinalIgnoreCase) || key.Equals("SOTA_REF", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Upgrade legacy references without changing unrelated overflow fields.</summary>
     public static void Normalize(QsoRecord qso)
     {
         ArgumentNullException.ThrowIfNull(qso);
-        List<string>? migrated = null;
-        foreach (var pair in qso.ExtraFields)
+        List<string>? keys = null;
+        foreach (string key in qso.ExtraFields.Keys)
         {
-            if (Promote(qso, pair.Key, pair.Value))
+            if (ActivityKey(key))
             {
-                (migrated ??= []).Add(pair.Key);
+                (keys ??= []).Add(key);
             }
         }
-        if (migrated is not null)
+        if (keys is not null)
         {
-            foreach (string key in migrated)
+            // A protobuf map can contain several spellings of one ADIF tag.
+            keys.Sort(StringComparer.Ordinal);
+            foreach (string key in keys)
             {
-                qso.ExtraFields.Remove(key);
+                if (Promote(qso, key, qso.ExtraFields[key]))
+                {
+                    qso.ExtraFields.Remove(key);
+                }
             }
         }
         NormalizeParks(qso.MyPotaRefs);
@@ -192,13 +200,16 @@ public static class ActivityReferences
         }
     }
 
-    /// <summary>Skip stale overflow keys when dedicated values exist.</summary>
+    /// <summary>Export the dedicated value or the first legacy spelling in ordinal order.</summary>
     public static bool Overrides(QsoRecord qso, string key)
     {
         ArgumentNullException.ThrowIfNull(qso);
+        ArgumentNullException.ThrowIfNull(key);
         return (qso.MyPotaRefs.Count > 0 && string.Equals(key, "MY_POTA_REF", StringComparison.OrdinalIgnoreCase))
             || (qso.PotaRefs.Count > 0 && string.Equals(key, "POTA_REF", StringComparison.OrdinalIgnoreCase))
             || (qso.HasMySotaRef && string.Equals(key, "MY_SOTA_REF", StringComparison.OrdinalIgnoreCase))
-            || (qso.HasSotaRef && string.Equals(key, "SOTA_REF", StringComparison.OrdinalIgnoreCase));
+            || (qso.HasSotaRef && string.Equals(key, "SOTA_REF", StringComparison.OrdinalIgnoreCase))
+            || (ActivityKey(key) && qso.ExtraFields.Keys.Any(other =>
+                string.CompareOrdinal(other, key) < 0 && other.Equals(key, StringComparison.OrdinalIgnoreCase)));
     }
 }

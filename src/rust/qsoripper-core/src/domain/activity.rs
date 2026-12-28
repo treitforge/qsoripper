@@ -62,41 +62,59 @@ fn normalize_parks(parks: &mut Vec<String>) {
 }
 
 fn promote_parks(value: &str, parks: &mut Vec<String>) -> bool {
+    // Never discard a malformed source value, even when a dedicated field wins on export.
+    if !value.split(',').all(|item| valid_pota(item.trim_ascii())) {
+        return false;
+    }
     if parks.is_empty() {
-        // A partial promotion would hide the malformed part on export.
-        if !value.split(',').all(|item| valid_pota(item.trim_ascii())) {
-            return false;
-        }
         parks.extend(value.split(',').map(canonical));
     }
     true
 }
 
 fn promote_summit(value: &str, summit: &mut Option<String>) -> bool {
+    if !valid_sota(value.trim_ascii()) {
+        return false;
+    }
     if summit.is_none() {
-        if !valid_sota(value.trim_ascii()) {
-            return false;
-        }
         *summit = Some(canonical(value));
     }
     true
 }
 
+fn activity_key(key: &str) -> bool {
+    ["MY_POTA_REF", "POTA_REF", "MY_SOTA_REF", "SOTA_REF"]
+        .iter()
+        .any(|tag| key.eq_ignore_ascii_case(tag))
+}
+
 /// Upgrade legacy fields without changing unrelated overflow data or import identity.
 pub fn normalize(qso: &mut QsoRecord) {
-    qso.extra_fields.retain(|key, value| {
-        if key.eq_ignore_ascii_case("MY_POTA_REF") {
-            !promote_parks(value, &mut qso.my_pota_refs)
+    // A protobuf map can contain several spellings of one case-insensitive ADIF tag.
+    let mut keys: Vec<_> = qso
+        .extra_fields
+        .keys()
+        .filter(|k| activity_key(k))
+        .cloned()
+        .collect();
+    keys.sort_unstable();
+    for key in keys {
+        let Some(value) = qso.extra_fields.get(&key) else {
+            continue;
+        };
+        let promoted = if key.eq_ignore_ascii_case("MY_POTA_REF") {
+            promote_parks(value, &mut qso.my_pota_refs)
         } else if key.eq_ignore_ascii_case("POTA_REF") {
-            !promote_parks(value, &mut qso.pota_refs)
+            promote_parks(value, &mut qso.pota_refs)
         } else if key.eq_ignore_ascii_case("MY_SOTA_REF") {
-            !promote_summit(value, &mut qso.my_sota_ref)
-        } else if key.eq_ignore_ascii_case("SOTA_REF") {
-            !promote_summit(value, &mut qso.sota_ref)
+            promote_summit(value, &mut qso.my_sota_ref)
         } else {
-            true
+            promote_summit(value, &mut qso.sota_ref)
+        };
+        if promoted {
+            qso.extra_fields.remove(&key);
         }
-    });
+    }
     normalize_parks(&mut qso.my_pota_refs);
     normalize_parks(&mut qso.pota_refs);
     for summit in [&mut qso.my_sota_ref, &mut qso.sota_ref]
@@ -123,11 +141,16 @@ pub fn validation_error(qso: &QsoRecord) -> Option<&'static str> {
     }
 }
 
-/// Ignore stale overflow values when serializing an unnormalized request.
+/// Export the dedicated value or the first legacy spelling in ordinal order.
 #[must_use]
 pub fn overrides(qso: &QsoRecord, key: &str) -> bool {
     (!qso.my_pota_refs.is_empty() && key.eq_ignore_ascii_case("MY_POTA_REF"))
         || (!qso.pota_refs.is_empty() && key.eq_ignore_ascii_case("POTA_REF"))
         || (qso.my_sota_ref.is_some() && key.eq_ignore_ascii_case("MY_SOTA_REF"))
         || (qso.sota_ref.is_some() && key.eq_ignore_ascii_case("SOTA_REF"))
+        || (activity_key(key)
+            && qso
+                .extra_fields
+                .keys()
+                .any(|other| other.as_str() < key && other.eq_ignore_ascii_case(key)))
 }

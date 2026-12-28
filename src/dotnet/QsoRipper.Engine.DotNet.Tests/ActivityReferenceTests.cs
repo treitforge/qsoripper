@@ -108,6 +108,39 @@ public sealed class ActivityReferenceTests
     }
 
     [Fact]
+    public void PreserveMalformedShadowsAndEmitEachTagOnce()
+    {
+        var qso = new QsoRecord
+        {
+            MySotaRef = "G/LD-003",
+            MyPotaRefs = { "US-4321" },
+            ExtraFields =
+            {
+                ["pota_ref"] = "US-0002",
+                ["POTA_REF"] = "US-0001",
+                ["MY_POTA_REF"] = " US-4321,, ",
+                ["MY_SOTA_REF"] = "bad",
+                ["sota_ref"] = "duplicate",
+                ["SOTA_REF"] = "unknown",
+            },
+        };
+        ActivityReferences.Normalize(qso);
+        Assert.Equal("US-0001", Assert.Single(qso.PotaRefs));
+        Assert.Equal(4, qso.ExtraFields.Count);
+        Assert.Equal(" US-4321,, ", qso.ExtraFields["MY_POTA_REF"]);
+        Assert.Equal("bad", qso.ExtraFields["MY_SOTA_REF"]);
+        var export = Encoding.UTF8.GetString(ManagedAdifCodec.SerializeAdiQsos([qso], false));
+        Assert.Contains("<POTA_REF:7>US-0001", export, StringComparison.Ordinal);
+        Assert.Contains("<MY_POTA_REF:7>US-4321", export, StringComparison.Ordinal);
+        Assert.Contains("<MY_SOTA_REF:8>G/LD-003", export, StringComparison.Ordinal);
+        Assert.Contains("<SOTA_REF:7>unknown", export, StringComparison.Ordinal);
+        foreach (string tag in new[] { "POTA_REF", "MY_POTA_REF", "SOTA_REF", "MY_SOTA_REF" })
+        {
+            Assert.Equal(2, export.ToUpperInvariant().Split($"<{tag}:", StringSplitOptions.None).Length);
+        }
+    }
+
+    [Fact]
     public void DirectValuesKeepOrderAndMergeIndependently()
     {
         var original = new QsoRecord { LocalId = "test-qso", WorkedCallsign = "W1ACT" };

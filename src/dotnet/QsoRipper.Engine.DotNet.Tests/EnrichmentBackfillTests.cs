@@ -39,6 +39,30 @@ public sealed class EnrichmentBackfillTests : IDisposable
     }
 
     [Fact]
+    public async Task Worked_activity_without_slash_does_not_inherit_home_location()
+    {
+        var storage = new MemoryStorage();
+        var park = CreateQso("park", "W1AW");
+        park.PotaRefs.Add("US-0001");
+        var summit = CreateQso("summit", "W1AW");
+        summit.SotaRef = "W7O/CC-001";
+        await storage.Logbook.InsertQsoAsync(park);
+        await storage.Logbook.InsertQsoAsync(summit);
+        var state = new ManagedEngineState(_configPath, storage, new FakeLookupCoordinator(FoundRecord()));
+
+        await CollectAsync(state, new BackfillQsoEnrichmentRequest { Mode = BackfillQsoEnrichmentMode.Apply });
+
+        foreach (var id in new[] { "park", "summit" })
+        {
+            var stored = (await storage.Logbook.GetQsoAsync(id))!;
+            Assert.False(stored.HasWorkedGrid);
+            Assert.False(stored.HasWorkedLatitude);
+            Assert.False(stored.HasWorkedLongitude);
+            Assert.Equal("Ada Lovelace", stored.WorkedOperatorName);
+        }
+    }
+
+    [Fact]
     public async Task Apply_does_not_fill_grid_for_portable_callsigns()
     {
         var storage = new MemoryStorage();

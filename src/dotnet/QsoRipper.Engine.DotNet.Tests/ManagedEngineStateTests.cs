@@ -1049,7 +1049,7 @@ public sealed class ManagedEngineStateTests : IDisposable
     {
         var state = CreateState();
         const string record = "<CALL:6>W1AW/8<STATION_CALLSIGN:5>K7TST<QSO_DATE:8>20260115<TIME_ON:4>1523<BAND:3>20M<MODE:2>CW<GRIDSQUARE:4>FN31";
-        const string warning = "Imported or refreshed QSOs with slash callsigns and unverified grid sources: 1.";
+        const string warning = "Imported or refreshed portable QSOs with unverified grid sources: 1.";
 
         var first = state.ImportAdif(Utf8(record + "<EOR>" + record + "<EOR>"), refresh: false);
         Assert.Equal(1u, first.RecordsImported);

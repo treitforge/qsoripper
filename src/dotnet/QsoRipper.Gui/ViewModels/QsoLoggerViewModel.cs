@@ -796,7 +796,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             qso.WorkedOperatorName = name;
         }
 
-        if (!qso.WorkedCallsign.Contains('/', StringComparison.Ordinal)
+        if (!ActivitySite.NeedsWorkedLocation(qso)
             && (!qso.HasWorkedGrid || string.IsNullOrWhiteSpace(qso.WorkedGrid))
             && !string.IsNullOrEmpty(rec.GridSquare))
         {

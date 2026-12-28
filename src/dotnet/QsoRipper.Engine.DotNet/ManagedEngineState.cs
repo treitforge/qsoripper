@@ -1452,7 +1452,7 @@ internal sealed partial class ManagedEngineState
             {
                 var recordNumber = index + 1;
                 var qso = qsos[index].Clone();
-                var hasUnverifiedGrid = qso.WorkedCallsign.Contains('/', StringComparison.Ordinal)
+                var hasUnverifiedGrid = ActivityReferences.NeedsWorkedLocation(qso)
                     && !string.IsNullOrWhiteSpace(qso.WorkedGrid);
                 qso.WorkedGridUnverified = hasUnverifiedGrid;
                 var hadImportedStationContext = ManagedQsoParity.QsoHasStationContext(qso);
@@ -1539,7 +1539,7 @@ internal sealed partial class ManagedEngineState
 
             if (unverifiedGridCount > 0)
             {
-                response.Warnings.Add($"Imported or refreshed QSOs with slash callsigns and unverified grid sources: {unverifiedGridCount}.");
+                response.Warnings.Add($"Imported or refreshed portable QSOs with unverified grid sources: {unverifiedGridCount}.");
             }
 
             return new WsjtxImportDetail(response, affected);

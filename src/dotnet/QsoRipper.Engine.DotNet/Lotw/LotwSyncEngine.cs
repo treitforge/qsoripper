@@ -603,7 +603,7 @@ internal sealed class LotwSyncEngine(
         if (string.IsNullOrWhiteSpace(target.WorkedGrid) && !string.IsNullOrWhiteSpace(source.WorkedGrid))
         {
             target.WorkedGrid = source.WorkedGrid.Trim();
-            target.WorkedGridUnverified = target.WorkedCallsign.Contains('/', StringComparison.Ordinal);
+            target.WorkedGridUnverified = ActivityReferences.NeedsWorkedLocation(target);
         }
         if (target.WorkedDxcc == 0 && source.WorkedDxcc != 0)
         {

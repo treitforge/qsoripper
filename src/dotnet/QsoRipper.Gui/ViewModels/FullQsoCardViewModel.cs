@@ -953,6 +953,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         ApplyLookupField(nameof(WorkedOperatorName), WorkedOperatorName, BuildName(record), value => WorkedOperatorName = value, replace);
         // A home grid cannot confirm or replace the location of a portable operation.
         if (!WorkedCallsign.Contains('/', StringComparison.Ordinal)
+            && (_sourceQso ?? _newQsoSeed) is not ({ PotaRefs.Count: > 0 } or { HasSotaRef: true })
             && !lookupCallsign.Contains('/', StringComparison.Ordinal))
         {
             ApplyLookupField(nameof(WorkedGrid), WorkedGrid, record.GridSquare, value => WorkedGrid = value, replace);

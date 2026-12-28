@@ -1,4 +1,4 @@
-namespace QsoRipper.Gui.Utilities;
+namespace QsoRipper.Shared.Validation;
 
 internal static class MaidenheadGrid
 {

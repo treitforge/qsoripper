@@ -3,6 +3,12 @@
 use crate::proto::qsoripper::domain::QsoRecord;
 use std::collections::HashSet;
 
+/// A home address cannot establish the location of a portable operation.
+#[must_use]
+pub fn needs_worked_location(qso: &QsoRecord) -> bool {
+    qso.worked_callsign.contains('/') || !qso.pota_refs.is_empty() || qso.sota_ref.is_some()
+}
+
 fn token(value: &str, max: usize) -> bool {
     (1..=max).contains(&value.len()) && value.bytes().all(|c| c.is_ascii_alphanumeric())
 }

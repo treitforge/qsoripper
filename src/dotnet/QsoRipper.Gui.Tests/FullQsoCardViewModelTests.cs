@@ -931,6 +931,26 @@ public sealed class FullQsoCardViewModelTests
     }
 
     [Fact]
+    public async Task ParkContactWithoutSlashKeepsItsSelectedGridOnRefresh()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["W1AW"] = LookupWithGrid("W1AW", "FN31");
+        using var card = FullQsoCardViewModel.ForEdit(engine, new QsoRecord
+        {
+            LocalId = "at-park",
+            WorkedCallsign = "W1AW",
+            WorkedGrid = "FN54VH",
+            PotaRefs = { "US-0001" },
+            UtcTimestamp = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow),
+            Band = Band._20M,
+            Mode = Mode.Ssb,
+        });
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("W1AW", engine.LastLookupCallsign);
+        Assert.Equal("FN54VH", card.WorkedGrid);
+    }
+
+    [Fact]
     public async Task PortableOperatorLookupDoesNotApplyAHomeGrid()
     {
         var engine = new RecordingEngineClient();

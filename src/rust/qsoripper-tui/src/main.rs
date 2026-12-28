@@ -1722,6 +1722,10 @@ fn apply_lookup_result(app: &mut App, result: Option<app::CallsignInfo>) {
             }
         }
         if grpc::allow_lookup_grid(&app.form.callsign)
+            && app
+                .editing_source_record
+                .as_ref()
+                .is_none_or(|record| record.pota_refs.is_empty() && record.sota_ref.is_none())
             && app.form.worked_grid.is_empty()
             && !app.lookup_manual_fields.contains(&Field::WorkedGrid)
         {
@@ -4827,6 +4831,30 @@ mod tests {
     fn unchanged_logger_defaults_do_not_trigger_draft_warning() {
         let app = make_app();
         assert!(!has_unsaved_draft(&app));
+    }
+
+    #[test]
+    fn summit_contact_does_not_inherit_lookup_grid_while_editing() {
+        let mut app = make_app();
+        app.form.callsign = "W1AW".into();
+        app.editing_source_record = Some(qsoripper_core::proto::qsoripper::domain::QsoRecord {
+            worked_callsign: "W1AW".into(),
+            sota_ref: Some("W7O/CC-001".into()),
+            ..Default::default()
+        });
+        apply_lookup_result(
+            &mut app,
+            Some(app::CallsignInfo {
+                callsign: "W1AW".into(),
+                name: None,
+                qth: None,
+                grid: Some("FN31".into()),
+                country: None,
+                cq_zone: None,
+                dxcc: None,
+            }),
+        );
+        assert!(app.form.worked_grid.is_empty());
     }
 
     #[test]

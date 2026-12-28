@@ -734,9 +734,11 @@ fn build_updated_qso(
     }
     if changed!(worked_grid) {
         qso.worked_grid = opt_string(&form.worked_grid).or_else(|| {
-            (initial_form.is_none() && allow_lookup_grid(&form.callsign))
-                .then_some(lookup_grid)
-                .flatten()
+            (initial_form.is_none()
+                && allow_lookup_grid(&form.callsign)
+                && !qsoripper_core::domain::activity::needs_worked_location(&qso))
+            .then_some(lookup_grid)
+            .flatten()
         });
     }
     if changed!(worked_country) {

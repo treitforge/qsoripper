@@ -86,6 +86,7 @@ internal static class CliHelpText
                   --rst-rcvd <rst>     RST received
                   --freq <mhz>         Frequency in MHz, such as 14.074.123
                   --grid <grid>        Worked station grid square
+                  --worked-site <ref>  Confirm a park or summit for this call. Fill a missing grid offline.
                   --country <name>     Worked station country
                   --cq-zone <zone>     Worked station CQ zone (1 through 40)
                   --comment <text>     Comment text
@@ -134,6 +135,7 @@ internal static class CliHelpText
                   --call <call>        Change the worked callsign
                   --at <time>          Change timestamp. Relative (30.minutes) or absolute.
                   --grid <grid>        Set grid square (e.g., CN87)
+                  --worked-site <ref>  Confirm a park or summit for this call. Keep existing grid values.
                   --country <name>     Set country
                   --cq-zone <zone>     Set CQ zone (1 through 40). An empty value clears it.
                   --state <abbr>       Set state (e.g., WA)

@@ -443,7 +443,7 @@ impl AdifMapper {
         qso.lotw_sync_status = derive_lotw_sync_status(&qso).into();
         crate::domain::activity::normalize(&mut qso);
 
-        qso.worked_grid_unverified = qso.worked_callsign.contains('/')
+        qso.worked_grid_unverified = crate::domain::activity::needs_worked_location(&qso)
             && qso
                 .worked_grid
                 .as_deref()
@@ -1316,6 +1316,10 @@ mod tests {
         home.insert("CALL", "W1AW").unwrap();
         home.insert("GRIDSQUARE", "FN31").unwrap();
         assert!(!AdifMapper::record_to_qso(&home).worked_grid_unverified);
+        home.insert("MY_POTA_REF", "US-0002").unwrap();
+        assert!(!AdifMapper::record_to_qso(&home).worked_grid_unverified);
+        home.insert("POTA_REF", "US-0001").unwrap();
+        assert!(AdifMapper::record_to_qso(&home).worked_grid_unverified);
         let mut no_grid = Record::new();
         no_grid.insert("CALL", "W1AW/8").unwrap();
         assert!(!AdifMapper::record_to_qso(&no_grid).worked_grid_unverified);

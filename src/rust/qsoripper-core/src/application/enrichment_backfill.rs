@@ -150,7 +150,10 @@ pub async fn run_enrichment_backfill(
 
 fn needs_enrichment(qso: &QsoRecord) -> bool {
     string_is_missing(qso.worked_operator_name.as_deref())
-        || (!qso.worked_callsign.contains('/') && string_is_missing(qso.worked_grid.as_deref()))
+        || (!crate::domain::activity::needs_worked_location(qso)
+            && (string_is_missing(qso.worked_grid.as_deref())
+                || qso.worked_latitude.is_none()
+                || qso.worked_longitude.is_none()))
         || string_is_missing(qso.worked_country.as_deref())
         || qso.worked_dxcc.is_none()
         || string_is_missing(qso.worked_state.as_deref())
@@ -158,8 +161,6 @@ fn needs_enrichment(qso: &QsoRecord) -> bool {
         || qso.worked_cq_zone.is_none()
         || qso.worked_itu_zone.is_none()
         || string_is_missing(qso.worked_continent.as_deref())
-        || qso.worked_latitude.is_none()
-        || qso.worked_longitude.is_none()
 }
 
 fn merge_missing_enrichment(qso: &mut QsoRecord, record: &CallsignRecord) -> bool {
@@ -175,8 +176,10 @@ fn merge_missing_enrichment(qso: &mut QsoRecord, record: &CallsignRecord) -> boo
         });
 
     changed |= fill_string(&mut qso.worked_operator_name, name.as_deref());
-    if !qso.worked_callsign.contains('/') {
+    if !crate::domain::activity::needs_worked_location(qso) {
         changed |= fill_string(&mut qso.worked_grid, record.grid_square.as_deref());
+        changed |= fill_f64(&mut qso.worked_latitude, record.latitude);
+        changed |= fill_f64(&mut qso.worked_longitude, record.longitude);
     }
     changed |= fill_string(
         &mut qso.worked_country,
@@ -195,8 +198,6 @@ fn merge_missing_enrichment(qso: &mut QsoRecord, record: &CallsignRecord) -> boo
     changed |= fill_u32(&mut qso.worked_cq_zone, record.cq_zone);
     changed |= fill_u32(&mut qso.worked_itu_zone, record.itu_zone);
     changed |= fill_string(&mut qso.worked_continent, record.dxcc_continent.as_deref());
-    changed |= fill_f64(&mut qso.worked_latitude, record.latitude);
-    changed |= fill_f64(&mut qso.worked_longitude, record.longitude);
     changed
 }
 
@@ -235,6 +236,34 @@ fn fill_f64(target: &mut Option<f64>, source: Option<f64>) -> bool {
 mod tests {
     use super::{merge_missing_enrichment, needs_enrichment};
     use crate::proto::qsoripper::domain::{CallsignRecord, QsoRecord, SyncStatus};
+
+    #[test]
+    fn worked_activity_without_slash_does_not_inherit_home_location() {
+        let home = CallsignRecord {
+            first_name: "Ada".into(),
+            grid_square: Some("FN31".into()),
+            latitude: Some(41.7),
+            longitude: Some(-72.7),
+            ..Default::default()
+        };
+        for mut qso in [
+            QsoRecord {
+                pota_refs: vec!["US-0001".into()],
+                ..Default::default()
+            },
+            QsoRecord {
+                sota_ref: Some("W7O/CC-001".into()),
+                ..Default::default()
+            },
+        ] {
+            qso.worked_callsign = "W1AW".into();
+            assert!(merge_missing_enrichment(&mut qso, &home));
+            assert_eq!(qso.worked_grid, None);
+            assert_eq!(qso.worked_latitude, None);
+            assert_eq!(qso.worked_longitude, None);
+            assert_eq!(qso.worked_operator_name.as_deref(), Some("Ada"));
+        }
+    }
 
     #[test]
     fn portable_callsign_does_not_receive_lookup_grid() {

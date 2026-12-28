@@ -30,6 +30,17 @@ public sealed class AdifCodecTests
     }
 
     [Fact]
+    public void OnlyWorkedReferencesMakeASourceGridAmbiguous()
+    {
+        const string adif = "<CALL:4>W1AW<GRIDSQUARE:4>FN31<MY_POTA_REF:7>US-0002<EOR>"
+            + "<CALL:4>W1AW<GRIDSQUARE:4>FN31<SOTA_REF:10>W7O/CC-001<EOR>";
+        var records = AdifCodec.ParseAdif(adif);
+        Assert.False(records[0].WorkedGridUnverified);
+        Assert.True(records[1].WorkedGridUnverified);
+        Assert.Equal("FN31", records[1].WorkedGrid);
+    }
+
+    [Fact]
     public void Parse_marks_portable_import_grids_unverified()
     {
         const string adif = "<CALL:6>W1AW/8<GRIDSQUARE:4>FN31<EOR><CALL:4>W1AW<GRIDSQUARE:4>FN31<EOR><CALL:6>W1AW/8<EOR>";

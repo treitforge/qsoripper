@@ -110,6 +110,41 @@ function Invoke-Cli {
     }
 }
 
+function Assert-WorkedActivityLocation {
+    param([string]$EngineProfile)
+
+    $prefix = @('--engine', $EngineProfile)
+    $logged = Invoke-Cli -Arguments ($prefix + @('log', 'W1TST/P', '20m', 'CW', '--worked-site', 'us-0001', '--no-enrich'))
+    Assert-CommandSucceeded -Result $logged -Description "$EngineProfile log at a worked park"
+    if ($logged.StdOut -notmatch 'QSO logged:\s+(?<id>[^\r\n]+)') {
+        throw "No local ID for the worked park."
+    }
+    $id = $Matches.id.Trim()
+    $saved = Invoke-Cli -Arguments ($prefix + @('get', $id, '--json'))
+    Assert-CommandSucceeded -Result $saved -Description "$EngineProfile read worked park"
+    $row = ($saved.StdOut | ConvertFrom-Json).qso
+    if ($row.workedGrid -cne 'FN54VH' -or $row.potaRefs[0] -cne 'US-0001' -or
+        (Get-ObjectPropertyValue -Object $row -Name 'myPotaRefs')) {
+        throw "The worked park must set only the remote grid and reference."
+    }
+
+    $logged = Invoke-Cli -Arguments ($prefix + @('log', 'W1TST/8', '40m', 'CW', '--no-enrich'))
+    Assert-CommandSucceeded -Result $logged -Description "$EngineProfile log without a site"
+    if ($logged.StdOut -notmatch 'QSO logged:\s+(?<id>[^\r\n]+)') {
+        throw "No local ID for the portable contact."
+    }
+    $id = $Matches.id.Trim()
+    $edited = Invoke-Cli -Arguments ($prefix + @('update', $id, '--worked-site', 'w7o/cc-001'))
+    Assert-CommandSucceeded -Result $edited -Description "$EngineProfile select a worked summit"
+    $saved = Invoke-Cli -Arguments ($prefix + @('get', $id, '--json'))
+    Assert-CommandSucceeded -Result $saved -Description "$EngineProfile read worked summit"
+    $row = ($saved.StdOut | ConvertFrom-Json).qso
+    if ($row.workedGrid -cne 'CN84FM' -or $row.sotaRef -cne 'W7O/CC-001' -or
+        (Get-ObjectPropertyValue -Object $row -Name 'mySotaRef')) {
+        throw "The worked summit must set only the remote grid and reference."
+    }
+}
+
 function Assert-ProtectedMergeConformance {
     param(
         [string]$ConfigPath,
@@ -641,6 +676,7 @@ function Invoke-ConformanceScenario {
     Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'once'
     Write-Step "Checking offline activity locations against $EngineProfile ($Storage)"
     Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'activity'
+    Assert-WorkedActivityLocation -EngineProfile $EngineProfile
 
     return [pscustomobject]@{
         EngineProfile = $EngineProfile

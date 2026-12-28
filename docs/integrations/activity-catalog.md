@@ -85,3 +85,20 @@ Saved contacts keep their site and source version.
 
 Use the [engine specification](../architecture/engine-specification.md#313-activitycatalogservice) for RPC limits and errors.
 These operations do not start or end a durable activation session.
+
+## Confirm the worked location
+
+Use `--worked-site` only when you know the site of the other station.
+The CLI checks the local catalog, even with `--no-enrich`.
+
+```powershell
+qsoripper log W1AW/P 20m CW --worked-site US-0001 --no-enrich
+qsoripper update $localId --worked-site W7O/CC-001
+```
+
+Set `$localId` to the local ID of the contact before the second command.
+The CLI fills a missing grid only for the selected site.
+It keeps a manual or imported grid.
+Use `--grid` to correct that value.
+If the catalog has no matching grid, the contact keeps the reference.
+Your own station location does not change.

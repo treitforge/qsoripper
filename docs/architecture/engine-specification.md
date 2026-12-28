@@ -432,7 +432,8 @@ The operation supports these QSO fields:
 The operation does not create QSO rows.
 It does not call the QRZ Logbook API.
 It does not change `qrz_logid` or `sync_status`.
-It does not fill `worked_grid` for a callsign that contains `/`.
+It does not fill the worked grid or coordinates for portable contacts.
+This rule applies to slash callsigns and contacts with a worked park or summit reference.
 The lookup record does not verify the operating location for that call.
 The operation keeps any existing `worked_grid` value.
 Repeated apply operations are idempotent.
@@ -538,7 +539,7 @@ Before each write, the engine checks the current QSO against the confirmation.
 If the only match no longer qualifies, count the confirmation as unmatched.
 If three conditional writes fail, count a conflict.
 Keep existing location fields and the grid marker.
-When a confirmation supplies a missing grid for a slash callsign, set `worked_grid_unverified`.
+When a confirmation supplies a missing grid for a portable contact, set `worked_grid_unverified`.
 The request can disable upload or download for one sync.
 An absent upload or download field means enabled.
 A full sync does not send the saved high-water value.
@@ -584,18 +585,27 @@ If another writer changes the QSO, read it again and repeat the merge.
 If the matched QSO is deleted, unavailable, or no longer matches, skip it and report a warning.
 If repeated writes prevent the update, skip it and report a warning.
 
-If imported or refreshed records have slash callsigns and nonempty source grids,
-include their count in one warning. Do not include skipped records in that count.
+Treat slash callsigns and worked POTA or SOTA references as signs of portable operation.
+Count imported or refreshed portable contacts with nonempty source grids.
+Include their count in one warning. Do not include skipped records in that count.
 Preserve the supplied grids. The import does not verify their source locations.
-Set `worked_grid_unverified` on each accepted slash-call record with a source grid.
+Set `worked_grid_unverified` on each accepted portable record with a source grid.
 Keep this marker with the grid through storage and unrelated edits.
 Clear the marker when an operator changes the grid.
 Apply the same marker to grids downloaded from QRZ.
 An unset marker does not mean that a location has been verified.
 
-The CLI must not copy a callsign lookup grid to a QSO with a slash callsign.
-For other callsigns, the CLI can fill a missing grid.
+Clients must not copy a callsign lookup grid to a portable QSO.
+For other contacts, the CLI can fill a missing grid.
 It must preserve an explicit grid or an explicit empty value.
+
+The operator can confirm a worked park or summit for one contact.
+The CLI accepts `--worked-site` with `log` or `update`.
+Set the worked reference and use `LookupActivity` with the exact program and reference.
+Use the returned grid only for the same worked callsign, reference, and program.
+Keep a supplied grid, an explicit clear, and any existing source warning.
+On a missing or unusable result, keep the reference and leave a missing grid blank.
+Do not infer a worked location from stored references, a local activation, or a catalog refresh.
 
 **Portable activity references**
 

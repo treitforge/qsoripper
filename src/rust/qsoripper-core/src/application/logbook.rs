@@ -491,7 +491,7 @@ impl LogbookEngine {
         let mut unverified_grid_count = 0_u32;
 
         for (index, mut qso) in qsos.into_iter().enumerate() {
-            let has_unverified_grid = qso.worked_callsign.contains('/')
+            let has_unverified_grid = crate::domain::activity::needs_worked_location(&qso)
                 && qso
                     .worked_grid
                     .as_deref()
@@ -540,7 +540,7 @@ impl LogbookEngine {
 
         if unverified_grid_count > 0 {
             summary.warnings.push(format!(
-                "Imported or refreshed QSOs with slash callsigns and unverified grid sources: {unverified_grid_count}."
+                "Imported or refreshed portable QSOs with unverified grid sources: {unverified_grid_count}."
             ));
         }
 

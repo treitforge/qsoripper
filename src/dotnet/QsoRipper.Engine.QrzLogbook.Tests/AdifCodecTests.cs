@@ -11,6 +11,25 @@ namespace QsoRipper.Engine.QrzLogbook.Tests;
 public sealed class AdifCodecTests
 {
     [Fact]
+    public void PortableReferencesSurviveQrzRoundTrip()
+    {
+        const string source = "<CALL:4>W1AW<QSO_DATE:8>20261201<TIME_ON:6>144122<BAND:3>20M<MODE:2>CW"
+            + "<MY_POTA_REF:14>US-9876,K-1234<POTA_REF:7>us-1234<MY_SOTA_REF:10>W7W/KG-001<SOTA_REF:7>invalid<SIG:4>POTA<EOR>";
+        var record = Assert.Single(AdifCodec.ParseAdif(source));
+        Assert.Equal(["US-9876", "K-1234"], record.MyPotaRefs.ToArray());
+        Assert.Equal("US-1234", Assert.Single(record.PotaRefs));
+        record.ExtraFields["pota_ref"] = "K-0011";
+        var output = AdifCodec.SerializeSingleQso(record);
+        Assert.DoesNotContain("K-0011", output, StringComparison.Ordinal);
+        var restored = Assert.Single(AdifCodec.ParseAdif(output));
+        Assert.Equal(record.PotaRefs, restored.PotaRefs);
+        Assert.Equal(record.MyPotaRefs, restored.MyPotaRefs);
+        Assert.Equal("W7W/KG-001", restored.MySotaRef);
+        Assert.Equal("invalid", restored.ExtraFields["SOTA_REF"]);
+        Assert.Equal("POTA", restored.ExtraFields["SIG"]);
+    }
+
+    [Fact]
     public void Parse_marks_portable_import_grids_unverified()
     {
         const string adif = "<CALL:6>W1AW/8<GRIDSQUARE:4>FN31<EOR><CALL:4>W1AW<GRIDSQUARE:4>FN31<EOR><CALL:6>W1AW/8<EOR>";

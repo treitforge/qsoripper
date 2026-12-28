@@ -1761,7 +1761,11 @@ fn encode_message<T: Message>(message: &T) -> Vec<u8> {
 }
 
 fn decode_qso(payload: &[u8]) -> Result<QsoRecord, StorageError> {
-    QsoRecord::decode(payload).map_err(|err| StorageError::CorruptData(err.to_string()))
+    let mut qso =
+        QsoRecord::decode(payload).map_err(|err| StorageError::CorruptData(err.to_string()))?;
+    // Upgrade old records on read. The next write persists the dedicated fields.
+    qsoripper_core::domain::activity::normalize(&mut qso);
+    Ok(qso)
 }
 
 fn prepare_statement<'a>(

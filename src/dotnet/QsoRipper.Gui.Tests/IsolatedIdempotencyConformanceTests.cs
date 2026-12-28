@@ -174,6 +174,10 @@ public sealed class IsolatedIdempotencyConformanceTests
             Mode = Mode.Cw,
             UtcTimestamp = Timestamp.FromDateTimeOffset(new DateTimeOffset(2026, 4, 15, 12, 0, 0, TimeSpan.Zero)),
             Comment = "Isolated idempotency conformance",
+            MyPotaRefs = { "US-9001", "K-0123" },
+            PotaRefs = { "VE-5082@CA-AB", "US-10000" },
+            MySotaRef = "W7W/KG-001",
+            SotaRef = "G/LD-003",
             ExtraFields = { ["APP_Z"] = "\u03a9\nvalue", ["APP_A"] = string.Empty },
         },
     };

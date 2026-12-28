@@ -441,6 +441,7 @@ impl AdifMapper {
         }
 
         qso.lotw_sync_status = derive_lotw_sync_status(&qso).into();
+        crate::domain::activity::normalize(&mut qso);
 
         qso.worked_grid_unverified = qso.worked_callsign.contains('/')
             && qso
@@ -774,9 +775,23 @@ impl AdifMapper {
             }
         }
 
+        if !qso.my_pota_refs.is_empty() {
+            push_field(&mut fields, "MY_POTA_REF", qso.my_pota_refs.join(","));
+        }
+        if !qso.pota_refs.is_empty() {
+            push_field(&mut fields, "POTA_REF", qso.pota_refs.join(","));
+        }
+        if let Some(value) = &qso.my_sota_ref {
+            push_field(&mut fields, "MY_SOTA_REF", value);
+        }
+        if let Some(value) = &qso.sota_ref {
+            push_field(&mut fields, "SOTA_REF", value);
+        }
+
         // Extra fields (round-trip overflow)
         for (k, v) in &qso.extra_fields {
             if k == crate::domain::import::FINGERPRINT_FIELD
+                || crate::domain::activity::overrides(qso, k)
                 || field_is_overridden(qso, station_snapshot.as_ref(), k)
             {
                 continue;

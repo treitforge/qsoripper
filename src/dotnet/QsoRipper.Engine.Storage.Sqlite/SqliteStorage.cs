@@ -13,6 +13,14 @@ namespace QsoRipper.Engine.Storage.Sqlite;
 /// </summary>
 public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapshotStore, IDisposable
 {
+    private static QsoRecord DecodeQso(byte[] bytes)
+    {
+        // Upgrade legacy records on read. The next write persists the dedicated fields.
+        var record = QsoRecord.Parser.ParseFrom(bytes);
+        ActivityReferences.Normalize(record);
+        return record;
+    }
+
     private const string MigrationSql =
         """
         CREATE TABLE IF NOT EXISTS qsos (
@@ -182,7 +190,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             select.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
             select.Parameters.AddWithValue("$local_id", expected.LocalId);
             var payload = select.ExecuteScalar() as byte[];
-            if (payload is null || !QsoRecordEquality.AreEqual(QsoRecord.Parser.ParseFrom(payload), expected))
+            if (payload is null || !QsoRecordEquality.AreEqual(DecodeQso(payload), expected))
             {
                 return new ValueTask<bool>(false);
             }
@@ -211,7 +219,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             select.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
             select.Parameters.AddWithValue("$local_id", expected.LocalId);
             var payload = select.ExecuteScalar() as byte[];
-            if (payload is null || !QsoRecordEquality.AreEqual(QsoRecord.Parser.ParseFrom(payload), expected) ||
+            if (payload is null || !QsoRecordEquality.AreEqual(DecodeQso(payload), expected) ||
                 GetUploadClaimCore(expected.LocalId, CreateSyncProvider.Qrz, transaction) is not null)
             {
                 return ValueTask.FromResult(false);
@@ -253,7 +261,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                     return new ValueTask<QsoRecord?>((QsoRecord?)null);
                 }
 
-                var stored = QsoRecord.Parser.ParseFrom(payload);
+                var stored = DecodeQso(payload);
                 afterRead?.Invoke();
                 afterRead = null;
                 var unchangedSinceUploadStarted = Equals(stored.UpdatedAt, expectedUpdatedAt);
@@ -363,7 +371,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             {
                 return false;
             }
-            var existing = QsoRecord.Parser.ParseFrom(payload);
+            var existing = DecodeQso(payload);
             afterRead?.Invoke();
             afterRead = null;
             if (GetQrzDeleteAttemptCore(localId, null) is not null)
@@ -410,7 +418,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             if (reader.Read())
             {
                 var blob = (byte[])reader["record"];
-                return new ValueTask<QsoRecord?>(QsoRecord.Parser.ParseFrom(blob));
+                return new ValueTask<QsoRecord?>(DecodeQso(blob));
             }
 
             return new ValueTask<QsoRecord?>((QsoRecord?)null);
@@ -510,7 +518,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             while (reader.Read())
             {
                 var blob = (byte[])reader["record"];
-                results.Add(QsoRecord.Parser.ParseFrom(blob));
+                results.Add(DecodeQso(blob));
             }
 
             IReadOnlyList<QsoRecord> readOnly = results;
@@ -562,7 +570,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             while (reader.Read())
             {
                 var blob = (byte[])reader["record"];
-                entries.Add(QsoRecord.Parser.ParseFrom(blob));
+                entries.Add(DecodeQso(blob));
             }
 
             return new ValueTask<QsoHistoryPage>(new QsoHistoryPage(entries, total));
@@ -952,7 +960,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
         using var cmd = _connection.CreateCommand();
         cmd.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
         cmd.Parameters.AddWithValue("$local_id", localId);
-        return cmd.ExecuteScalar() is byte[] payload ? QsoRecord.Parser.ParseFrom(payload) : null;
+        return cmd.ExecuteScalar() is byte[] payload ? DecodeQso(payload) : null;
     }
 
     private static object NullableMsToDbValue(long? value)
@@ -1260,6 +1268,6 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             return null;
         }
         return new LogQsoOperation((byte[])reader.GetValue(0), reader.GetString(1), reader.GetInt32(2), reader.GetInt32(3),
-            reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : QsoRecord.Parser.ParseFrom((byte[])reader.GetValue(5)));
+            reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : DecodeQso((byte[])reader.GetValue(5)));
     }
 }

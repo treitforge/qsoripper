@@ -668,6 +668,18 @@ The ADIF parser (Rust-side edge adapter) converts ADIF fields to/from proto `Qso
 | QSO_COMPLETE | qso_complete | Y/N/NIL/? → `QsoCompletion` enum |
 | MY_ALTITUDE | station_snapshot.altitude_meters | Logging-station altitude in meters (MSL) |
 | MY_GRIDSQUARE_EXT | station_snapshot.gridsquare_ext | Extended grid chars 9-12 |
+| MY_POTA_REF | my_pota_refs | Local parks in source order |
+| POTA_REF | pota_refs | Worked parks in source order |
+| MY_SOTA_REF | my_sota_ref | One local summit |
+| SOTA_REF | sota_ref | One worked summit |
+
+Use the [ADIF 3.1.7](https://www.adif.org/317/ADIF_317.htm) comma separator for a POTA list.
+For example, `US-0001,VE-5082@CA-AB` identifies two parks on one contact.
+Trim each item, convert ASCII letters to uppercase, and keep the first occurrence of each reference.
+Keep the entire original field in `extra_fields` if an item is invalid.
+The dedicated field takes precedence over a legacy copy on export.
+Keep all four `SIG` and `SIG_INFO` fields separate, including the `MY_` variants.
+See the [engine specification](../architecture/engine-specification.md) for syntax and update rules.
 
 **Fields outside `QsoRecord` and its station snapshot** remain in an overflow map.
 Examples include unsupported `MY_` fields, propagation data, and satellite information.

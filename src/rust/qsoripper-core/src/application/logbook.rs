@@ -187,8 +187,8 @@ impl LogbookEngine {
         base: QsoRecord,
         desired: QsoRecord,
     ) -> Result<QsoRecord, LogbookError> {
-        self.merge_qso_update_resolved(base, desired, None, &[])
-            .await
+        // The retry loop holds several full QSO snapshots across storage awaits.
+        Box::pin(self.merge_qso_update_resolved(base, desired, None, &[])).await
     }
 
     /// Merge a QSO with optional choices for the exact conflict snapshot.
@@ -951,6 +951,7 @@ impl AdifImportOutcome {
 }
 
 fn normalize_qso_for_persistence(qso: &mut QsoRecord) {
+    crate::domain::activity::normalize(qso);
     qso.station_callsign = qso.station_callsign.trim().to_uppercase();
     qso.worked_callsign = qso.worked_callsign.trim().to_uppercase();
 }
@@ -1011,6 +1012,9 @@ fn validate_client_coordinates(
 }
 
 fn validate_qso_for_persistence(qso: &QsoRecord) -> Result<(), LogbookError> {
+    if let Some(message) = crate::domain::activity::validation_error(qso) {
+        return Err(LogbookError::Validation(message.into()));
+    }
     if qso.station_callsign.trim().is_empty() {
         return Err(LogbookError::Validation(
             "station_callsign is required.".into(),
@@ -1230,6 +1234,15 @@ fn merge_qso_for_refresh(mut existing: QsoRecord, import: &QsoRecord) -> QsoReco
         import.worked_arrl_section.as_deref(),
     );
 
+    if !import.my_pota_refs.is_empty() {
+        existing.my_pota_refs.clone_from(&import.my_pota_refs);
+    }
+    if !import.pota_refs.is_empty() {
+        existing.pota_refs.clone_from(&import.pota_refs);
+    }
+    merge_optional_str(&mut existing.my_sota_ref, import.my_sota_ref.as_deref());
+    merge_optional_str(&mut existing.sota_ref, import.sota_ref.as_deref());
+
     // Contest fields.
     merge_optional_str(&mut existing.contest_id, import.contest_id.as_deref());
     merge_optional_str(&mut existing.serial_sent, import.serial_sent.as_deref());
@@ -1256,6 +1269,7 @@ fn merge_qso_for_refresh(mut existing: QsoRecord, import: &QsoRecord) -> QsoReco
     for (key, value) in &import.extra_fields {
         existing.extra_fields.insert(key.clone(), value.clone());
     }
+    crate::domain::activity::normalize(&mut existing);
 
     existing.updated_at = Some(now_timestamp());
 

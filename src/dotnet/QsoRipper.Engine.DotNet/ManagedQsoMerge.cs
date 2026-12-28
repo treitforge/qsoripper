@@ -19,7 +19,7 @@ internal static class ManagedQsoMerge
         [12, 18], // start and end
     ];
     private static readonly int[] WorkedDetails =
-        [38, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 58, 59, 100, 101, 102, 103];
+        [38, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 58, 59, 100, 101, 102, 103, 134, 136];
 
     internal sealed record Analysis(QsoRecord Merged, List<QsoMergeConflictGroup> Groups);
 
@@ -156,6 +156,16 @@ internal static class ManagedQsoMerge
 
     private static void CopyField(FieldDescriptor field, QsoRecord source, QsoRecord target)
     {
+        if (field.IsRepeated)
+        {
+            var items = (System.Collections.IList)field.Accessor.GetValue(target);
+            items.Clear();
+            foreach (var item in (System.Collections.IList)field.Accessor.GetValue(source))
+            {
+                items.Add(item);
+            }
+            return;
+        }
         if (field.HasPresence && !field.Accessor.HasValue(source))
         {
             field.Accessor.Clear(target);

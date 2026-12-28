@@ -170,7 +170,8 @@ impl MemoryState {
         Ok(())
     }
 
-    fn put_qso(&mut self, qso: QsoRecord) -> Result<(), StorageError> {
+    fn put_qso(&mut self, mut qso: QsoRecord) -> Result<(), StorageError> {
+        qsoripper_core::domain::activity::normalize(&mut qso);
         self.ensure_import_key(&qso)?;
         self.remove_qso(&qso.local_id);
         for key in ImportKey::keys(&qso) {

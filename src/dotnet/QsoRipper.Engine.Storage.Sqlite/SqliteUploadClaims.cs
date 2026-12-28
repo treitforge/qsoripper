@@ -281,7 +281,7 @@ public sealed partial class SqliteStorage
         using var reader = command.ExecuteReader();
         while (reader.Read())
         {
-            var other = QsoRecord.Parser.ParseFrom((byte[])reader[0]);
+            var other = DecodeQso((byte[])reader[0]);
             if (UploadClaimMetadata.HasQrzLogid(other, qrzLogid))
             {
                 throw new InvalidOperationException("This QRZ log ID is linked to another QSO. Check the remote log.");
@@ -306,12 +306,12 @@ public sealed partial class SqliteStorage
         command.Transaction = transaction;
         command.CommandText = "SELECT record FROM qsos WHERE local_id = $id";
         command.Parameters.AddWithValue("$id", localId);
-        return command.ExecuteScalar() is byte[] bytes ? QsoRecord.Parser.ParseFrom(bytes) : null;
+        return command.ExecuteScalar() is byte[] bytes ? DecodeQso(bytes) : null;
     }
 
     private static UploadClaim ReadClaim(SqliteDataReader reader) => new(reader.GetString(0),
         reader.GetInt32(1) == 1 ? CreateSyncProvider.Qrz : CreateSyncProvider.Lotw,
-        reader.GetString(2), QsoRecord.Parser.ParseFrom((byte[])reader[3]),
+        reader.GetString(2), DecodeQso((byte[])reader[3]),
         new Timestamp { Seconds = reader.GetInt64(4), Nanos = reader.GetInt32(5) },
         reader.IsDBNull(6) ? null : reader.GetString(6));
 

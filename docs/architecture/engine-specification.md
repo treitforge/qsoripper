@@ -593,6 +593,46 @@ The CLI must not copy a callsign lookup grid to a QSO with a slash callsign.
 For other callsigns, the CLI can fill a missing grid.
 It must preserve an explicit grid or an explicit empty value.
 
+**Portable activity references**
+
+Keep one `QsoRecord` and one `local_id` for a physical contact.
+Multiple parks on either side do not change the import identity or the number of records.
+Keep `contest_id` independent of these fields.
+
+| ADIF field | QsoRecord field | Content |
+| --- | --- | --- |
+| `MY_POTA_REF` | `my_pota_refs` | Ordered list of local parks |
+| `POTA_REF` | `pota_refs` | Ordered list of worked parks |
+| `MY_SOTA_REF` | `my_sota_ref` | One optional local summit |
+| `SOTA_REF` | `sota_ref` | One optional worked summit |
+
+Use one string per park in the API.
+Use a comma between parks in ADIF.
+Remove outer ASCII whitespace from each reference and use uppercase ASCII letters.
+Keep leading zeros and location qualifiers.
+Keep the first occurrence of each normalized park in its original order.
+Treat a qualified reference and its unqualified form as different references.
+
+Check the complete normalized string against these patterns.
+
+- POTA uses `[A-Z0-9]{1,4}-[0-9]{4,5}(@[A-Z]{2}-[A-Z0-9]{1,3})?`.
+- SOTA uses `[A-Z0-9]{1,6}/[A-Z0-9]{1,5}-[0-9]{3,5}`.
+
+Reject invalid dedicated fields on create and update.
+Catalog membership is optional.
+Use an empty list or an absent summit to clear a field in a full update.
+In a protected merge, compare each list as one ordered value.
+Do not merge worked references across different worked callsigns.
+
+On ADIF import or storage read, move valid legacy values from `extra_fields` to empty dedicated fields.
+Keep an invalid source field in full in `extra_fields` when no dedicated value exists.
+This includes a list with an empty or invalid item.
+Remove shadow copies when a dedicated value exists.
+An import refresh replaces each supplied valid list or summit and keeps omitted fields.
+Export each standard field once.
+Preserve `SIG`, `SIG_INFO`, `MY_SIG`, and `MY_SIG_INFO` independently in `extra_fields`, including their original whitespace.
+A reference alone does not start an activation or verify the worked grid.
+
 **Import identity and duplicate handling**
 
 The local ID identifies a QSO in the logbook.

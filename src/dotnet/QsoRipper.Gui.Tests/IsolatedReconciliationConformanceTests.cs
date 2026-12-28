@@ -336,8 +336,15 @@ public sealed class IsolatedReconciliationConformanceTests
     private static void AssertPortableReferences(QsoRecord qso)
     {
         Assert.Equal(PortableProducerId, qso.ExtraFields["APP_POTACAT_UUID"]);
-        Assert.Equal("US-1234", qso.ExtraFields["POTA_REF"]);
-        Assert.Equal("W8O/NE-001", qso.ExtraFields["SOTA_REF"]);
+        Assert.Equal(["US-9876", "K-1234"], qso.MyPotaRefs.ToArray());
+        Assert.Equal(["US-1234", "VE-5082@CA-AB"], qso.PotaRefs.ToArray());
+        Assert.Equal("W7W/KG-001", qso.MySotaRef);
+        Assert.Equal("W8O/NE-001", qso.SotaRef);
+        Assert.Equal("  Mixed Case  ", qso.ExtraFields["SIG_INFO"]);
+        Assert.DoesNotContain("POTA_REF", qso.ExtraFields.Keys);
+        Assert.DoesNotContain("MY_POTA_REF", qso.ExtraFields.Keys);
+        Assert.DoesNotContain("MY_SOTA_REF", qso.ExtraFields.Keys);
+        Assert.DoesNotContain("SOTA_REF", qso.ExtraFields.Keys);
     }
 
     private static async Task<QsoRecord> ImportPortable(LogbookService.LogbookServiceClient client)
@@ -346,7 +353,8 @@ public sealed class IsolatedReconciliationConformanceTests
         // Preserve a legacy band mismatch during import, an engine switch, and an unrelated edit.
         // A reference alone cannot verify that the supplied grid belongs to the operation.
         var adif = "<CALL:6>W1AW/8<GRIDSQUARE:4>FN31<QSO_DATE:8>20260415<TIME_ON:6>120000<BAND:3>20M<FREQ:8>7.100123<MODE:2>CW"
-            + $"<APP_POTACAT_UUID:36>{PortableProducerId}<POTA_REF:7>US-1234<SOTA_REF:10>W8O/NE-001<EOR>";
+            + $"<APP_POTACAT_UUID:36>{PortableProducerId}<POTA_REF:21>US-1234,VE-5082@CA-AB<SOTA_REF:10>W8O/NE-001"
+            + "<MY_POTA_REF:14>US-9876,K-1234<MY_SOTA_REF:10>W7W/KG-001<SIG_INFO:14>  Mixed Case  <EOR>";
         await import.RequestStream.WriteAsync(new ImportAdifRequest { Chunk = new AdifChunk { Data = ByteString.CopyFromUtf8(adif) } });
         await import.RequestStream.CompleteAsync();
         var response = await import.ResponseAsync;

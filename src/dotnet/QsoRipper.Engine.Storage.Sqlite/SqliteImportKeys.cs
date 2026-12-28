@@ -24,7 +24,7 @@ public sealed partial class SqliteStorage
             var rows = new List<QsoRecord>(2);
             while (reader.Read())
             {
-                rows.Add(QsoRecord.Parser.ParseFrom((byte[])reader[0]));
+                rows.Add(DecodeQso((byte[])reader[0]));
             }
             return ValueTask.FromResult<IReadOnlyList<QsoRecord>>(rows);
         }
@@ -108,7 +108,7 @@ public sealed partial class SqliteStorage
                 while (reader.Read())
                 {
                     last = reader.GetInt64(0);
-                    batch.Add((last, QsoRecord.Parser.ParseFrom((byte[])reader[1])));
+                    batch.Add((last, DecodeQso((byte[])reader[1])));
                 }
             }
             if (batch.Count == 0)

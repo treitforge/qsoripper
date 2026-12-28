@@ -166,6 +166,10 @@ This RPC gives a client a safe way to retry an uncertain local create. The clien
 
 The engine rejects a different logbook identity with `FAILED_PRECONDITION`. It computes the version-one SHA-256 digest from the complete submitted QSO and the sync flags. The digest uses the `qsoripper-log-once-v1` prefix, canonical protobuf field order, and sorted map entries. The operation UUID and logbook UUID are not part of the digest.
 
+Keep the submitted order of repeated fields when calculating the digest.
+This includes both POTA lists.
+Do not include the current station profile or a server-selected location in the request digest.
+
 The engine commits the QSO and operation journal entry in one storage transaction. It returns `INSERTED` for the first commit. A retry with the same UUID and digest returns `REPLAYED` and the original local ID. A retry with the same UUID and a different digest returns `ALREADY_EXISTS`. Replay does not require an active station and does not repeat remote sync.
 
 If QSO validation fails, the engine can atomically record a rejected operation instead of creating a QSO. It returns `REJECTED` only when the journal proves that the operation cannot create a QSO. Concurrent requests with the same UUID return the result that won the storage transaction. A retry of a rejected operation returns `REJECTED`. The client can discard its pending request after a valid `REJECTED` response and submit a corrected QSO with a new operation UUID. A rejected response has an empty local ID and unspecified QSO and sync states. It has no remote ID or error fields. Errors do not prove rejection and leave the save status unknown.
@@ -1385,7 +1389,8 @@ Activates a saved profile as the current station context.
 Returns the currently active station context.
 
 **Behavior:**
-- Return an `ActiveStationContext` containing the resolved station profile (accounting for any session override) and the profile name.
+- Return the saved station profile, any session override, and the effective profile in `ActiveStationContext`.
+- Apply a selected activity location last. See section 3.13.
 - If no active profile is set, return an empty context (not an error).
 
 #### SetSessionStationProfileOverride
@@ -1670,6 +1675,117 @@ Streams real-time events (log entries, metrics, vector state changes) from a run
 #### ListStressProfiles
 
 Returns available stress test profiles.
+
+### 3.13 ActivityCatalogService
+
+The [service contract](../../proto/services/activity_catalog_service.proto) defines seven unary RPCs.
+Each engine supplies a POTA catalog and a SOTA catalog.
+Access to a catalog does not require a station profile.
+Supply one `ActivityProgram` per request, except for `ClearActivityLocation`.
+Use `INVALID_ARGUMENT` for an unspecified or unknown program.
+
+| RPC | Request | Response | Result |
+| --- | --- | --- | --- |
+| `LookupActivity` | `LookupActivityRequest` | `LookupActivityResponse` | One optional `location` |
+| `SearchActivities` | `SearchActivitiesRequest` | `SearchActivitiesResponse` | Ordered `locations` |
+| `NearbyActivities` | `NearbyActivitiesRequest` | `NearbyActivitiesResponse` | Ordered `results` with distance and initial bearing |
+| `GetActivityCatalogStatus` | `GetActivityCatalogStatusRequest` | `GetActivityCatalogStatusResponse` | Current `status` |
+| `RefreshActivityCatalog` | `RefreshActivityCatalogRequest` | `RefreshActivityCatalogResponse` | Updated `status` |
+| `SelectActivityLocation` | `SelectActivityLocationRequest` | `SelectActivityLocationResponse` | New station `context` |
+| `ClearActivityLocation` | `ClearActivityLocationRequest` | `ClearActivityLocationResponse` | Restored station `context` |
+
+#### Catalog lookup
+
+Each `ActivityLocation` contains a program, reference, display name, region, source, and source version.
+Include the association and elevation in meters when available.
+Use valid WGS84 coordinates only.
+Keep a supplied valid Maidenhead grid in uppercase.
+Otherwise, derive a six-character grid from valid coordinates.
+Use the last cell at the positive latitude or longitude limit.
+Keep sites without coordinates available for reference and name searches.
+
+For lookup and selection, accept one reference of at most 64 bytes.
+Apply the syntax and normalization rules in section 3.2.
+Match a POTA qualifier only if the park includes that subdivision.
+Keep the qualifier in the returned reference.
+An unknown valid reference returns an absent `location`.
+Empty catalogs return no matches.
+
+For search, require 1 to 128 UTF-8 bytes with visible content and no control characters.
+Trim outer whitespace.
+Compare without regard to case.
+Return an exact reference first, then reference prefixes, then names that contain the search text.
+Sort each group by reference.
+Return each match once.
+
+For nearby results, use the supplied `GeoPoint` or the effective station coordinates.
+If the station has only a grid, use its center.
+Return `FAILED_PRECONDITION` if the engine cannot determine the origin.
+Use a finite radius above zero and at most 1000 km.
+The default radius is 100 km.
+Exclude sites without coordinates.
+Use the great-circle geometry in section 3.10.
+Sort by increasing distance, then by reference.
+Omit the bearing if it is undefined.
+
+For both searches, use 20 results when `limit` is zero.
+Reject limits above 100.
+Return `INVALID_ARGUMENT` for invalid references, queries, coordinates, radii, or limits.
+Return `RESOURCE_EXHAUSTED` when four searches are already in progress.
+
+#### Refresh and recovery
+
+Only an explicit refresh can contact a provider.
+Read the official CSV or an operator-supplied local file.
+Keep active parks and summits valid on the UTC date of refresh.
+Keep the first valid row per reference.
+Reject empty catalogs, invalid file structure, and data above the [deployment limits](../integrations/activity-catalog.md).
+Do not store activation callsigns or other unused provider fields.
+
+Use one versioned `ActivityCatalogSnapshot` file per program.
+Keep the 32-byte SHA-256 checksum of the protobuf payload before that payload.
+Share the source and version across the entries in each file.
+Add them to each returned location.
+The source version is the lowercase SHA-256 digest of the original CSV bytes.
+Validate the cache on the first request.
+Replace the file atomically before publishing the new data.
+Keep the previous snapshot available during refresh.
+Do not schedule a second refresh of the same program while one is in progress.
+
+Report the source, version, entry count, UTC time of the last success, and refresh state.
+Report a missing cache or a cache at least seven days old as stale.
+Report a future timestamp as stale.
+Permit stale lookups and selection.
+A corrupt cache gives an empty result and a status error.
+On refresh failure, return the last good status with a sanitized `last_error`.
+Clear this process error on success.
+Never require a cache read, a refresh, or a network request to save a contact.
+
+#### Operating location
+
+Selection requires a matching local record, valid coordinates, and an active profile.
+Return `NOT_FOUND` for a missing site.
+Return `FAILED_PRECONDITION` for missing coordinates or profile.
+Keep the previous selection on failure.
+
+Copy the selected record to `ActiveStationContext.activity_location` for this engine process.
+Use its coordinates and grid in `effective_active_profile` and the runtime snapshot.
+Keep the profile label, station callsign, and operator identity.
+Omit home address fields and zones.
+Use this effective origin for distance, bearing, and maps.
+Keep the persisted profile and the session profile unchanged.
+
+For `LogQso` and the first successful `LogQsoOnce`, copy the site to `station_snapshot.activity_location`.
+Include its grid, coordinates, and available elevation in the station snapshot.
+Fill an empty local reference field for the selected program.
+Keep explicit references and their order.
+Never infer a worked location from a local selection or a reference alone.
+An ADIF import does not inherit the selection.
+
+Refresh, replay, later profile changes, and unrelated edits do not replace saved location history.
+Clear the selection on request, engine restart, or a change to the underlying effective station profile.
+Clearing has no effect on the saved log.
+The selection does not create a durable activation session.
 
 ---
 
@@ -2638,6 +2754,7 @@ Both engines currently report the following capabilities:
 | `lookup-stream` | Streaming callsign lookup |
 | `setup` | First-run setup wizard |
 | `station-profiles` | Station profile management |
+| `activity-catalog` | Offline POTA and SOTA catalogs and local site selection |
 | `runtime-config` | Runtime configuration updates |
 | `rig-control` | rigctld integration |
 | `space-weather` | NOAA space weather data |

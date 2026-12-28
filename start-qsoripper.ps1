@@ -19,7 +19,9 @@ param(
     [switch]$SkipBuild,
     [switch]$ForceRestart,
     [string]$RuntimeDirectory = (Join-Path $PSScriptRoot 'artifacts' 'run'),
-    [switch]$Isolated
+    [switch]$Isolated,
+    [string]$PotaCatalogFile,
+    [string]$SotaCatalogFile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -804,6 +806,12 @@ foreach ($entry in $profile.EnvironmentTemplates.GetEnumerator()) {
 if ($Isolated) {
     # Keep isolated engines separate from the user's platform credential store.
     $environmentOverrides['QSORIPPER_DISABLE_SYSTEM_SECRET_STORE'] = '1'
+}
+if (-not [string]::IsNullOrWhiteSpace($PotaCatalogFile)) {
+    $environmentOverrides['QSORIPPER_POTA_CATALOG_FILE'] = [IO.Path]::GetFullPath($PotaCatalogFile)
+}
+if (-not [string]::IsNullOrWhiteSpace($SotaCatalogFile)) {
+    $environmentOverrides['QSORIPPER_SOTA_CATALOG_FILE'] = [IO.Path]::GetFullPath($SotaCatalogFile)
 }
 
 if (-not (Test-Path -LiteralPath $filePath) -and $filePath -notin @('cargo', 'dotnet')) {

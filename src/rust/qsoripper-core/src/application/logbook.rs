@@ -7,7 +7,8 @@ use crate::domain::station::{
 };
 use crate::domain::validation::ContactFields;
 use crate::proto::qsoripper::domain::{
-    Band, LotwSyncStatus, Mode, QslStatus, QsoRecord, StationProfile, SyncStatus,
+    ActivityLocation, ActivityProgram, Band, LotwSyncStatus, Mode, QslStatus, QsoRecord,
+    StationProfile, SyncStatus,
 };
 use crate::storage::{
     DeletedRecordsFilter, EngineStorage, LogbookCounts, QsoListQuery, StorageError, SyncMetadata,
@@ -27,13 +28,24 @@ pub const IMPORT_IDENTITY_CONFLICT: &str =
 #[derive(Clone)]
 pub struct LogbookEngine {
     storage: Arc<dyn EngineStorage>,
+    activity_location: Option<Arc<ActivityLocation>>,
 }
 
 impl LogbookEngine {
     /// Create a logbook engine backed by the provided storage implementation.
     #[must_use]
     pub fn new(storage: Arc<dyn EngineStorage>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            activity_location: None,
+        }
+    }
+
+    /// Attach the selected local site to new operator saves only.
+    #[must_use]
+    pub fn with_activity_location(mut self, location: Option<Arc<ActivityLocation>>) -> Self {
+        self.activity_location = location;
+        self
     }
 
     /// Return the active storage backend name for diagnostics and startup logs.
@@ -88,7 +100,7 @@ impl LogbookEngine {
         qso: QsoRecord,
         active_station_profile: Option<&crate::proto::qsoripper::domain::StationProfile>,
     ) -> Result<QsoRecord, LogbookError> {
-        let qso = Self::prepare_log_qso_with_station_profile(qso, active_station_profile)?;
+        let qso = self.prepare_log_qso_with_station_profile(qso, active_station_profile)?;
         self.storage.logbook().insert_qso(&qso).await?;
         Ok(qso)
     }
@@ -98,6 +110,7 @@ impl LogbookEngine {
     /// # Errors
     /// Returns an error when station context or required values are missing.
     pub fn prepare_log_qso_with_station_profile(
+        &self,
         mut qso: QsoRecord,
         active_station_profile: Option<&crate::proto::qsoripper::domain::StationProfile>,
     ) -> Result<QsoRecord, LogbookError> {
@@ -125,6 +138,21 @@ impl LogbookEngine {
 
         materialize_station_snapshot_for_create(&mut qso, Some(active_station_profile));
         normalize_qso_for_persistence(&mut qso);
+        if let (Some(site), Some(snapshot)) =
+            (self.activity_location.as_deref(), &mut qso.station_snapshot)
+        {
+            snapshot.activity_location = Some(Box::new(site.clone()));
+            snapshot.altitude_meters = site.altitude_meters;
+            match site.program() {
+                ActivityProgram::Pota if qso.my_pota_refs.is_empty() => {
+                    qso.my_pota_refs.push(site.reference.clone());
+                }
+                ActivityProgram::Sota if qso.my_sota_ref.is_none() => {
+                    qso.my_sota_ref = Some(site.reference.clone());
+                }
+                _ => {}
+            }
+        }
         validate_qso_for_persistence(&qso)?;
         validate_client_coordinates(&qso, None)?;
         ContactFields::from(&qso)

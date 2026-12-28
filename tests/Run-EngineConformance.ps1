@@ -114,7 +114,7 @@ function Assert-ProtectedMergeConformance {
     param(
         [string]$ConfigPath,
         [string]$Storage,
-        [ValidateSet('merge', 'once', 'reconciliation')][string]$TestKind = 'merge',
+        [ValidateSet('merge', 'once', 'reconciliation', 'activity')][string]$TestKind = 'merge',
         [string]$Phase = '',
         [string]$StatePath = ''
     )
@@ -128,6 +128,7 @@ function Assert-ProtectedMergeConformance {
     $testFilter = switch ($TestKind) {
         'once' { 'FullyQualifiedName~IsolatedIdempotencyConformanceTests' }
         'reconciliation' { 'FullyQualifiedName~IsolatedReconciliationConformanceTests' }
+        'activity' { 'FullyQualifiedName~IsolatedActivityConformanceTests' }
         default { 'FullyQualifiedName~IsolatedMergeConformanceTests' }
     }
     foreach ($argument in @('vstest', $guiTestDll, "--TestCaseFilter:$testFilter")) {
@@ -322,7 +323,8 @@ function Start-TestEngine {
         [string]$EngineProfile,
         [string]$ConfigPath,
         [string]$Storage,
-        [string]$SqlitePath
+        [string]$SqlitePath,
+        [switch]$OfflineCatalog
     )
 
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -334,8 +336,11 @@ function Start-TestEngine {
         $listener.Stop()
     }
 
+    $sourceDirectory = if ($OfflineCatalog) { Join-Path $runDirectory 'offline' } else { Join-Path $PSScriptRoot 'fixtures' }
     $parameters = @{
         Engine = $EngineProfile
+        PotaCatalogFile = Join-Path $sourceDirectory 'activity_pota.csv'
+        SotaCatalogFile = Join-Path $sourceDirectory 'activity_sota.csv'
         ConfigPath = $ConfigPath
         ListenAddress = $listenAddress
         RuntimeDirectory = $engineRuntimeDirectory
@@ -634,6 +639,8 @@ function Invoke-ConformanceScenario {
     Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage
     Write-Step "Checking idempotent saves against $EngineProfile ($Storage)"
     Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'once'
+    Write-Step "Checking offline activity locations against $EngineProfile ($Storage)"
+    Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'activity'
 
     return [pscustomobject]@{
         EngineProfile = $EngineProfile
@@ -677,10 +684,12 @@ function Assert-SharedSetupRoundTrip {
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'once' -Phase 'seed' -StatePath $operationState
     Write-Step "Seeding upload reconciliation and portable grid with $FirstEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'reconciliation' -Phase 'seed' -StatePath $operationState
+    Write-Step "Saving activity catalogs and portable contacts with $FirstEngineProfile"
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activity' -Phase 'seed' -StatePath $operationState
     Stop-TestEngine
 
     Write-Step "Verifying shared setup on $SecondEngineProfile"
-    $null = Start-TestEngine -EngineProfile $SecondEngineProfile -ConfigPath $configPath -Storage '' -SqlitePath ''
+    $null = Start-TestEngine -EngineProfile $SecondEngineProfile -ConfigPath $configPath -Storage '' -SqlitePath '' -OfflineCatalog
     $statusResult = Invoke-Cli -Arguments @('--engine', $SecondEngineProfile, 'setup', '--status', '--json')
     Assert-CommandSucceeded -Result $statusResult -Description "$SecondEngineProfile setup --status round-trip"
     $statusJson = $statusResult.StdOut | ConvertFrom-Json
@@ -716,6 +725,8 @@ function Assert-SharedSetupRoundTrip {
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'once' -Phase 'replay' -StatePath $operationState
     Write-Step "Checking upload reconciliation and portable grid with $SecondEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'reconciliation' -Phase 'replay' -StatePath $operationState
+    Write-Step "Checking offline catalogs and portable contacts with $SecondEngineProfile"
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activity' -Phase 'replay' -StatePath $operationState
 
     Stop-TestEngine
 }

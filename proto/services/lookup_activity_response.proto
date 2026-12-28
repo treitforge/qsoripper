@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/activity_location.proto";
+
+message LookupActivityResponse {
+  qsoripper.domain.ActivityLocation location = 1;
+}

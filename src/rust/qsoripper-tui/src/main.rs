@@ -5646,6 +5646,7 @@ mod tests {
                     arrl_section: Some("WWA".to_string()),
                     altitude_meters: None,
                     gridsquare_ext: None,
+                    activity_location: None,
                 }),
                 comment: Some("solid copy".to_string()),
                 notes: Some("first QSO with W1AW".to_string()),

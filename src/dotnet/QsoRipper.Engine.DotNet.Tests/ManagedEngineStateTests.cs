@@ -2391,7 +2391,7 @@ public sealed class ManagedEngineStateTests : IDisposable
         }
     }
 
-    private sealed class TestServerCallContext(CancellationToken cancellationToken = default) : ServerCallContext
+    internal sealed class TestServerCallContext(CancellationToken cancellationToken = default) : ServerCallContext
     {
         private readonly Metadata _responseTrailers = [];
         private readonly Dictionary<object, object> _userState = [];

@@ -16,6 +16,7 @@ The Rust TUI and the .NET clients use these contracts independently.
 | **EngineService** | Engine identity, version, and runtime capability discovery | [`proto/services/engine_service.proto`](../../proto/services/engine_service.proto) |
 | **SetupService** | First-run setup, persisted config status, bootstrap storage/station defaults | [setup-service.md](setup-service.md) |
 | **StationProfileService** | Persisted station profile CRUD, active selection, bounded session override state | [station-profile-service.md](station-profile-service.md) |
+| **ActivityCatalogService** | POTA and SOTA lookup, nearby sites, refresh, and temporary location | [Activity catalog](../integrations/activity-catalog.md) |
 | **LookupService** | Callsign lookups - single, streaming, batch, cached, DXCC | [lookup-service.md](lookup-service.md) |
 | **LogbookService** | QSO CRUD, QRZ logbook sync, ADIF import/export | [logbook-service.md](logbook-service.md) |
 | **DeveloperControlService** | Developer-only runtime config overrides and diagnostics | [`proto/services/developer_control_service.proto`](../../proto/services/developer_control_service.proto) |

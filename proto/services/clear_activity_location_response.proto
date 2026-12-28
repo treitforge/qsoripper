@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "services/active_station_context.proto";
+
+message ClearActivityLocationResponse {
+  ActiveStationContext context = 1;
+}

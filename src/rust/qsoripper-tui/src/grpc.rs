@@ -1152,6 +1152,7 @@ fn station_snapshot_from_form(form: &LogForm) -> anyhow::Result<Option<StationSn
         arrl_section: opt_string(&form.snapshot_arrl_section),
         altitude_meters: None,
         gridsquare_ext: None,
+        activity_location: None,
     }))
 }
 

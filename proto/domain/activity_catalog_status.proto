@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package qsoripper.domain;
+
+option csharp_namespace = "QsoRipper.Domain";
+
+import "domain/activity_program.proto";
+import "google/protobuf/timestamp.proto";
+
+message ActivityCatalogStatus {
+  ActivityProgram program = 1;
+  string source = 2;
+  string source_version = 3;
+  google.protobuf.Timestamp last_success = 4;
+  optional string last_error = 5;
+  uint32 location_count = 6;
+  bool stale = 7;
+  bool refreshing = 8;
+}

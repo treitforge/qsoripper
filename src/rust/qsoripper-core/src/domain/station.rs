@@ -21,6 +21,7 @@ pub fn station_snapshot_from_profile(profile: &StationProfile) -> Option<Station
         longitude: profile.longitude,
         altitude_meters: None,
         gridsquare_ext: None,
+        activity_location: None,
         arrl_section: normalize_optional_string(profile.arrl_section.as_deref()),
     };
     normalize_station_snapshot(&mut snapshot);

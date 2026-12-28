@@ -342,6 +342,7 @@ internal sealed partial class ManagedEngineState
                 "lookup-stream",
                 "setup",
                 "station-profiles",
+                "activity-catalog",
                 "runtime-config",
                 "rig-control",
                 "contest-calendar",
@@ -616,6 +617,7 @@ internal sealed partial class ManagedEngineState
         lock (_gate)
         {
             _sessionOverrideProfile = NormalizeStationProfile(profile);
+            CheckActivityProfileNoLock();
             return BuildActiveStationContextNoLock();
         }
     }
@@ -625,6 +627,7 @@ internal sealed partial class ManagedEngineState
         lock (_gate)
         {
             _sessionOverrideProfile = null;
+            CheckActivityProfileNoLock();
             return BuildActiveStationContextNoLock();
         }
     }
@@ -662,8 +665,8 @@ internal sealed partial class ManagedEngineState
             qso.CreatedAt = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
             qso.UpdatedAt = qso.CreatedAt.Clone();
 
-            ApplyStationContextNoLock(qso);
             ManagedQsoParity.NormalizeQsoForPersistence(qso);
+            ApplyStationContextNoLock(qso);
             ValidateQsoNoLock(qso);
             ManagedQsoParity.ValidateClientFields(qso, null);
 
@@ -734,8 +737,8 @@ internal sealed partial class ManagedEngineState
             qso.WorkedGridUnverified = false;
             qso.CreatedAt = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
             qso.UpdatedAt = qso.CreatedAt.Clone();
-            ApplyStationContextNoLock(qso);
             ManagedQsoParity.NormalizeQsoForPersistence(qso);
+            ApplyStationContextNoLock(qso);
             try
             {
                 ValidateQsoNoLock(qso);
@@ -1443,7 +1446,7 @@ internal sealed partial class ManagedEngineState
             var response = new ImportAdifResponse();
             uint unverifiedGridCount = 0;
             var affected = new List<WsjtxImportedQsoRef>();
-            var activeStationProfile = GetEffectiveActiveProfileNoLock();
+            var activeStationProfile = GetBaseProfileNoLock();
 
             for (var index = 0; index < qsos.Count; index++)
             {
@@ -2219,6 +2222,7 @@ internal sealed partial class ManagedEngineState
             EffectiveActiveProfile = effectiveActive.Clone(),
             HasSessionOverride = _sessionOverrideProfile is not null,
             SessionOverrideProfile = _sessionOverrideProfile?.Clone() ?? new StationProfile(),
+            ActivityLocation = _activity?.Site.Clone(),
         };
 
         if (!string.IsNullOrWhiteSpace(_activeProfileId))
@@ -2267,13 +2271,14 @@ internal sealed partial class ManagedEngineState
         return stored is null ? null : ParseProtoOrDefault<StationProfile>(stored.ProfileJson);
     }
 
-    private StationProfile? GetEffectiveActiveProfileNoLock()
+    private StationProfile? GetBaseProfileNoLock()
     {
         return _sessionOverrideProfile?.Clone() ?? GetPersistedActiveProfileNoLock();
     }
 
     private void SyncPersistedProfilesNoLock()
     {
+        CheckActivityProfileNoLock();
         _persistedSetup.ActiveProfileId = _activeProfileId;
         _persistedSetup.StationProfiles.Clear();
 
@@ -2321,17 +2326,6 @@ internal sealed partial class ManagedEngineState
     private bool IsSqliteBackendNoLock()
     {
         return string.Equals(_storage.BackendName, "sqlite", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private void ApplyStationContextNoLock(QsoRecord qso, QsoRecord? existing = null)
-    {
-        if (existing is null)
-        {
-            ManagedQsoParity.MaterializeStationSnapshotForCreate(qso, GetEffectiveActiveProfileNoLock());
-            return;
-        }
-
-        ManagedQsoParity.MaterializeStationSnapshotForUpdate(qso, existing);
     }
 
     private static void ValidateQsoNoLock(QsoRecord qso)

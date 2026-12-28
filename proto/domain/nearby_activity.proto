@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package qsoripper.domain;
+
+option csharp_namespace = "QsoRipper.Domain";
+
+import "domain/activity_location.proto";
+
+message NearbyActivity {
+  ActivityLocation location = 1;
+  double distance_km = 2;
+  optional double bearing_degrees = 3;
+}

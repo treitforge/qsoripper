@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package qsoripper.domain;
+
+option csharp_namespace = "QsoRipper.Domain";
+
+import "domain/activity_program.proto";
+import "domain/geo_point.proto";
+
+// A portable site with provider metadata. This does not verify a worked station.
+message ActivityLocation {
+  ActivityProgram program = 1;
+  string reference = 2;
+  string display_name = 3;
+  string region = 4;
+  string association = 5;
+  GeoPoint coordinates = 6;
+  string grid = 7;
+  optional double altitude_meters = 8;
+  string source = 9;
+  string source_version = 10;
+}

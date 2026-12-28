@@ -532,13 +532,13 @@ impl SetupState {
         })
     }
 
-    async fn active_station_context(
+    pub(crate) async fn active_station_context(
         &self,
         runtime_config: &RuntimeConfigManager,
     ) -> ActiveStationContext {
         let persisted_config = self.persisted_config.read().await.clone();
         let session_override_profile = runtime_config.session_station_profile_override().await;
-        let effective_active_profile = runtime_config.effective_station_profile().await;
+        let (effective_active_profile, activity_location) = runtime_config.station_context().await;
         let mut warnings = Vec::new();
         if persisted_config.is_none() {
             warnings.push("Persisted setup does not exist yet.".to_string());
@@ -557,6 +557,7 @@ impl SetupState {
                 .as_ref()
                 .and_then(PersistedSetupConfig::station_profile),
             effective_active_profile,
+            activity_location,
             has_session_override: session_override_profile.is_some(),
             session_override_profile,
             warnings,

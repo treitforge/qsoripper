@@ -42,7 +42,7 @@ This service follows the same protobuf 1-1-1 rule as the rest of the engine surf
 | Payload | Purpose |
 |---|---|
 | `StationProfileRecord` | A persisted profile plus its `profile_id` and `is_active` status |
-| `ActiveStationContext` | Persisted active profile, effective active profile, optional session override, and warnings |
+| `ActiveStationContext` | Saved profile, effective profile, optional session override, selected activity location, and warnings |
 
 ### Response envelopes
 
@@ -58,6 +58,11 @@ This service follows the same protobuf 1-1-1 rule as the rest of the engine surf
 | `ClearSessionStationProfileOverride` | `ClearSessionStationProfileOverrideResponse` | `context` |
 
 ## Notes
+
+Use `effective_active_profile` as the map origin.
+It includes the selected local park or summit.
+Read `activity_location` for the reference and source.
+See [ActivityCatalogService](../integrations/activity-catalog.md) for selection and reset behavior.
 
 - `SaveStationProfile`, `DeleteStationProfile`, and `SetActiveStationProfile` require persisted setup to already exist. Run `SetupService.SaveSetup` first.
 - When a save request omits `profile_id`, the server generates it from profile metadata.

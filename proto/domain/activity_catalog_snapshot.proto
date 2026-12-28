@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package qsoripper.domain;
+
+option csharp_namespace = "QsoRipper.Domain";
+
+import "domain/activity_location.proto";
+import "domain/activity_program.proto";
+import "google/protobuf/timestamp.proto";
+
+// Shared disk cache. Entries inherit the source and source version from this snapshot.
+message ActivityCatalogSnapshot {
+  ActivityProgram program = 1;
+  string source = 2;
+  string source_version = 3;
+  google.protobuf.Timestamp refreshed_at = 4;
+  repeated ActivityLocation locations = 5;
+}

@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/activity_program.proto";
+
+message LookupActivityRequest {
+  qsoripper.domain.ActivityProgram program = 1;
+  string reference = 2;
+}

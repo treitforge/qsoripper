@@ -102,6 +102,18 @@ The core QSO (contact) entity. Every logged contact is a QsoRecord.
 - **Sync**: sync_status (local_only → synced → modified → conflict)
 - **ADIF overflow**: extra_fields map preserves unrecognized ADIF fields for lossless round-trip
 
+Keep POTA references in the ordered lists `my_pota_refs` and `pota_refs`.
+Keep one summit per station in `my_sota_ref` and `sota_ref`.
+Multiple references describe one physical QSO.
+They do not change `local_id`.
+
+### ActivityLocation (`activity_location.proto`)
+
+An `ActivityLocation` describes one park or summit and its data source.
+The engine copies a local selection into `ActiveStationContext` and each new QSO station snapshot.
+The permanent `StationProfile` remains independent of the selection.
+See the [catalog contract](engine-specification.md#313-activitycatalogservice).
+
 ### LookupResult (`lookup_result.proto`)
 
 Wraps the async state machine for callsign lookups:

@@ -20,7 +20,7 @@ use qsoripper_core::lookup::{
     QRZ_MAX_RETRIES_ENV_VAR, QRZ_USER_AGENT_ENV_VAR, QRZ_XML_BASE_URL_ENV_VAR,
     QRZ_XML_CAPTURE_ONLY_ENV_VAR, QRZ_XML_PASSWORD_ENV_VAR, QRZ_XML_USERNAME_ENV_VAR,
 };
-use qsoripper_core::proto::qsoripper::domain::StationProfile;
+use qsoripper_core::proto::qsoripper::domain::{ActivityLocation, StationProfile};
 use qsoripper_core::proto::qsoripper::services::{
     ApplyRuntimeConfigRequest, ResetRuntimeConfigRequest, RuntimeConfigDefinition,
     RuntimeConfigMutation, RuntimeConfigMutationKind, RuntimeConfigSnapshot, RuntimeConfigValue,
@@ -113,6 +113,27 @@ struct RuntimeBindings {
     rig_control_monitor: Arc<RigControlMonitor>,
     lookup_provider_summary: String,
     active_station_profile: Option<StationProfile>,
+    activity_location: Option<Arc<ActivityLocation>>,
+}
+
+impl RuntimeBindings {
+    fn effective_profile(&self) -> Option<StationProfile> {
+        let base = self.active_station_profile.as_ref()?;
+        let Some(site) = self.activity_location.as_deref() else {
+            return Some(base.clone());
+        };
+        // A portable site cannot inherit the home county, zones or country.
+        Some(StationProfile {
+            profile_name: base.profile_name.clone(),
+            station_callsign: base.station_callsign.clone(),
+            operator_callsign: base.operator_callsign.clone(),
+            operator_name: base.operator_name.clone(),
+            grid: Some(site.grid.clone()),
+            latitude: site.coordinates.as_ref().map(|p| p.latitude),
+            longitude: site.coordinates.as_ref().map(|p| p.longitude),
+            ..StationProfile::default()
+        })
+    }
 }
 
 pub(crate) struct RuntimeConfigManager {
@@ -215,6 +236,39 @@ impl RuntimeConfigManager {
         (
             LogbookEngine::new(Arc::clone(&bindings.storage)),
             bindings.active_station_profile.clone(),
+        )
+    }
+
+    // Read storage, location, and profile together. Historical imports use logbook_context.
+    pub(crate) async fn create_context(&self) -> (LogbookEngine, Option<StationProfile>) {
+        let bindings = self.bindings.read().await;
+        (
+            LogbookEngine::new(Arc::clone(&bindings.storage))
+                .with_activity_location(bindings.activity_location.clone()),
+            bindings.effective_profile(),
+        )
+    }
+
+    pub(crate) async fn select_activity(
+        &self,
+        site: Option<ActivityLocation>,
+    ) -> Result<(), &'static str> {
+        let _update = self.update.lock().await;
+        let mut bindings = self.bindings.write().await;
+        if site.is_some() && bindings.active_station_profile.is_none() {
+            return Err("Select a station profile first.");
+        }
+        bindings.activity_location = site.map(Arc::new);
+        Ok(())
+    }
+
+    pub(crate) async fn station_context(
+        &self,
+    ) -> (Option<StationProfile>, Option<ActivityLocation>) {
+        let bindings = self.bindings.read().await;
+        (
+            bindings.effective_profile(),
+            bindings.activity_location.as_deref().cloned(),
         )
     }
 
@@ -339,7 +393,7 @@ impl RuntimeConfigManager {
     }
 
     pub(crate) async fn effective_station_profile(&self) -> Option<StationProfile> {
-        self.bindings.read().await.active_station_profile.clone()
+        self.bindings.read().await.effective_profile()
     }
 
     async fn updated_bindings(
@@ -1213,6 +1267,12 @@ fn build_runtime_bindings(
     let space_weather_monitor = build_space_weather_monitor(values);
     let rig_control_monitor = build_rig_control_monitor(values);
     let active_station_profile = build_active_station_profile(values)?;
+    let activity_location = current
+        .filter(|old| {
+            old.active_station_profile == active_station_profile
+                && Arc::ptr_eq(&old.storage, &storage)
+        })
+        .and_then(|old| old.activity_location.clone());
 
     Ok(RuntimeBindings {
         storage,
@@ -1223,6 +1283,7 @@ fn build_runtime_bindings(
         rig_control_monitor,
         lookup_provider_summary,
         active_station_profile,
+        activity_location,
     })
 }
 
@@ -1528,7 +1589,7 @@ fn build_snapshot(
         active_storage_backend: active_storage_backend.to_owned(),
         lookup_provider_summary: bindings.lookup_provider_summary.clone(),
         warnings,
-        active_station_profile: bindings.active_station_profile.clone(),
+        active_station_profile: bindings.effective_profile(),
         persistence_summary,
         persistence_location,
     }

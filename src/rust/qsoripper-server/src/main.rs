@@ -1,5 +1,6 @@
 //! Runnable tonic gRPC host for the `QsoRipper` Rust engine.
 
+mod activity;
 mod qrz_secret_store;
 mod repair;
 mod runtime_config;
@@ -46,6 +47,7 @@ use qsoripper_core::proto::qsoripper::domain::{
     Band, ConflictPolicy, ContestCalendarEntry, Mode, StationProfile,
 };
 use qsoripper_core::proto::qsoripper::services::{
+    activity_catalog_service_server::ActivityCatalogServiceServer,
     contest_calendar_service_server::{ContestCalendarService, ContestCalendarServiceServer},
     cw_service_server::{CwService, CwServiceServer},
     developer_control_service_server::{DeveloperControlService, DeveloperControlServiceServer},
@@ -136,6 +138,11 @@ where
     let space_weather_service = SpaceWeatherControlSurface::new(runtime_config.clone());
     let rig_control_service = RigControlControlSurface::new(runtime_config.clone());
     let great_circle_service = GreatCircleControlSurface::new();
+    let catalog_service = activity::CatalogService::new(
+        &options.config_path,
+        setup_state.clone(),
+        runtime_config.clone(),
+    );
     let cw_service = CwControlSurface::new(runtime_config.clone(), CwController::new(cw_config));
     let active_storage_backend = runtime_config.active_storage_backend().await;
     let setup_status = setup_state.status().await;
@@ -176,6 +183,7 @@ where
         .add_service(SpaceWeatherServiceServer::new(space_weather_service))
         .add_service(RigControlServiceServer::new(rig_control_service))
         .add_service(GreatCircleServiceServer::new(great_circle_service))
+        .add_service(ActivityCatalogServiceServer::new(catalog_service))
         .add_service(CwServiceServer::new(cw_service))
         .add_service(DeveloperControlServiceServer::new(
             developer_control_service,
@@ -655,7 +663,7 @@ impl LogbookService for DeveloperLogbookService {
         &self,
         request: Request<LogQsoRequest>,
     ) -> Result<Response<LogQsoResponse>, Status> {
-        let (engine, active_station_profile) = self.runtime_config.logbook_context().await;
+        let (engine, active_station_profile) = self.runtime_config.create_context().await;
         let request = request.into_inner();
         let qso = request
             .qso
@@ -896,7 +904,7 @@ impl LogbookService for DeveloperLogbookService {
         )
         .map_err(|_| Status::invalid_argument("Invalid QSO request."))?
         .to_vec();
-        let (engine, station) = self.runtime_config.logbook_context().await;
+        let (engine, station) = self.runtime_config.create_context().await;
         let store = engine.logbook_store();
         if store.logbook_identity().await.map_err(map_storage_error)? != expected_logbook_id {
             return Err(Status::failed_precondition(
@@ -917,7 +925,7 @@ impl LogbookService for DeveloperLogbookService {
                 create_once_response(store, existing, false).await?,
             ));
         }
-        let mut qso = match qsoripper_core::application::logbook::LogbookEngine::prepare_log_qso_with_station_profile(input, station.as_ref()) {
+        let mut qso = match engine.prepare_log_qso_with_station_profile(input, station.as_ref()) {
             Ok(qso) => qso,
             Err(LogbookError::Validation(_)) => {
                 let rejected = CreateOperation {
@@ -928,12 +936,28 @@ impl LogbookService for DeveloperLogbookService {
                     lotw_sync_state: 0,
                     qrz_logid: None,
                 };
-                let winner = match store.reject_qso_once(&expected_logbook_id, &rejected).await.map_err(map_storage_error)? {
-                    CreateOnceResult::Inserted(winner) | CreateOnceResult::Replayed(winner) => winner,
-                    CreateOnceResult::DifferentRequest => return Err(Status::already_exists("Operation ID was used for a different request.")),
-                    CreateOnceResult::WrongLogbook => return Err(Status::failed_precondition("The active logbook has changed.")),
+                let winner = match store
+                    .reject_qso_once(&expected_logbook_id, &rejected)
+                    .await
+                    .map_err(map_storage_error)?
+                {
+                    CreateOnceResult::Inserted(winner) | CreateOnceResult::Replayed(winner) => {
+                        winner
+                    }
+                    CreateOnceResult::DifferentRequest => {
+                        return Err(Status::already_exists(
+                            "Operation ID was used for a different request.",
+                        ))
+                    }
+                    CreateOnceResult::WrongLogbook => {
+                        return Err(Status::failed_precondition(
+                            "The active logbook has changed.",
+                        ))
+                    }
                 };
-                return Ok(Response::new(create_once_response(store, winner, false).await?));
+                return Ok(Response::new(
+                    create_once_response(store, winner, false).await?,
+                ));
             }
             Err(error) => return Err(map_logbook_error(error)),
         };
@@ -1628,6 +1652,7 @@ const RUST_ENGINE_CAPABILITIES: &[&str] = &[
     "lookup-stream",
     "setup",
     "station-profiles",
+    "activity-catalog",
     "runtime-config",
     "rig-control",
     "contest-calendar",

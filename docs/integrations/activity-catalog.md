@@ -165,6 +165,24 @@ Canceling other edits on the card does not undo a confirmed assignment.
 
 See the [shortcut list](../keyboard-shortcuts.md#pota-and-sota).
 
+## Check a contact from POTACAT
+
+Use the WSJT-X binary format for the POTACAT **Extra UDP** destination.
+Send each contact once to the WSJT-X listener on the engine.
+Use one upload path to prevent duplicate uploads.
+
+Check both sets of references before you export the visit.
+POTACAT can send several worked parks in one `POTA_REF` list.
+It can omit additional local parks and references for other programs.
+This limit applies to the [POTACAT record selection](https://github.com/Waffleslop/POTACAT/blob/f7cb80919c0d178800b0b6c1e733183d47a76018/lib/qso-expand.js#L303-L318)
+and [Extra UDP output](https://github.com/Waffleslop/POTACAT/blob/f7cb80919c0d178800b0b6c1e733183d47a76018/lib/logger-forward.js#L51-L83) in revision `f7cb809`.
+
+QsoRipper keeps all valid references in the received record.
+It cannot recover missing references from the callsign or time.
+It does not assign the imported contact to the active visit.
+Use the [correction procedure](#correct-a-saved-contact) to add missing references and assign the contact.
+Do not log a second contact for an additional park.
+
 ## Use the CLI
 
 Select the correct engine and station profile.

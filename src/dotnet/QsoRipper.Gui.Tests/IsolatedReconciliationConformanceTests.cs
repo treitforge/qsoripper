@@ -84,6 +84,7 @@ public sealed class IsolatedReconciliationConformanceTests
 
         var portableQso = await Get(client, saved.PortableId);
         AssertPortableReferences(portableQso);
+        Assert.Equal(portableQso, await ImportPortable(client, replay: true));
         Assert.Equal("FN31", portableQso.WorkedGrid);
         Assert.Equal(Band._20M, portableQso.Band);
         Assert.Equal(7_100_123ul, portableQso.FrequencyHz);
@@ -335,6 +336,7 @@ public sealed class IsolatedReconciliationConformanceTests
 
     private static void AssertPortableReferences(QsoRecord qso)
     {
+        Assert.False(qso.HasActivationSessionId);
         Assert.Equal(PortableProducerId, qso.ExtraFields["APP_POTACAT_UUID"]);
         Assert.Equal(["US-9876", "K-1234"], qso.MyPotaRefs.ToArray());
         Assert.Equal(["US-1234", "VE-5082@CA-AB"], qso.PotaRefs.ToArray());
@@ -347,7 +349,7 @@ public sealed class IsolatedReconciliationConformanceTests
         Assert.DoesNotContain("SOTA_REF", qso.ExtraFields.Keys);
     }
 
-    private static async Task<QsoRecord> ImportPortable(LogbookService.LogbookServiceClient client)
+    private static async Task<QsoRecord> ImportPortable(LogbookService.LogbookServiceClient client, bool replay = false)
     {
         using var import = client.ImportAdif();
         // Preserve a legacy band mismatch during import, an engine switch, and an unrelated edit.
@@ -358,8 +360,12 @@ public sealed class IsolatedReconciliationConformanceTests
         await import.RequestStream.WriteAsync(new ImportAdifRequest { Chunk = new AdifChunk { Data = ByteString.CopyFromUtf8(adif) } });
         await import.RequestStream.CompleteAsync();
         var response = await import.ResponseAsync;
-        Assert.Equal(1u, response.RecordsImported);
-        Assert.Contains(response.Warnings, warning => warning.Contains("unverified grid", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(replay ? 0u : 1u, response.RecordsImported);
+        Assert.Equal(replay ? 1u : 0u, response.RecordsSkipped);
+        if (!replay)
+        {
+            Assert.Contains(response.Warnings, warning => warning.Contains("unverified grid", StringComparison.OrdinalIgnoreCase));
+        }
         using var list = client.ListQsos(new ListQsosRequest { CallsignFilter = "W1AW/8" });
         var matches = new List<QsoRecord>();
         await foreach (var item in list.ResponseStream.ReadAllAsync())

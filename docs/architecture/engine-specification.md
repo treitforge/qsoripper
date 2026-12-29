@@ -669,6 +669,19 @@ Use `potacat:` and the lowercase, hyphenated UUID for the index.
 Keep the original ADIF value in `extra_fields` for export.
 Unregistered fields and invalid UUIDs remain ordinary ADIF fields.
 
+For POTACAT, send one WSJT-X type 12 record per physical contact.
+Use the same `APP_POTACAT_UUID` for each transmission of that contact.
+Put all local parks in `MY_POTA_REF` and all worked parks in `POTA_REF`.
+Separate the parks with commas.
+Use `MY_SOTA_REF` and `SOTA_REF` for the local and worked summits.
+Keep other program fields, including WWFF data, in `extra_fields`.
+See the [complete example](../../tests/fixtures/potacat_portable.adi) and [POTACAT output limits](../integrations/activity-catalog.md#check-a-contact-from-potacat).
+
+The producer UUID identifies a contact only.
+The engine has no automatic mapping from an external visit to an activation session.
+Use `SetQsoActivation` for an explicit assignment after import.
+Do not combine contacts with different producer UUIDs by callsign and time.
+
 Both engines compute `APP_QSORIPPER_IMPORT_FINGERPRINT` from the normalized source QSO.
 Ignore any supplied fingerprint and omit it from ADIF export.
 The v1 format uses U+001F between fields.

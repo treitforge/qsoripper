@@ -1876,7 +1876,11 @@ Return `FAILED_PRECONDITION` if these conditions are absent.
 Use nonzero UUIDs with hyphens for session and operation IDs.
 Return `INVALID_ARGUMENT` for invalid input and `NOT_FOUND` for an unknown session or contact.
 
-For `StartActivation`, supply a new `operation_id`, one program, and 1 to 32 park references or one summit reference.
+For `StartActivation`, supply a new `operation_id`, a primary program, and at least one local reference.
+Include up to 32 parks and one summit.
+The first reference must match the primary program.
+Only this reference supplies the operating location.
+Keep one session ID when both programs apply to the visit.
 Use the reference rules in section 3.2.
 Use at most 64 ASCII bytes per input reference.
 Remove duplicate parks after normalization and keep the first occurrence.
@@ -1904,7 +1908,9 @@ Ignore a client-supplied session ID on create.
 For `LogQso` and the first successful `LogQsoOnce`, read the active session for the current context.
 Copy its ID, station snapshot, and local references to the new QSO in the same write.
 Use `my_pota_refs` for POTA and `my_sota_ref` for SOTA.
-Keep the other program and the worked references independent.
+Apply both fields for a combined visit.
+Keep local references for programs outside the visit.
+Keep the worked references independent.
 Never read the catalog on the save path.
 Replays keep the original link, even when a different session is active.
 
@@ -1923,7 +1929,7 @@ Return `ABORTED` if the expected link differs or a concurrent change prevents th
 
 Accept an active or closed target session with the same station callsign.
 Use its local references.
-Require `replace_local_references` to replace conflicting local references for its program.
+Require `replace_local_references` to replace conflicting local references for any program in the visit.
 Return `FAILED_PRECONDITION` for a station mismatch, a reference conflict, or a contact in trash.
 Keep the original station snapshot and worked fields.
 Detach keeps the recorded local references.

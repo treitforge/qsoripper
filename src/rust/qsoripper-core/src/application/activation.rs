@@ -79,7 +79,7 @@ pub fn context_id(profile: &StationProfile) -> String {
 /// Validate before opening a catalog. The first reference supplies the operating location.
 ///
 /// # Errors
-/// Rejects malformed, mixed, or oversized requests.
+/// Rejects malformed references, multiple summits, or a mismatched primary site.
 pub fn normalize_start(request: &mut StartActivationRequest) -> Result<(), ActivationError> {
     request.operation_id = id(&request.operation_id)?;
     let program = request.program();
@@ -88,24 +88,28 @@ pub fn normalize_start(request: &mut StartActivationRequest) -> Result<(), Activ
             "Use at most 4096 bytes of notes without NUL.",
         ));
     }
-    if !(1..=32).contains(&request.references.len())
-        || (program == ActivityProgram::Sota && request.references.len() != 1)
-    {
+    if !(1..=33).contains(&request.references.len()) {
         return Err(ActivationError::Invalid(
-            "Specify 1 to 32 parks or one summit.",
+            "Specify up to 32 parks and one summit.",
         ));
     }
     let mut seen = HashSet::new();
-    for reference in &mut request.references {
+    let (mut parks, mut summits) = (0, 0);
+    for (index, reference) in request.references.iter_mut().enumerate() {
         if reference.len() > 64 || !reference.is_ascii() {
             return Err(ActivationError::Invalid("Invalid activity reference."));
         }
         *reference = reference.trim_ascii().to_ascii_uppercase();
-        if !match program {
-            ActivityProgram::Pota => valid_pota(reference),
-            ActivityProgram::Sota => valid_sota(reference),
-            ActivityProgram::Unspecified => false,
-        } {
+        let kind = if valid_pota(reference) {
+            parks += 1;
+            ActivityProgram::Pota
+        } else if valid_sota(reference) {
+            summits += 1;
+            ActivityProgram::Sota
+        } else {
+            return Err(ActivationError::Invalid("Invalid activity reference."));
+        };
+        if (index == 0 && program != kind) || parks > 32 || summits > 1 {
             return Err(ActivationError::Invalid(
                 "Invalid program or activity reference.",
             ));
@@ -136,7 +140,7 @@ pub fn effective_profile(session: &ActivationSession) -> Result<StationProfile, 
     })
 }
 
-/// Set only local activity fields. Leave worked references and the other program unchanged.
+/// Update only the local programs in the visit. Never change worked references.
 ///
 /// # Errors
 /// Rejects a conflicting local reference without an explicit replacement instruction.
@@ -145,24 +149,41 @@ pub fn link(
     session: &ActivationSession,
     replace: bool,
 ) -> Result<(), ActivationError> {
-    match session.program() {
-        ActivityProgram::Pota
-            if replace || qso.my_pota_refs.is_empty() || qso.my_pota_refs == session.references =>
-        {
-            qso.my_pota_refs.clone_from(&session.references);
-        }
-        ActivityProgram::Sota
-            if replace
-                || qso.my_sota_ref.is_none()
-                || qso.my_sota_ref.as_ref() == session.references.first() =>
-        {
-            qso.my_sota_ref = session.references.first().cloned();
-        }
-        _ => {
-            return Err(ActivationError::Precondition(
-                "The local references conflict with this activation.",
-            ))
-        }
+    let parks: Vec<_> = session
+        .references
+        .iter()
+        .filter(|r| valid_pota(r))
+        .cloned()
+        .collect();
+    let summit = session.references.iter().find(|r| valid_sota(r));
+    let primary = session
+        .references
+        .first()
+        .is_some_and(|r| match session.program() {
+            ActivityProgram::Pota => valid_pota(r),
+            ActivityProgram::Sota => valid_sota(r),
+            ActivityProgram::Unspecified => false,
+        });
+    if !primary
+        || parks.len() + usize::from(summit.is_some()) != session.references.len()
+        || (!replace
+            && !parks.is_empty()
+            && !qso.my_pota_refs.is_empty()
+            && qso.my_pota_refs != parks)
+        || (!replace
+            && summit.is_some()
+            && qso.my_sota_ref.is_some()
+            && qso.my_sota_ref.as_ref() != summit)
+    {
+        return Err(ActivationError::Precondition(
+            "The local references conflict with this activation.",
+        ));
+    }
+    if !parks.is_empty() {
+        qso.my_pota_refs = parks;
+    }
+    if let Some(reference) = summit {
+        qso.my_sota_ref = Some(reference.clone());
     }
     qso.activation_session_id = Some(session.session_id.clone());
     Ok(())

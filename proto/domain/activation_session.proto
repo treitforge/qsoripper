@@ -12,6 +12,7 @@ import "google/protobuf/timestamp.proto";
 // One visit. The snapshot and ordered references do not depend on a later catalog.
 message ActivationSession {
   string session_id = 1;
+  // The primary program supplies the location. References can include both programs.
   ActivityProgram program = 2;
   repeated string references = 3;
   string station_context_id = 4;

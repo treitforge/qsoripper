@@ -76,8 +76,8 @@ internal static class CliHelpText
             "activation" => """
                 Usage: qsoripper-cli activation <command> [--json]
 
-                start pota <park> [parks...]    Start a visit. Put the operating site first.
-                start sota <summit>             Start a summit visit.
+                start pota <park> [refs...]     Start at the first park. You can add one summit.
+                start sota <summit> [parks...]  Start at the summit. You can add up to 32 parks.
                 status                          Show the active visit and QSO count.
                 stop [session-id]               Stop a visit without exporting or uploading.
                 resume <session-id>             Resume a stopped visit in its station profile.

@@ -28,11 +28,14 @@ pub(super) fn heading(session: &ActivationSession, compact: bool) -> String {
     } else {
         "Stopped"
     };
-    let program = if session.program() == ActivityProgram::Sota {
-        "SOTA"
-    } else {
-        "POTA"
-    };
+    let program =
+        if session.references.len() > 1 && session.references.iter().any(|r| r.contains('/')) {
+            "POTA+SOTA"
+        } else if session.program() == ActivityProgram::Sota {
+            "SOTA"
+        } else {
+            "POTA"
+        };
     let refs = if compact && session.references.len() > 2 {
         format!(
             "{} +{}",
@@ -307,7 +310,7 @@ impl Panel {
         };
         let message = if let Some(link) = &self.confirm {
             let prompt = if link.session_id.is_some() {
-                "Assign to selected visit? Replace local refs for its program. Y / N"
+                "Assign to visit? Replace local refs for the listed programs. Y / N"
             } else {
                 "Detach contact? Keep local references. Y / N"
             };
@@ -320,7 +323,7 @@ impl Panel {
                 .and_then(|s| s.for_visit(self.program()))
                 .map_or_else(
                     |e| e,
-                    |_| "F6 starts a visit. The first reference supplies the operating location.",
+                    |_| "F6 starts a visit. Use the selected program for location. Add both here.",
                 );
             Line::styled(hint, EMPHASIS)
         } else {

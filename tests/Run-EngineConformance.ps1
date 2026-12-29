@@ -132,7 +132,7 @@ function Assert-ActivationCommands {
 
     $sites = Invoke-VisitCommand @('search', 'pota', 'Acadia')
     if ($sites.locations[0].reference -cne 'US-0001') { throw 'Missing local catalog match.' }
-    $start = @('start', 'pota', 'us-0001', 'US-0002', '--operation-id', [Guid]::NewGuid().ToString('D'))
+    $start = @('start', 'pota', 'us-0001', 'US-0002', 'W7O/CC-002', '--operation-id', [Guid]::NewGuid().ToString('D'))
     $visit = Invoke-VisitCommand $start
     $id = $visit.sessionId
     if ($visit.stationSnapshot.activityLocation.grid -cne 'FN54VH' -or (Invoke-VisitCommand $start).sessionId -cne $id) {
@@ -165,6 +165,7 @@ function Assert-ActivationCommands {
     $page = Invoke-VisitCommand @('list', '--limit', '2')
     $show = Invoke-VisitCommand @('show', $id)
     if ($page.sessions.sessionId -cnotcontains $id -or $show.qsos.Count -ne 1 -or
+        $show.qsos[0].mySotaRef -cne 'W7O/CC-002' -or $show.qsos[0].sotaRef -cne 'W7O/CC-001' -or
         ($show.qsos[0].myPotaRefs -join ',') -cne 'US-0001,US-0002' -or ($show.qsos[0].potaRefs -join ',') -cne 'US-0015,US-10000') {
         throw 'The CLI did not preserve both sets of park references.'
     }
@@ -175,6 +176,7 @@ function Assert-ActivationCommands {
     $null = Invoke-VisitCommand @('export', $id, '--output', $file, '--format', 'adif')
     $adif = Get-Content -LiteralPath $file -Raw
     if ($adif -notmatch '<MY_POTA_REF:15>US-0001,US-0002' -or $adif -notmatch '<POTA_REF:16>US-0015,US-10000' -or
+        $adif -notmatch '<MY_SOTA_REF:10>W7O/CC-002' -or
         $adif -notmatch '<SOTA_REF:10>W7O/CC-001' -or $adif -match 'W1S2S' -or $adif.Contains($id) -or
         [regex]::Matches($adif, '(?i)<eor>').Count -ne 1) {
         throw 'The CLI export must contain only the linked contact with all its references.'

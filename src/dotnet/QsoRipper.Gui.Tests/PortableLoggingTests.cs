@@ -111,7 +111,7 @@ public sealed class PortableLoggingTests
         Assert.Contains("one summit", panel.ReferenceHint.Description, StringComparison.Ordinal);
         await panel.SearchCommand.ExecuteAsync(null);
         panel.UseLocalCommand.Execute(null);
-        Assert.Equal("W7O/CC-001", panel.References);
+        Assert.Equal("W7O/CC-001,US-0011", panel.References);
         Assert.False(panel.ReferenceHint.Invalid);
         await Task.Delay(300);
         Assert.Contains("North Peak", panel.ReferenceHint.Description, StringComparison.Ordinal);

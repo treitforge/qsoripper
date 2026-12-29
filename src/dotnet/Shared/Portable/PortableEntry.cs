@@ -98,8 +98,8 @@ internal static class PortableEntry
 
     internal static string? VisitError(ActivityProgram program, int parkCount, bool hasSummit) => program switch
     {
-        ActivityProgram.Pota when parkCount is 0 or > 32 || hasSummit => "For POTA, enter 1 to 32 parks. Put the operating site first.",
-        ActivityProgram.Sota when !hasSummit || parkCount != 0 => "For SOTA, enter one summit.",
+        ActivityProgram.Pota when parkCount is 0 or > 32 => "For POTA, enter 1 to 32 parks. A summit is optional.",
+        ActivityProgram.Sota when !hasSummit || parkCount > 32 => "For SOTA, enter one summit. You can add up to 32 parks.",
         ActivityProgram.Pota or ActivityProgram.Sota => null,
         _ => "Select POTA or SOTA.",
     };
@@ -123,14 +123,19 @@ internal static class PortableEntry
             throw new FormatException("Use a nonzero UUID with hyphens for the operation ID.");
         }
         var request = new StartActivationRequest { Program = program, Notes = notes, OperationId = id.ToString("D") };
-        if (summit is not null)
+        if (program == ActivityProgram.Sota)
+        {
+            request.References.Add(summit!);
+        }
+        request.References.AddRange(parks);
+        if (program == ActivityProgram.Pota && summit is not null)
         {
             request.References.Add(summit);
         }
-        else
-        {
-            request.References.AddRange(parks);
-        }
         return request;
     }
+
+    internal static string ProgramLabel(ActivationSession session) =>
+        session.References.Any(r => ActivitySite.IsPark(r)) && session.References.Any(r => ActivitySite.IsSummit(r))
+            ? "POTA+SOTA" : session.Program == ActivityProgram.Pota ? "POTA" : "SOTA";
 }

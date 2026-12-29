@@ -36,8 +36,8 @@ internal sealed partial class SiteHint : ObservableObject
         {
             return;
         }
-        var primary = parks.Count > 0 ? parks[0] : summit!;
-        var program = parks.Count > 0 ? ActivityProgram.Pota : ActivityProgram.Sota;
+        var program = expected ?? (parks.Count > 0 ? ActivityProgram.Pota : ActivityProgram.Sota);
+        var primary = program == ActivityProgram.Pota ? parks[0] : summit!;
         var count = parks.Count + (summit is null ? 0 : 1);
         _ = DescribeAsync(engine, client, program, primary, count, sequence);
     }

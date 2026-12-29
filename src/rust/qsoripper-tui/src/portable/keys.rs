@@ -181,7 +181,7 @@ impl Panel {
             Focus::Query => self.search(remote),
             Focus::Matches => {
                 self.refs = if self.summit {
-                    self.site()?.into()
+                    Sites::select_summit(&self.refs, self.site()?)
                 } else {
                     Sites::append(&self.refs, self.site()?)?
                 };

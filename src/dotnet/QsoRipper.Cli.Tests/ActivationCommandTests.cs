@@ -33,6 +33,15 @@ public sealed class ActivationCommandTests
     }
 
     [Theory]
+    [InlineData("pota", "US-0001,W7O/CC-001")]
+    [InlineData("sota", "W7O/CC-001,US-0001")]
+    public void JointVisitPutsSelectedProgramFirst(string primary, string expected)
+    {
+        var request = ActivationCommand.ParseStart(primary, ["us-0001", "w7o/cc-001"]);
+        Assert.Equal(expected, string.Join(',', request.References));
+    }
+
+    [Theory]
     [InlineData("sota", "US-0001")]
     [InlineData("sota", "W7O/CC-001,W7O/CC-002")]
     [InlineData("pota", "W7O/CC-001")]

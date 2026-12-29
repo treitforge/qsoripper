@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+message MatchPotaSpotResponse {
+  // More than one distinct park requires manual selection.
+  repeated string references = 1;
+}

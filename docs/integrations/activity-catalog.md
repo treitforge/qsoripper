@@ -119,6 +119,23 @@ Select **Update catalog** in the desktop app or press **F4** in the terminal for
 You can enter exact references if the catalog is stale or unavailable.
 The logger does not wait for a catalog update.
 
+### Check a POTA spot in the desktop app
+
+The engine disables live spot checks by default.
+Set `QSORIPPER_POTA_SPOTS_ENABLED=1` in the engine environment before startup to enable checks.
+The engine reads the public feed only on request.
+The callsign lookup and local catalog do not search live spots.
+
+1. Enter the callsign, frequency in MHz, and mode for a new contact.
+2. Leave **Worked site** empty.
+3. Select **View > Check POTA spot** or press **Ctrl+Shift+P**.
+4. Check the park reference before you save the contact.
+
+The **Lookup** tab on a new QSO card also has a **Check POTA spot** button.
+One matching park fills the worked site.
+If the check fails or multiple parks match, enter the references manually.
+The check does not tune the radio, start a visit, or save a contact.
+
 ### Log a park-to-park or summit-to-summit contact
 
 1. Enter the callsign, band, mode, and reports.

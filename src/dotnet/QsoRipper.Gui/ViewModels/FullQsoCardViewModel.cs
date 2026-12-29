@@ -90,6 +90,17 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private FullQsoCardViewModel(IEngineClient engine, QsoLoggerViewModel? logger, QsoRecord? sourceQso, StationProfile? activeStationProfile, bool restoreAsNew = false)
     {
         _engine = engine;
+        Spot = new PotaSpotCheck(() => engine.Activities,
+            () => new(WorkedCallsign, FrequencyMhz, string.IsNullOrWhiteSpace(Submode) ? SelectedMode : Submode, WorkedSites),
+            site => WorkedSites = site);
+        PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(WorkedCallsign) or nameof(FrequencyMhz) or nameof(SelectedMode) or nameof(Submode)
+                or nameof(WorkedSites) or nameof(IsSaving) or nameof(IsEditingExisting))
+            {
+                Spot.Reset();
+            }
+        };
         _logger = logger;
         _loggerDraft = restoreAsNew ? null : logger?.CaptureDraft();
         _sourceQso = restoreAsNew ? null : sourceQso?.Clone();
@@ -124,6 +135,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     public IReadOnlyList<string> QslStatusOptions { get; } = QslStatusLabels;
 
     public bool IsEditingExisting => _sourceQso is not null;
+    public PotaSpotCheck Spot { get; }
     public IRelayCommand? OpenStationProfileCommand { get; internal set; }
     public string StationSnapshotHint => IsEditingExisting
         ? "This QSO keeps its original station data. Profile changes apply to new QSOs."
@@ -1078,7 +1090,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
             return updateStatusText ? $"Callsign '{lookupCallsign}' not found." : "Not found";
         }
 
-        return "Lookup error";
+        return LookupValidation.FailureText(result);
     }
 
     private void PrepareForLookup(string lookupCallsign)

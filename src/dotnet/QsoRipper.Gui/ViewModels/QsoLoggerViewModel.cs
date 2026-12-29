@@ -83,6 +83,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     private string _workedSites = string.Empty;
 
     public SiteHint WorkedSiteHint { get; } = new();
+    public PotaSpotCheck Spot { get; }
 
     partial void OnWorkedSitesChanged(string value)
     {
@@ -130,6 +131,16 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     internal QsoLoggerViewModel(IEngineClient engine, CwQsoWpmAggregator? cwWpmAggregator, PendingQsoOperations? pendingOperations = null)
     {
         _engine = engine;
+        Spot = new PotaSpotCheck(() => engine.Activities,
+            () => new(Callsign, FrequencyMhz, SelectedMode.Label, WorkedSites),
+            site => WorkedSites = site);
+        PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(Callsign) or nameof(FrequencyMhz) or nameof(SelectedModeIndex) or nameof(WorkedSites))
+            {
+                Spot.Reset();
+            }
+        };
         PendingOperations = pendingOperations ?? new PendingQsoOperations(engine);
         PendingOperations.Resolved += (operation, response) =>
         {
@@ -462,6 +473,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     [RelayCommand]
     private async Task LogQsoAsync()
     {
+        Spot.Reset();
         if (GetCreateBlockReason(Callsign) is { } reason)
         {
             LogStatusText = reason;
@@ -1082,7 +1094,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             else
             {
                 ClearLookupFields();
-                LookupStatusText = result.State == LookupState.NotFound ? "Not found" : "Lookup error";
+                LookupStatusText = result.State == LookupState.NotFound ? "Not found" : LookupValidation.FailureText(result);
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or Grpc.Core.RpcException or InvalidOperationException)

@@ -1968,6 +1968,28 @@ Do not overwrite an existing file.
 
 ---
 
+### 3.15 PotaSpotService
+
+The [service contract](../../proto/services/pota_spot_service.proto) defines one unary RPC, `MatchPotaSpot`.
+Set `QSORIPPER_POTA_SPOTS_ENABLED=1` on the engine to permit requests.
+Otherwise, return `FAILED_PRECONDITION` without network access.
+Require a callsign, a positive frequency in Hz, and a mode.
+Return `INVALID_ARGUMENT` for missing input.
+
+On request, read the public POTA activator feed with a four-second timeout and a 4 MiB limit.
+Do not send the query or station data to POTA.
+Return `UNAVAILABLE` if the feed fails.
+Do not change the radio, logbook, or visit.
+
+Compare the complete callsign and mode without regard to case.
+Convert the spot frequency from kHz to Hz for an exact comparison.
+Treat a timestamp without an offset as UTC.
+Ignore future spots, invalid spots, and spots that are 15 minutes old or older.
+Ignore a spot if its remaining lifetime is zero or negative.
+Return distinct valid park references in ordinal order, including additional parks.
+An empty list indicates no match.
+Clients must not choose between multiple parks automatically.
+
 ## 4. Storage Contract
 
 ### 4.1 Backend Selection

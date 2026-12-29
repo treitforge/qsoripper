@@ -235,7 +235,7 @@
                   <Button Grid.Column="1"
                           VerticalAlignment="Bottom"
                           MinWidth="110"
-                          Content="Lookup now"
+                          Content="Look up callsign"
                           Command="{Binding LookupWorkedCallsignCommand}"
                           IsEnabled="{Binding !IsLookingUp}" />
                 </Grid>
@@ -243,6 +243,10 @@
                 <TextBlock Text="{Binding LookupStatusText}"
                            Opacity="0.72"
                            TextWrapping="Wrap" />
+                <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding !IsEditingExisting}">
+                  <Button Content="Check POTA spot" Command="{Binding Spot.CheckCommand}" IsEnabled="{Binding !IsSaving}" />
+                  <TextBlock Text="{Binding Spot.Status}" VerticalAlignment="Center" />
+                </StackPanel>
 
                 <StackPanel>
                   <TextBlock Classes="fieldLabel" Text="Worked operator name" />

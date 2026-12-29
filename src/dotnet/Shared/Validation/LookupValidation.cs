@@ -4,6 +4,11 @@ namespace QsoRipper.Shared.Validation;
 
 internal static class LookupValidation
 {
+    // Never display a provider's raw diagnostic. It can include sensitive details.
+    internal static string FailureText(LookupResult result) =>
+        result.State == LookupState.Error && result.ErrorMessage == "QRZ XML lookup is disabled (no credentials configured)."
+            ? "QRZ callsign lookup is disabled." : "Lookup error";
+
     // An alias can resolve to a different primary callsign. Prefer the echoed query.
     internal static bool MatchesQuery(LookupResult result, string requested)
     {

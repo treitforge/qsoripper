@@ -1847,6 +1847,7 @@ dependencies = [
  "qsoripper-storage-sqlite",
  "reqwest",
  "serde",
+ "serde_json",
  "sha2",
  "sqlite",
  "tempfile",

@@ -163,10 +163,32 @@ internal sealed partial class MainWindow : Window
         focus?.Focus();
     }
 
+    private void OnCheckPotaSpot(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel is null)
+        {
+            return;
+        }
+        var command = _viewModel.IsFullQsoCardOpen
+            ? (_viewModel.FullQsoCard is { IsEditingExisting: false, IsSaving: false } card ? card.Spot.CheckCommand : null)
+            : (IsAnyOverlayOpen() ? null : _viewModel.Logger.Spot.CheckCommand);
+        if (command?.CanExecute(null) == true)
+        {
+            command.Execute(null);
+        }
+    }
+
     private void OnPreviewKeyDown(object? sender, KeyEventArgs e)
     {
         if (_viewModel is null || _viewModel.IsWizardOpen)
         {
+            return;
+        }
+
+        if (e.KeyModifiers == (KeyModifiers.Control | KeyModifiers.Shift) && e.Key == Key.P)
+        {
+            e.Handled = true;
+            OnCheckPotaSpot(sender, e);
             return;
         }
 

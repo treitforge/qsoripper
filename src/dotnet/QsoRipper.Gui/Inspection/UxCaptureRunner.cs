@@ -99,6 +99,19 @@ internal static class UxCaptureRunner
                     viewModel.UploadReview = review;
                 }
 
+                if (options.Scenario == "pota-hunter")
+                {
+                    viewModel.Logger.Callsign = "IW9FFI";
+                    viewModel.Logger.FrequencyMhz = "14.250";
+                    viewModel.Logger.SelectedModeIndex = OperatorOptions.FindModeIndex(Mode.Ssb, null);
+                    var card = FullQsoCardViewModel.ForNew(engine, viewModel.Logger);
+                    viewModel.FullQsoCard = card;
+                    viewModel.IsFullQsoCardOpen = true;
+                    await WaitForRenderAsync();
+                    card.SelectedTabIndex = 1;
+                    await card.Spot.CheckCommand.ExecuteAsync(null);
+                }
+
                 if (string.Equals(options.Scenario, "unverified-grid", StringComparison.Ordinal))
                 {
                     var qso = new QsoRecord

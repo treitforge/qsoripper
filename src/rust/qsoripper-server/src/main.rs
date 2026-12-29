@@ -1,6 +1,7 @@
 //! Runnable tonic gRPC host for the `QsoRipper` Rust engine.
 
 mod activity;
+mod pota_spots;
 mod qrz_secret_store;
 mod repair;
 mod runtime_config;
@@ -56,6 +57,7 @@ use qsoripper_core::proto::qsoripper::services::{
     great_circle_service_server::{GreatCircleService, GreatCircleServiceServer},
     logbook_service_server::{LogbookService, LogbookServiceServer},
     lookup_service_server::{LookupService, LookupServiceServer},
+    pota_spot_service_server::PotaSpotServiceServer,
     rig_control_service_server::{RigControlService, RigControlServiceServer},
     setup_service_server::SetupServiceServer,
     space_weather_service_server::{SpaceWeatherService, SpaceWeatherServiceServer},
@@ -185,6 +187,7 @@ where
         .add_service(RigControlServiceServer::new(rig_control_service))
         .add_service(GreatCircleServiceServer::new(great_circle_service))
         .add_service(ActivityCatalogServiceServer::new(catalog_service.clone()))
+        .add_service(PotaSpotServiceServer::new(pota_spots::Spots))
         .add_service(ActivationServiceServer::new(catalog_service))
         .add_service(CwServiceServer::new(cw_service))
         .add_service(DeveloperControlServiceServer::new(

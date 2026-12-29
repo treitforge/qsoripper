@@ -459,9 +459,9 @@ Describe 'PR test workflow coverage' {
         Assert-BuildMatches $global:BuildTestsPowershellWorkflowContent '\./test\.ps1 pester'
     }
 
-    It 'runs engine conformance on pull requests' {
+    It 'runs engine conformance with the terminal workflow on pull requests' {
         Assert-BuildMatches $global:BuildTestsEngineConformanceWorkflowContent 'pull_request:'
-        Assert-BuildMatches $global:BuildTestsEngineConformanceWorkflowContent '\./tests/Run-EngineConformance\.ps1'
+        Assert-BuildMatches $global:BuildTestsEngineConformanceWorkflowContent '\./tests/Run-EngineConformance\.ps1\s+-IncludeTui\b'
     }
 }
 

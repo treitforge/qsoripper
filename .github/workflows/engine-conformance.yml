@@ -14,6 +14,7 @@ on:
       - "src/rust/**"
       - "proto/**"
       - "tests/Run-EngineConformance.ps1"
+      - "tests/fixtures/activity_*.csv"
       - "start-qsoripper.ps1"
       - "stop-qsoripper.ps1"
   pull_request:
@@ -59,9 +60,9 @@ jobs:
           sudo apt-get install -y protobuf-compiler build-essential pkg-config
           protoc --version
 
-      - name: Run engine conformance
+      - name: Run engine conformance with terminal logging
         shell: pwsh
-        run: ./tests/Run-EngineConformance.ps1
+        run: ./tests/Run-EngineConformance.ps1 -IncludeTui
 
       - name: Upload conformance artifacts
         if: always()

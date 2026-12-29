@@ -56,7 +56,18 @@ internal sealed partial class MainWindowViewModel
             var response = await client.ActiveAsync(CancellationToken.None);
             if (_endVisitChecks || check != _visitCheck || client != _engine.Activities)
             { return; }
-            refreshLocation |= response.Session?.SessionId != _activeVisit?.Session?.SessionId;
+            // Keep the location pending until the same check has read both values.
+            // An unknown visit after a disconnect can also mean the operator returned home.
+            if (refreshLocation || _activeVisit is null || response.Session?.SessionId != _activeVisit.Session?.SessionId)
+            {
+                _activeVisit = null;
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var context = (await _engine.GetActiveStationContextAsync(timeout.Token)).Context;
+                if (_endVisitChecks || check != _visitCheck || client != _engine.Activities)
+                { return; }
+                _activeStationProfile = context?.EffectiveActiveProfile?.Clone();
+                FullQsoCard?.RefreshStationPreview(_activeStationProfile);
+            }
             _activeVisit = response;
             ActivationLabel = ActivationShortcut;
             ActivationTip = "Start or inspect a portable visit (Ctrl+P).";
@@ -64,15 +75,6 @@ internal sealed partial class MainWindowViewModel
             {
                 ActivationLabel = ActivationPanelViewModel.Summary(active, response.HasQsoCount ? response.QsoCount : null, DateTime.UtcNow, compact: true);
                 ActivationTip = $"{ActivationPanelViewModel.Heading(active)}\n{ActivationPanelViewModel.Location(active)}\nCtrl+P  Manage visits";
-            }
-            if (refreshLocation)
-            {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                var context = (await _engine.GetActiveStationContextAsync(timeout.Token)).Context;
-                if (_endVisitChecks || check != _visitCheck || client != _engine.Activities)
-                { return; }
-                _activeStationProfile = context?.EffectiveActiveProfile?.Clone();
-                FullQsoCard?.RefreshStationPreview(_activeStationProfile);
             }
         }
         catch (Exception ex) when (ex is RpcException or InvalidOperationException or OperationCanceledException)

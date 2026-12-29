@@ -32,6 +32,17 @@ public sealed partial class IsolatedActivityConformanceTests
         Assert.Equal(before.PersistedActiveProfile, active.PersistedActiveProfile);
         Assert.Equal(summit.StationSnapshot.ActivityLocation.Coordinates, CallsignCardViewModel.BuildOriginReference(active)?.Coordinates);
 
+        var unavailable = false;
+        using var main = new MainWindowViewModel(new MinimalEngineClient
+        {
+            Activities = visits,
+            ReadStation = ct => unavailable ? throw new InvalidOperationException() : engine.GetActiveStationContextAsync(ct),
+        }, logger.PendingOperations);
+        await main.RefreshActivationAsync();
+        main.OpenQsoCardCommand.Execute(null);
+        var preview = Assert.IsType<FullQsoCardViewModel>(main.FullQsoCard);
+        Assert.Equal(active.EffectiveActiveProfile.Grid, preview.SnapshotGrid);
+
         logger.Callsign = "W1GUI";
         logger.AcceptLookupRecord(new CallsignRecord { Callsign = logger.Callsign, GridSquare = "FN31" });
         logger.WorkedSites = "us-0015,us-0016 w7o/cc-002";
@@ -46,6 +57,11 @@ public sealed partial class IsolatedActivityConformanceTests
         Assert.Contains("1 QSO", panel.ActiveSummary, StringComparison.Ordinal);
         await panel.StopCommand.ExecuteAsync(null);
         Assert.True(panel.CanResume, panel.Message);
+        unavailable = true;
+        await main.RefreshActivationAsync();
+        unavailable = false;
+        await main.RefreshActivationAsync();
+        Assert.Equal(before.EffectiveActiveProfile.Grid, preview.SnapshotGrid);
         await panel.ResumeCommand.ExecuteAsync(null);
         Assert.Equal(summit.SessionId, panel.Active?.SessionId);
         await panel.StopCommand.ExecuteAsync(null);

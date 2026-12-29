@@ -9,12 +9,42 @@ using QsoRipper.Domain;
 using QsoRipper.Gui.Inspection;
 using QsoRipper.Gui.ViewModels;
 using QsoRipper.Gui.Views;
+using QsoRipper.Services;
 
 namespace QsoRipper.Gui.Tests;
 
 public sealed class PortableLoggingTests
 {
     private static UxFixtureEngineClient Fixture() => new(new()) { Activities = new UxActivityClient() };
+
+    [Fact]
+    public async Task OverlappingVisitChecksKeepTheLatestLocationOnTheOpenCard()
+    {
+        static GetActiveStationContextResponse Station(string grid) => new()
+        {
+            Context = new() { EffectiveActiveProfile = new() { StationCallsign = "K7TST", Grid = grid } },
+        };
+
+        var delayed = new TaskCompletionSource<GetActiveStationContextResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var engine = new MinimalEngineClient
+        {
+            Activities = new UxActivityClient(),
+            ReadStation = _ => ++calls == 1 ? delayed.Task : Task.FromResult(Station("CN87")),
+        };
+        using var main = new MainWindowViewModel(engine);
+        main.OpenQsoCardCommand.Execute(null);
+        var card = Assert.IsType<FullQsoCardViewModel>(main.FullQsoCard);
+        card.Comment = "Keep this draft";
+        var first = main.RefreshActivationAsync();
+        await main.RefreshActivationAsync();
+        delayed.SetResult(Station("FN31"));
+        await first;
+        Assert.Equal("CN87", card.SnapshotGrid);
+        Assert.Equal("Keep this draft", card.Comment);
+        await main.RefreshActivationAsync();
+        Assert.Equal(2, calls);
+    }
 
     [Fact]
     public async Task VisitListKeepsActiveAndStoppedVisitsDistinctAndProtectsTheActiveOne()

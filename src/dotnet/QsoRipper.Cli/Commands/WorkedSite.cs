@@ -2,6 +2,7 @@ using Grpc.Core;
 using Grpc.Net.Client;
 using QsoRipper.Domain;
 using QsoRipper.Services;
+using QsoRipper.Shared.Portable;
 using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Cli.Commands;
@@ -10,6 +11,66 @@ namespace QsoRipper.Cli.Commands;
 internal sealed class WorkedSite
 {
     private LookupActivityRequest? _selection;
+    private readonly HashSet<string> _supplied = new(StringComparer.Ordinal);
+
+    internal bool TryReference(string option, string? value, QsoRecord qso, out string? error)
+    {
+        var local = option is "--my-pota-ref" or "--my-sota-ref";
+        var pota = option is "--my-pota-ref" or "--pota-ref";
+        error = $"Specify {(pota ? "one or more parks" : "one summit")} with {option}.";
+        if (value is null || !PortableEntry.TryParse(value, out var parks, out var summit, out _))
+        {
+            return false;
+        }
+        if (pota)
+        {
+            if (summit is not null || (parks.Count == 0 && value.Length != 0))
+            {
+                return false;
+            }
+            var target = local ? qso.MyPotaRefs : qso.PotaRefs;
+            if (_supplied.Add(option))
+            {
+                target.Clear();
+            }
+            else if (parks.Count == 0 || target.Count == 0)
+            {
+                return false;
+            }
+            foreach (var park in parks)
+            {
+                if (!target.Contains(park))
+                {
+                    target.Add(park);
+                }
+            }
+            if (!local && _selection is { Program: ActivityProgram.Pota } selected && !target.Contains(selected.Reference))
+            {
+                target.Add(selected.Reference);
+            }
+        }
+        else
+        {
+            if (parks.Count > 0 || (summit is null && value.Length != 0) || !_supplied.Add(option)
+                || (!local && _selection is { Program: ActivityProgram.Sota } selected && selected.Reference != summit))
+            {
+                return false;
+            }
+            if (local)
+            {
+                if (summit is null)
+                { qso.ClearMySotaRef(); }
+                else
+                { qso.MySotaRef = summit; }
+            }
+            else if (summit is null)
+            { qso.ClearSotaRef(); }
+            else
+            { qso.SotaRef = summit; }
+        }
+        error = null;
+        return true;
+    }
 
     internal bool TrySelect(string value, QsoRecord qso, out string? error)
     {
@@ -33,6 +94,11 @@ internal sealed class WorkedSite
         {
             program = ActivityProgram.Sota;
             reference = reference.ToUpperInvariant();
+            if (_supplied.Contains("--sota-ref") && qso.SotaRef != reference)
+            {
+                error = "Select the same summit for --sota-ref and --worked-site.";
+                return false;
+            }
             qso.SotaRef = reference;
         }
         else

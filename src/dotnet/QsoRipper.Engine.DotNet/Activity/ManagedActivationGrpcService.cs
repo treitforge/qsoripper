@@ -58,10 +58,10 @@ internal sealed class ManagedActivationGrpcService(ManagedEngineState state, Act
         });
 
     public override Task<GetActiveActivationResponse> GetActiveActivation(GetActiveActivationRequest request, ServerCallContext context) =>
-        Task.FromResult(new GetActiveActivationResponse { Session = Execute(state.GetActiveActivation) });
+        Task.FromResult(Execute(state.GetActiveActivation));
 
     public override Task<GetActivationResponse> GetActivation(GetActivationRequest request, ServerCallContext context) =>
-        Task.FromResult(new GetActivationResponse { Session = Execute(() => state.GetActivation(request.SessionId)) });
+        Task.FromResult(Execute(() => state.GetActivationDetails(request.SessionId)));
 
     public override Task<ListActivationsResponse> ListActivations(ListActivationsRequest request, ServerCallContext context)
     {

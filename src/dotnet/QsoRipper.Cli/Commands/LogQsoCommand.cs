@@ -332,6 +332,13 @@ internal static class LogQsoCommand
                 case "--name":
                     error = "Missing value for --name.";
                     return false;
+                case "--pota-ref" or "--sota-ref" or "--my-pota-ref" or "--my-sota-ref":
+                    var option = args[i];
+                    if (!(site ??= new WorkedSite()).TryReference(option, ++i < args.Length ? args[i] : null, qso, out error))
+                    {
+                        return false;
+                    }
+                    break;
                 case "--worked-site":
                     if (!(site ??= new WorkedSite()).TrySelect(++i < args.Length ? args[i] : "", qso, out error))
                     {

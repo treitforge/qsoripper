@@ -1837,6 +1837,10 @@ A different operator or profile can have a separate active session.
 A profile change does not close the previous session.
 Return to the original context to use that session again.
 `GetActiveActivation` returns an absent `session` when no session applies.
+Both `GetActiveActivation` and `GetActivation` return `qso_count` when a session exists.
+Count linked contacts outside Trash at the time of the query.
+The count is independent of the session revision.
+Clients must treat an absent count as unknown.
 
 Save a copy of the first site's catalog record at the start.
 Keep its display name, region or association, grid, coordinates, elevation, and source data when available.
@@ -1928,6 +1932,18 @@ Purge removes only the contact and its link.
 An empty session remains available.
 Use the standard ADIF serializer and `include_header` for export.
 Do not upload the result or change sync status.
+
+#### Operator commands
+
+The [activation CLI](../integrations/activity-catalog.md#use-the-cli) supports both programs.
+Use the session ID from the engine for inspection, assignment, resume, and export.
+Use the current revision for stop and resume.
+An explicit stop ID must never stop a different visit.
+Keep the operation ID for retries of an uncertain start.
+Preserve one QSO when the operator enters several parks.
+Entering references alone does not request a grid lookup.
+Finish the export stream before publishing a new file.
+Do not overwrite an existing file.
 
 ---
 

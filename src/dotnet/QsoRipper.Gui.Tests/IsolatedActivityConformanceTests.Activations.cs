@@ -32,8 +32,9 @@ public sealed partial class IsolatedActivityConformanceTests
 
         var visit = ActivationSession.Parser.ParseFrom(await File.ReadAllBytesAsync(path));
         var start = StartParks(visit.StartOperationId);
-        var active = (await sessions.GetActiveActivationAsync(new GetActiveActivationRequest())).Session;
-        Assert.Equal(visit, active);
+        var active = await sessions.GetActiveActivationAsync(new GetActiveActivationRequest());
+        Assert.Equal(visit, active.Session);
+        Assert.Equal(1UL, active.QsoCount);
         Assert.Equal(visit, (await sessions.StartActivationAsync(start)).Session);
         Assert.Equal(visit, (await sessions.GetActivationAsync(new GetActivationRequest { SessionId = visit.SessionId })).Session);
         var request = LogQsoOnceRequest.Parser.ParseFrom(await File.ReadAllBytesAsync(path + ".request"));
@@ -196,11 +197,16 @@ public sealed partial class IsolatedActivityConformanceTests
         var delete = new DeleteQsoRequest { LocalId = saved.LocalId };
         await log.DeleteQsoAsync(delete);
         Assert.Empty(await Contacts(sessions, visit.SessionId));
+        var details = new GetActivationRequest { SessionId = visit.SessionId };
+        var empty = await sessions.GetActivationAsync(details);
+        Assert.True(empty.HasQsoCount);
+        Assert.Equal(0UL, empty.QsoCount);
         Assert.DoesNotContain("W1VIS/P", await Export(sessions, visit.SessionId), StringComparison.Ordinal);
         Assert.NotNull(Assert.Single(await Contacts(sessions, visit.SessionId, true)).DeletedAt);
         await AssertStatus(StatusCode.FailedPrecondition, () => sessions.SetQsoActivationAsync(
             new SetQsoActivationRequest { LocalId = saved.LocalId, ExpectedSessionId = visit.SessionId }).ResponseAsync);
         await log.RestoreQsoAsync(new RestoreQsoRequest { LocalId = saved.LocalId });
+        Assert.Equal(1UL, (await sessions.GetActivationAsync(details)).QsoCount);
         Assert.Equal(saved.LocalId, Assert.Single(await Contacts(sessions, visit.SessionId)).LocalId);
         await log.DeleteQsoAsync(delete);
         await log.PurgeDeletedQsosAsync(new PurgeDeletedQsosRequest { Confirm = true, LocalIds = { saved.LocalId } });

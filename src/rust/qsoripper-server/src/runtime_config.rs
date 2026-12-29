@@ -282,8 +282,14 @@ impl RuntimeConfigManager {
 
     pub(crate) async fn active_activation(
         &self,
-    ) -> Result<Option<ActivationSession>, StorageError> {
-        self.bindings.read().await.activation().await
+    ) -> Result<Option<(ActivationSession, u64)>, StorageError> {
+        let bindings = self.bindings.read().await;
+        let Some(visit) = bindings.activation().await? else {
+            return Ok(None);
+        };
+        let log = LogbookEngine::new(bindings.storage.clone());
+        let count = log.activations()?.qso_count(&visit.session_id).await?;
+        Ok(Some((visit, count)))
     }
 
     pub(crate) async fn start_activation(

@@ -10,6 +10,7 @@ internal static class CliHelpText
             Usage: qsoripper-cli [options] <command> [arguments]
 
             Logbook:
+              activation <command>             Manage POTA and SOTA visits, catalogs, and ADIF export
               log <call> <band> <mode>         Log a QSO (e.g., log W1AW 20m FT8)
               get <local-id>                   Get a QSO by ID
               list [filters]                   List QSOs (--callsign, --band, --mode, --limit)
@@ -61,6 +62,29 @@ internal static class CliHelpText
     {
         return command switch
         {
+            "activation" => """
+                Usage: qsoripper-cli activation <command> [--json]
+
+                start pota <park> [parks...]    Start a visit. Put the operating site first.
+                start sota <summit>             Start a summit visit.
+                status                          Show the active visit and QSO count.
+                stop [session-id]               Stop a visit without exporting or uploading.
+                resume <session-id>             Resume a stopped visit in its station profile.
+                list [--offset N] [--limit N]   List visits, most recent first.
+                show <session-id>               Inspect a visit and its contacts.
+                assign <local-id> <session-id>  Link a QSO. Add --from <old-id> to move it.
+                                               Add --replace-local to replace conflicting local sites.
+                detach <local-id> <session-id>  Remove the link and retain the recorded sites.
+                export <session-id> --output <new-file> [--format adif]
+                catalog status <pota|sota>      Check the local catalog.
+                catalog refresh <pota|sota>     Refresh the catalog from the configured source.
+                search <pota|sota> <name|ref>   Find sites offline.
+
+                Start accepts --notes <text> and --operation-id <uuid>.
+                Reuse the operation ID only to retry the same request.
+                Exact references work without catalog data.
+                Use log W1AW/P 20m CW --pota-ref US-0002 --no-enrich for offline P2P entry.
+                """,
             "upload-review-list" => "List uploads that need review. Output is JSON.",
             "upload-review-resolve" => """
                 Usage: upload-review-resolve <logbook-id> <local-id> <provider> <revision> <decision> [--logid-stdin]
@@ -86,6 +110,10 @@ internal static class CliHelpText
                   --rst-rcvd <rst>     RST received
                   --freq <mhz>         Frequency in MHz, such as 14.074.123
                   --grid <grid>        Worked station grid square
+                  --pota-ref <refs>    Worked parks, comma separated or repeated
+                  --sota-ref <ref>     Worked summit
+                  --my-pota-ref <refs> Local parks outside an activation
+                  --my-sota-ref <ref>  Local summit outside an activation
                   --worked-site <ref>  Confirm a park or summit for this call. Fill a missing grid offline.
                   --country <name>     Worked station country
                   --cq-zone <zone>     Worked station CQ zone (1 through 40)
@@ -135,6 +163,11 @@ internal static class CliHelpText
                   --call <call>        Change the worked callsign
                   --at <time>          Change timestamp. Relative (30.minutes) or absolute.
                   --grid <grid>        Set grid square (e.g., CN87)
+                  --pota-ref <refs>    Replace the worked parks. Use commas for a list.
+                  --sota-ref <ref>     Replace the worked summit.
+                  --my-pota-ref <refs> Replace local parks on an unlinked contact.
+                  --my-sota-ref <ref>  Replace the local summit on an unlinked contact.
+                                       Use an empty value to clear a reference field.
                   --worked-site <ref>  Confirm a park or summit for this call. Keep existing grid values.
                   --country <name>     Set country
                   --cq-zone <zone>     Set CQ zone (1 through 40). An empty value clears it.

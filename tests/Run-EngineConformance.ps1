@@ -110,6 +110,61 @@ function Invoke-Cli {
     }
 }
 
+function Assert-ActivationCommands {
+    param([string]$EngineProfile, [string]$Storage)
+
+    function Invoke-VisitCommand([string[]]$Options) {
+        $result = Invoke-Cli -Arguments (@('--engine', $EngineProfile, 'activation', '--json') + $Options)
+        Assert-CommandSucceeded -Result $result -Description "$EngineProfile activation $($Options[0])"
+        return ($result.StdOut | ConvertFrom-Json)
+    }
+
+    $sites = Invoke-VisitCommand @('search', 'pota', 'Acadia')
+    if ($sites.locations[0].reference -cne 'US-0001') { throw 'Missing local catalog match.' }
+    $start = @('start', 'pota', 'us-0001', 'US-0002', '--operation-id', [Guid]::NewGuid().ToString('D'))
+    $visit = Invoke-VisitCommand $start
+    $id = $visit.sessionId
+    if ($visit.stationSnapshot.activityLocation.grid -cne 'FN54VH' -or (Invoke-VisitCommand $start).sessionId -cne $id) {
+        throw 'The start retry or snapshot did not match the original visit.'
+    }
+    $conflict = Invoke-Cli -Arguments @('--engine', $EngineProfile, 'activation', 'start', 'sota', 'W7O/CC-001')
+    if ($conflict.ExitCode -ne 2) { throw 'A second activation must fail without replacing the first.' }
+    $logged = Invoke-Cli -Arguments @('--engine', $EngineProfile, 'log', 'W1P2P/P', '20m', 'CW', '--pota-ref', 'US-0015,US-10000',
+        '--sota-ref', 'W7O/CC-001', '--no-enrich')
+    Assert-CommandSucceeded -Result $logged -Description 'CLI park-to-park contact'
+    $active = Invoke-VisitCommand @('status')
+    if ($active.session.sessionId -cne $id -or $active.qsoCount -ne 1) { throw 'Incorrect active count.' }
+    $stopped = Invoke-VisitCommand @('stop')
+    if ($stopped.status -cne 'ACTIVATION_STATUS_CLOSED') { throw 'The visit did not stop.' }
+    $null = Invoke-VisitCommand @('resume', $id)
+    $null = Invoke-VisitCommand @('stop', $id)
+    $null = Invoke-VisitCommand @('start', 'sota', 'W7O/CC-001')
+    $summit = Invoke-Cli -Arguments @('--engine', $EngineProfile, 'log', 'W1S2S/P', '40m', 'CW', '--sota-ref', 'W7O/CC-002', '--no-enrich')
+    Assert-CommandSucceeded -Result $summit -Description 'CLI summit-to-summit contact'
+    $closed = Invoke-VisitCommand @('stop')
+    $sota = Invoke-VisitCommand @('show', $closed.sessionId)
+    if ($sota.qsos.Count -ne 1 -or $sota.qsos[0].mySotaRef -cne 'W7O/CC-001' -or $sota.qsos[0].sotaRef -cne 'W7O/CC-002') {
+        throw 'Wrong summit references.'
+    }
+    $page = Invoke-VisitCommand @('list', '--limit', '2')
+    $show = Invoke-VisitCommand @('show', $id)
+    if ($page.sessions.sessionId -cnotcontains $id -or $show.qsos.Count -ne 1 -or
+        ($show.qsos[0].myPotaRefs -join ',') -cne 'US-0001,US-0002' -or ($show.qsos[0].potaRefs -join ',') -cne 'US-0015,US-10000') {
+        throw 'The CLI did not preserve both sets of park references.'
+    }
+    $localId = $show.qsos[0].localId
+    $null = Invoke-VisitCommand @('detach', $localId, $id)
+    $null = Invoke-VisitCommand @('assign', $localId, $id)
+    $file = Join-Path $runDirectory "$EngineProfile-$Storage-visit.adi"
+    $null = Invoke-VisitCommand @('export', $id, '--output', $file, '--format', 'adif')
+    $adif = Get-Content -LiteralPath $file -Raw
+    if ($adif -notmatch '<MY_POTA_REF:15>US-0001,US-0002' -or $adif -notmatch '<POTA_REF:16>US-0015,US-10000' -or
+        $adif -notmatch '<SOTA_REF:10>W7O/CC-001' -or $adif -match 'W1S2S' -or $adif.Contains($id) -or
+        [regex]::Matches($adif, '(?i)<eor>').Count -ne 1) {
+        throw 'The CLI export must contain only the linked contact with all its references.'
+    }
+}
+
 function Assert-WorkedActivityLocation {
     param([string]$EngineProfile)
 
@@ -680,6 +735,8 @@ function Invoke-ConformanceScenario {
     Assert-WorkedActivityLocation -EngineProfile $EngineProfile
     Write-Step "Checking activation sessions against $EngineProfile ($Storage)"
     Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'activation'
+    Write-Step "Checking CLI activation logging and export against $EngineProfile ($Storage)"
+    Assert-ActivationCommands -EngineProfile $EngineProfile -Storage $Storage
 
     return [pscustomobject]@{
         EngineProfile = $EngineProfile

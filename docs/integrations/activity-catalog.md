@@ -86,7 +86,84 @@ Saved contacts keep their site and source version.
 Use the [engine specification](../architecture/engine-specification.md#313-activitycatalogservice) for RPC limits and errors.
 These operations do not start or end a durable activation session.
 
-## Record a visit
+## Use the CLI
+
+Select the correct engine and station profile.
+Use SQLite if you need to continue the visit after an engine restart.
+For a catalog update, use these commands when the provider or local files are available.
+
+```powershell
+qsoripper activation catalog refresh pota
+qsoripper activation catalog refresh sota
+qsoripper activation catalog status pota
+qsoripper activation search pota Acadia
+qsoripper activation search sota "Marys Peak"
+```
+
+Only a refresh can contact a catalog provider.
+Exact references also work without a catalog.
+The first park supplies the station location.
+If the site has no coordinates or grid, the engine leaves the location unknown.
+
+### Log and export a visit
+
+Use the references for your actual operating location.
+This example uses two parks and one contact with a portable station.
+`--no-enrich` skips the callsign lookup.
+
+```powershell
+$visit = qsoripper activation start pota US-0001 US-0002 --json | ConvertFrom-Json
+qsoripper log W1AW/P 20m CW --pota-ref US-0015 --no-enrich
+qsoripper activation status
+qsoripper activation stop $visit.sessionId
+qsoripper activation list
+qsoripper activation show $visit.sessionId
+qsoripper activation export $visit.sessionId --format adif --output visit.adi
+```
+
+Use a new output path for each export.
+Stop does not start an export or upload.
+The ADIF file contains one record per linked contact outside Trash.
+Two visits to the same park on one day have separate IDs.
+
+For a summit, use one local reference.
+
+```powershell
+qsoripper activation start sota W7O/CC-001
+qsoripper log W1SUM/P 40m CW --sota-ref W7O/CC-002 --no-enrich
+qsoripper activation stop
+```
+
+Use `--pota-ref` and `--sota-ref` together for a contact in both programs.
+Use a comma between multiple parks or repeat `--pota-ref`.
+Outside a visit, use `--my-pota-ref` and `--my-sota-ref` for local references.
+The `update` command replaces only the specified reference fields.
+An empty value clears that field.
+
+### Retry or correct a visit
+
+Use `activation status` after an uncertain start.
+To retry, repeat the same start with `--operation-id` and the original UUID.
+To continue a stopped visit, select the original profile.
+Use `activation resume <session-id>`.
+Stop the current visit before you start or resume another one in the same profile.
+
+Use `activation show <session-id>` to find the local ID of a linked contact.
+Use `list --show-id` for other contacts.
+Set `$localId` and `$sessionId` to the contact and visit IDs.
+Select the applicable correction.
+
+```powershell
+qsoripper activation assign $localId $sessionId
+qsoripper activation detach $localId $sessionId
+```
+
+For a move, add `--from <old-session-id>` to the assignment.
+Add `--replace-local` only to replace conflicting local references for that program.
+Detaching retains the local references.
+Neither action changes the original station snapshot or starts an upload.
+
+## Record a visit through the API
 
 Use `ActivationService` when you need a separate log for each visit.
 SQLite keeps the sessions and contact links across engine restarts.

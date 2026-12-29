@@ -28,7 +28,7 @@ internal static class CliArgumentParser
         {
             var arg = args[i];
 
-            if (callsign is not null && i < args.Length - 1 && CliCommandMetadata.IsQsoValueOption(command, arg))
+            if ((callsign is not null || command == "activation") && i < args.Length - 1 && CliCommandMetadata.IsQsoValueOption(command, arg))
             {
                 remaining.Add(arg);
                 remaining.Add(args[++i]);

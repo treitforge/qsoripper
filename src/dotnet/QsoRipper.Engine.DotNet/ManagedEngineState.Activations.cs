@@ -32,11 +32,25 @@ internal sealed partial class ManagedEngineState
         return Sync(store.GetActiveActivationAsync(ActivationRules.ContextId(profile)));
     }
 
-    internal ActivationSession? GetActiveActivation()
+    internal GetActiveActivationResponse GetActiveActivation()
     {
         lock (_gate)
         {
-            return ActiveActivationNoLock();
+            var session = ActiveActivationNoLock();
+            return session is null ? new() : new()
+            {
+                Session = session,
+                QsoCount = Sync(Sessions.CountActivationQsosAsync(session.SessionId)),
+            };
+        }
+    }
+
+    internal GetActivationResponse GetActivationDetails(string id)
+    {
+        lock (_gate)
+        {
+            var session = GetActivation(id);
+            return new() { Session = session, QsoCount = Sync(Sessions.CountActivationQsosAsync(session.SessionId)) };
         }
     }
 

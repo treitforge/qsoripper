@@ -3,6 +3,7 @@ using QsoRipper.Cli;
 using QsoRipper.Domain;
 using QsoRipper.Services;
 using QsoRipper.Shared.Formatting;
+using QsoRipper.Shared.Portable;
 
 namespace QsoRipper.Cli.Commands;
 
@@ -45,6 +46,12 @@ internal static class GetQsoCommand
         Console.WriteLine($"Station:          {qso.StationCallsign}");
         Console.WriteLine($"Band:             {EnumHelpers.FormatBand(qso.Band)}");
         Console.WriteLine($"Mode:             {EnumHelpers.FormatMode(qso.Mode)}");
+        if (qso.HasActivationSessionId)
+        { Console.WriteLine($"Activation:       {qso.ActivationSessionId}"); }
+        if (PortableEntry.Text(qso, local: true) is { Length: > 0 } local)
+        { Console.WriteLine($"Local sites:      {local}"); }
+        if (PortableEntry.Text(qso) is { Length: > 0 } worked)
+        { Console.WriteLine($"Worked sites:     {worked}"); }
 
         if (qso.UtcTimestamp is not null)
         {

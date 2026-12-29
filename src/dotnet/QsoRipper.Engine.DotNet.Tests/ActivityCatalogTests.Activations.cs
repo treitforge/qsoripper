@@ -94,7 +94,10 @@ public sealed partial class ActivityCatalogTests
         Assert.Equal(visit.References, row.MyPotaRefs);
         Assert.Equal("US-0015", Assert.Single(row.PotaRefs));
         Assert.Equal(visit.StationSnapshot, row.StationSnapshot);
-        Assert.Equal(visit, (await service.GetActivation(new() { SessionId = visit.SessionId }, _context)).Session);
+        var details = await service.GetActivation(new() { SessionId = visit.SessionId }, _context);
+        Assert.Equal(visit, details.Session);
+        Assert.Equal(1UL, details.QsoCount);
+        Assert.Equal(1UL, (await service.GetActiveActivation(new(), _context)).QsoCount);
     }
 
     [Fact]

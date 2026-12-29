@@ -1300,6 +1300,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         card.OpenStationProfileCommand = OpenSettingsCommand;
         card.ConflictPresenter = ConflictPresenter;
         card.CloseRequested += OnFullQsoCardCloseRequested;
+        card.ActivationsRequested += OnActivationsRequested;
         card.Saved += OnFullQsoCardSaved;
         FullQsoCard = card;
         IsFullQsoCardOpen = true;
@@ -1504,6 +1505,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         if (FullQsoCard is { } card)
         {
             card.CloseRequested -= OnFullQsoCardCloseRequested;
+            card.ActivationsRequested -= OnActivationsRequested;
             card.Saved -= OnFullQsoCardSaved;
             card.Dispose();
         }
@@ -1524,6 +1526,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
 
     private async void OnQsoLogged(object? sender, EventArgs e)
     {
+        _ = RefreshActivationAsync();
         try
         {
             await RecentQsos.RefreshActiveAsync();
@@ -1723,6 +1726,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
 
     public void Dispose()
     {
+        _endVisitChecks = true;
         _utcTimer.Stop();
         _utcTimer.Tick -= UtcTimerOnTick;
 
@@ -1888,6 +1892,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
     private void UtcTimerOnTick(object? sender, EventArgs e)
     {
         UpdateUtcClock();
+        UpdateVisitClock();
     }
 
     private void UpdateUtcClock()
@@ -1934,6 +1939,7 @@ internal sealed partial class MainWindowViewModel : ObservableObject, IDisposabl
         ActiveLogText = BuildLogText(status);
         ActiveProfileText = BuildProfileText(activeProfile);
         ActiveStationText = BuildStationText(activeProfile);
+        _ = RefreshActivationAsync(refreshLocation: true);
         StationCallsign = activeProfile?.StationCallsign?.Trim() ?? string.Empty;
     }
 

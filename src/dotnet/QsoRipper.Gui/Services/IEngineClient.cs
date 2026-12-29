@@ -9,6 +9,8 @@ namespace QsoRipper.Gui.Services;
 
 internal interface IEngineClient
 {
+    Shared.Portable.IActivityClient? Activities => null;
+
     Task<GetSetupWizardStateResponse> GetWizardStateAsync(CancellationToken ct = default);
 
     Task<ValidateSetupStepResponse> ValidateStepAsync(

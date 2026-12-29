@@ -15,6 +15,7 @@ internal interface IActivityClient
     Task<QsoRecord> AssignAsync(SetQsoActivationRequest request, CancellationToken ct);
     IAsyncEnumerable<QsoRecord> MembersAsync(string id, CancellationToken ct);
     Task ExportAsync(string id, string output, CancellationToken ct);
+    Task<ActivityLocation?> LookupAsync(ActivityProgram program, string reference, CancellationToken ct);
     Task<SearchActivitiesResponse> SearchAsync(ActivityProgram program, string query, CancellationToken ct);
     Task<ActivityCatalogStatus> CatalogAsync(ActivityProgram program, bool refresh, CancellationToken ct);
 }
@@ -117,6 +118,10 @@ internal sealed class ActivityClient(CallInvoker invoker) : IActivityClient
             throw;
         }
     }
+
+    public async Task<ActivityLocation?> LookupAsync(ActivityProgram program, string reference, CancellationToken ct) =>
+        (await _sites.LookupActivityAsync(new() { Program = program, Reference = reference },
+            deadline: Deadline, cancellationToken: ct)).Location;
 
     public Task<SearchActivitiesResponse> SearchAsync(ActivityProgram program, string query, CancellationToken ct) =>
         _sites.SearchActivitiesAsync(new() { Program = program, Query = query, Limit = 20 },

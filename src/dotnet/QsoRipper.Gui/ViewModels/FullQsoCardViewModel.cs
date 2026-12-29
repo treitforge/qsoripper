@@ -12,6 +12,7 @@ using QsoRipper.Gui.Services;
 using QsoRipper.Gui.Utilities;
 using QsoRipper.Services;
 using QsoRipper.Shared.Formatting;
+using QsoRipper.Shared.Portable;
 using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Gui.ViewModels;
@@ -752,6 +753,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         {
             _sourceQso = displayedSubmission.Clone();
             _sourceQso.LocalId = response.LocalId;
+            OnPropertyChanged(nameof(ActivationLabel));
             _nextMergeBase = _sourceQso.Clone();
             OnPropertyChanged(nameof(IsEditingExisting));
             OnPropertyChanged(nameof(CardTitle));
@@ -820,6 +822,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         ContestId = logger.ContestId;
         ExchangeSent = logger.ExchangeSent;
         Comment = logger.Comment;
+        WorkedSites = logger.WorkedSites;
         Notes = logger.Notes;
         UtcStartText = FormatTimestamp(logger.SuggestedUtcStart);
         UtcEndText = FormatTimestamp(DateTimeOffset.UtcNow);
@@ -908,6 +911,8 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         SatMode = qso.SatMode ?? string.Empty;
         Notes = qso.Notes ?? string.Empty;
         Comment = qso.Comment ?? string.Empty;
+        WorkedSites = PortableEntry.Text(qso);
+        LocalSites = PortableEntry.Text(qso, local: true);
         CwDecodeRxWpmText = qso.HasCwDecodeRxWpm
             ? qso.CwDecodeRxWpm.ToString(CultureInfo.InvariantCulture)
             : string.Empty;
@@ -952,7 +957,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
         ApplyLookupField(nameof(WorkedOperatorName), WorkedOperatorName, BuildName(record), value => WorkedOperatorName = value, replace);
         // A home grid cannot confirm or replace the location of a portable operation.
-        if (!WorkedCallsign.Contains('/', StringComparison.Ordinal)
+        if (string.IsNullOrWhiteSpace(WorkedSites) && !WorkedCallsign.Contains('/', StringComparison.Ordinal)
             && (_sourceQso ?? _newQsoSeed) is not ({ PotaRefs.Count: > 0 } or { HasSotaRef: true })
             && !lookupCallsign.Contains('/', StringComparison.Ordinal))
         {
@@ -1326,6 +1331,11 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
         }
 
         qso = working;
+        if (!PortableEntry.TryApply(working, WorkedSites, false, out error) ||
+            !PortableEntry.TryApply(working, LocalSites, true, out error))
+        {
+            return false;
+        }
         error = ContactValidation.GetError(working, _sourceQso);
         return error is null;
     }

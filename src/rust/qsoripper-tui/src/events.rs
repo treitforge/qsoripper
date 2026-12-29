@@ -30,6 +30,7 @@ pub(crate) type LookupReceiver = watch::Receiver<Option<LookupTarget>>;
 
 /// Events produced by background tasks and forwarded to the main event loop.
 pub(crate) enum AppEvent {
+    Portable(Box<crate::portable::Message>),
     /// A key press received from the terminal.
     Key(crossterm::event::KeyEvent),
     /// 1-second clock tick for updating the time display.

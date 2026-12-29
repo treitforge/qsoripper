@@ -31,6 +31,8 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     };
     let block = Block::bordered()
         .title(title)
+        .title_top(Line::from(app.portable.label()).right_aligned())
+        .title_bottom(app.portable.site_hint(app))
         .title_style(super::TITLE)
         .border_style(Style::default().fg(Color::Yellow));
 
@@ -93,6 +95,21 @@ fn render_callsign_row(frame: &mut Frame, area: Rect, form: &crate::form::LogFor
     let mut spans: Vec<Span<'static>> = Vec::new();
     spans.extend(label_m("", 'C', "allsign "));
     spans.push(styled_field(cs_val, cs_focused, cs_selected));
+    let focused = active && form.focused == Field::WorkedSites;
+    let selected = focused && form.field_selected;
+    spans.push(Span::raw("   Worked Ctrl+G "));
+    let width = usize::from(area.width).saturating_sub(CALLSIGN_WIDTH + 26);
+    spans.push(styled_field(
+        field_value(
+            &form.worked_sites,
+            focused,
+            selected,
+            form.field_cursor,
+            width,
+        ),
+        focused,
+        selected,
+    ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -257,7 +274,7 @@ fn label_m(before: &'static str, mnemonic: char, after: &'static str) -> [Span<'
 ///
 /// When `selected`, shows text padded to width without a cursor.
 /// When focused (not selected), appends `|` cursor and scrolls right when long.
-pub(super) fn field_value(
+pub(crate) fn field_value(
     text: &str,
     focused: bool,
     selected: bool,

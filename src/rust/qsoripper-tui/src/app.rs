@@ -210,6 +210,7 @@ pub(crate) struct App {
     /// All QSOs loaded from the engine (unfiltered source of truth).
     pub(crate) recent_qsos: Vec<RecentQso>,
     pub(crate) trash: crate::trash::Trash,
+    pub(crate) portable: crate::portable::Portable,
     pub(crate) refresh_inflight: bool,
     pub(crate) refresh_again: bool,
     pub(crate) last_refresh: Instant,
@@ -312,6 +313,7 @@ impl App {
             lookup_pending: false,
             recent_qsos: Vec::new(),
             trash: crate::trash::Trash::default(),
+            portable: crate::portable::Portable::default(),
             refresh_inflight: false,
             refresh_again: false,
             last_refresh: Instant::now(),

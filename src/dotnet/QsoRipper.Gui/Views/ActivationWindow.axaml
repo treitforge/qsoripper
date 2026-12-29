@@ -1,0 +1,128 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:QsoRipper.Gui.ViewModels"
+        xmlns:domain="using:QsoRipper.Domain"
+        x:Class="QsoRipper.Gui.Views.ActivationWindow"
+        x:DataType="vm:ActivationPanelViewModel"
+        x:CompileBindings="True"
+        AutomationProperties.AutomationId="ActivationWindow"
+        Title="POTA / SOTA visits" Width="880" Height="610" MinWidth="770" MinHeight="555"
+        WindowStartupLocation="CenterOwner">
+  <Window.Styles>
+    <Style Selector="TextBlock.label">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Opacity" Value="0.8" />
+    </Style>
+    <Style Selector="TextBlock.strong">
+      <Setter Property="FontSize" Value="15" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="Button">
+      <Setter Property="MinHeight" Value="28" />
+    </Style>
+  </Window.Styles>
+  <Grid Margin="18,14" RowDefinitions="Auto,1,*,Auto,Auto" RowSpacing="10">
+    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+      <StackPanel Spacing="3">
+        <TextBlock Text="{Binding ActiveSummary}" Classes="strong" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding ActiveSummary}" />
+        <TextBlock Text="{Binding ActiveLocation}" Classes="label" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding ActiveLocation}" />
+      </StackPanel>
+      <Button Grid.Column="1" Content="Refresh   F5" VerticalAlignment="Center" Command="{Binding RefreshCommand}" IsEnabled="{Binding !Busy}" />
+      <Button Grid.Column="2" Content="Stop visit" VerticalAlignment="Center" Command="{Binding StopCommand}" IsEnabled="{Binding HasActive}" />
+    </Grid>
+    <Border Grid.Row="1" Background="{DynamicResource SystemControlForegroundBaseMediumLowBrush}" />
+    <Grid Grid.Row="2" ColumnDefinitions="*,1,*" ColumnSpacing="16" IsEnabled="{Binding !Busy}">
+      <Grid RowDefinitions="Auto,Auto,*,Auto,Auto,Auto,Auto,Auto" RowSpacing="7">
+        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6">
+          <ComboBox SelectedIndex="{Binding ProgramIndex, Mode=TwoWay}" MinWidth="86" AutomationProperties.Name="Program">
+            <ComboBoxItem Content="POTA" />
+            <ComboBoxItem Content="SOTA" />
+          </ComboBox>
+          <TextBox Grid.Column="1" x:Name="SiteQuery" AutomationProperties.AutomationId="SiteQuery"
+                   Text="{Binding Query, Mode=TwoWay}" PlaceholderText="Name or reference" />
+          <Button Grid.Column="2" Content="Search" Command="{Binding SearchCommand}" />
+        </Grid>
+        <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="6">
+          <TextBlock Classes="label" VerticalAlignment="Center" Text="{Binding Catalog}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Catalog}" />
+          <Button Grid.Column="1" Content="Update catalog" Command="{Binding RefreshCatalogCommand}"
+                  IsEnabled="{Binding !RefreshingCatalog}" ToolTip.Tip="Read the configured file or download the official catalog." />
+        </Grid>
+        <ListBox Grid.Row="2" ItemsSource="{Binding Matches}" SelectedItem="{Binding SelectedSite, Mode=TwoWay}"
+                 x:Name="SiteResults" AutomationProperties.Name="Matching sites" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="domain:ActivityLocation">
+              <StackPanel Spacing="1">
+                <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                  <TextBlock Text="{Binding Reference}" />
+                  <TextBlock Text="{Binding Grid}" Classes="label" />
+                  <TextBlock Text="{Binding Region}" Classes="label" />
+                </StackPanel>
+              </StackPanel>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+        <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="7" IsEnabled="{Binding HasSite}">
+          <Button Content="Add local" Command="{Binding UseLocalCommand}" />
+          <Button Content="Use as worked site" Command="{Binding UseWorkedCommand}" />
+        </StackPanel>
+        <StackPanel Grid.Row="4" Spacing="2">
+          <TextBlock Text="Local references   /   Operating site first" Classes="label" />
+          <TextBlock Text="{Binding ReferenceHint.Description}" FontSize="12" TextTrimming="CharacterEllipsis"
+                     IsVisible="{Binding ReferenceHint.Description, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                     ToolTip.Tip="{Binding ReferenceHint.Description}" />
+        </StackPanel>
+        <TextBox x:Name="VisitReferences" Grid.Row="5" AutomationProperties.AutomationId="VisitReferences"
+                 Text="{Binding References, Mode=TwoWay}" PlaceholderText="{Binding ReferencePrompt}" />
+        <TextBox Grid.Row="6" Text="{Binding Notes, Mode=TwoWay}" PlaceholderText="Optional visit notes" />
+        <Button Grid.Row="7" x:Name="StartVisitButton" AutomationProperties.AutomationId="StartVisitButton"
+                Classes="accent" Content="Start visit   Ctrl+Enter" Command="{Binding StartCommand}" IsEnabled="{Binding !HasActive}" />
+      </Grid>
+      <Border Grid.Column="1" Background="{DynamicResource SystemControlForegroundBaseMediumLowBrush}" />
+      <Grid Grid.Column="2" RowDefinitions="Auto,*,Auto,Auto,Auto" RowSpacing="8">
+        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+          <TextBlock Classes="strong" Text="Visits" VerticalAlignment="Center" />
+          <Button Grid.Column="1" Content="Newer" Command="{Binding PreviousCommand}" IsEnabled="{Binding HasPrevious}" />
+          <Button Grid.Column="2" Content="Older" Command="{Binding NextCommand}" IsEnabled="{Binding HasNext}" />
+        </Grid>
+        <ListBox Grid.Row="1" x:Name="Visits" AutomationProperties.Name="Activation history"
+                 ItemsSource="{Binding Visits}" SelectedItem="{Binding SelectedVisit, Mode=TwoWay}"
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="vm:VisitItem">
+              <StackPanel Spacing="1">
+                <TextBlock Text="{Binding Heading}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" ToolTip.Tip="{Binding Heading}" />
+                <TextBlock Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis" Classes="label" ToolTip.Tip="{Binding Subtitle}" />
+              </StackPanel>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+        <SelectableTextBlock Grid.Row="2" Text="{Binding Detail}" FontSize="12" MinHeight="50" MaxLines="4"
+                             TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Detail}" />
+        <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="7">
+          <Button Content="Resume" Command="{Binding ResumeCommand}" IsEnabled="{Binding CanResume}" />
+          <Button Content="Export ADIF..." Click="ExportAdif" IsEnabled="{Binding CanExport}" />
+        </StackPanel>
+        <StackPanel Grid.Row="4" IsVisible="{Binding EditingContact}" Spacing="5">
+          <TextBlock Text="{Binding ContactLabel}" TextTrimming="CharacterEllipsis" Classes="label" ToolTip.Tip="{Binding ContactLabel}" />
+          <StackPanel Orientation="Horizontal" Spacing="7">
+            <Button Content="Assign to visit..." Command="{Binding PrepareLinkCommand}" CommandParameter="assign" IsEnabled="{Binding CanAssign}" />
+            <Button Content="Detach..." Command="{Binding PrepareLinkCommand}" CommandParameter="detach" IsEnabled="{Binding CanDetach}" />
+          </StackPanel>
+        </StackPanel>
+      </Grid>
+    </Grid>
+    <Grid Grid.Row="3" IsVisible="{Binding HasConfirmation}" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10">
+      <TextBlock Text="{Binding Confirmation}" TextWrapping="Wrap" VerticalAlignment="Center" />
+      <Button Grid.Column="1" Content="Confirm" Command="{Binding ConfirmLinkCommand}" />
+      <Button Grid.Column="2" Content="Cancel" Command="{Binding CancelLinkCommand}" />
+    </Grid>
+    <Grid Grid.Row="4" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+      <StackPanel VerticalAlignment="Center">
+        <TextBlock Text="{Binding Message}" TextWrapping="Wrap" MaxLines="2" ToolTip.Tip="{Binding Message}" />
+        <TextBlock Classes="label" Text="Ctrl+F  Search     Ctrl+L  Local references     Ctrl+G  Use worked site     Esc  Return" />
+      </StackPanel>
+      <Button Grid.Column="1" Content="Return to log" Click="ReturnToLog" VerticalAlignment="Center" />
+    </Grid>
+  </Grid>
+</Window>

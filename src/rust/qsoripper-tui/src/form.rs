@@ -120,6 +120,8 @@ pub(crate) enum Field {
     Comment,
     /// Operator notes.
     Notes,
+    WorkedSites,
+    LocalSites,
     /// Frequency in MHz (free-text).
     FrequencyMhz,
     /// UTC date (`YYYY-MM-DD`).
@@ -263,6 +265,8 @@ const ADV_CORE_FIELDS: &[Field] = &[
     Field::Date,
     Field::Time,
     Field::TimeOff,
+    Field::WorkedSites,
+    Field::LocalSites,
     Field::StationCallsign,
     Field::Band,
     Field::Mode,
@@ -400,6 +404,8 @@ pub(crate) struct LogForm {
     pub(crate) comment: String,
     /// Operator notes.
     pub(crate) notes: String,
+    pub(crate) worked_sites: String,
+    pub(crate) local_sites: String,
     // Advanced — Contest tab
     /// Transmitter power (e.g., "100W", "5W").
     pub(crate) tx_power: String,
@@ -557,6 +563,8 @@ impl LogForm {
             report_ownership: ReportOwnership::default(),
             comment: String::new(),
             notes: String::new(),
+            worked_sites: String::new(),
+            local_sites: String::new(),
             tx_power: String::new(),
             submode_override: String::new(),
             contest_id: String::new(),
@@ -642,7 +650,7 @@ impl LogForm {
         let idx = FIELD_ORDER
             .iter()
             .position(|f| f == &self.focused)
-            .unwrap_or(0);
+            .unwrap_or(FIELD_ORDER.len() - 1);
         self.focused = FIELD_ORDER
             .get((idx + 1) % FIELD_ORDER.len())
             .copied()
@@ -774,6 +782,8 @@ impl LogForm {
             Field::RstRcvd => Some(&mut self.rst_rcvd),
             Field::Comment => Some(&mut self.comment),
             Field::Notes => Some(&mut self.notes),
+            Field::WorkedSites => Some(&mut self.worked_sites),
+            Field::LocalSites => Some(&mut self.local_sites),
             Field::TxPower => Some(&mut self.tx_power),
             Field::Submode => Some(&mut self.submode_override),
             Field::ContestId => Some(&mut self.contest_id),
@@ -849,6 +859,8 @@ impl LogForm {
             Field::RstRcvd => Some(&self.rst_rcvd),
             Field::Comment => Some(&self.comment),
             Field::Notes => Some(&self.notes),
+            Field::WorkedSites => Some(&self.worked_sites),
+            Field::LocalSites => Some(&self.local_sites),
             Field::TxPower => Some(&self.tx_power),
             Field::Submode => Some(&self.submode_override),
             Field::ContestId => Some(&self.contest_id),

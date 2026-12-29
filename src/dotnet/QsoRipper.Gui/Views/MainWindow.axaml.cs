@@ -170,6 +170,17 @@ internal sealed partial class MainWindow : Window
             return;
         }
 
+        if (e.KeyModifiers == KeyModifiers.Control && e.Key is Key.P or Key.G &&
+            (!IsAnyOverlayOpen() || _viewModel.IsFullQsoCardOpen))
+        {
+            e.Handled = true;
+            if (e.Key == Key.P)
+            { OpenActivations(this, EventArgs.Empty); }
+            else
+            { FocusWorkedSites(); }
+            return;
+        }
+
         if (e.KeyModifiers == KeyModifiers.Control && e.Key == Key.T)
         {
             e.Handled = true;
@@ -365,6 +376,7 @@ internal sealed partial class MainWindow : Window
             _viewModel.GridFocusRequested -= OnGridFocusRequested;
             _viewModel.SettingsRequested -= OnSettingsRequested;
             _viewModel.LoggerFocusRequested -= OnLoggerFocusRequested;
+            _viewModel.ActivationsRequested -= OpenActivations;
             _viewModel.ColumnLayoutResetRequested -= OnColumnLayoutResetRequested;
             UnsubscribeColumnOptions(_viewModel.RecentQsos);
             _viewModel = null;
@@ -806,6 +818,7 @@ internal sealed partial class MainWindow : Window
             _viewModel.GridFocusRequested -= OnGridFocusRequested;
             _viewModel.SettingsRequested -= OnSettingsRequested;
             _viewModel.LoggerFocusRequested -= OnLoggerFocusRequested;
+            _viewModel.ActivationsRequested -= OpenActivations;
             _viewModel.ColumnLayoutResetRequested -= OnColumnLayoutResetRequested;
             UnsubscribeColumnOptions(_viewModel.RecentQsos);
         }
@@ -821,6 +834,7 @@ internal sealed partial class MainWindow : Window
             _viewModel.GridFocusRequested += OnGridFocusRequested;
             _viewModel.SettingsRequested += OnSettingsRequested;
             _viewModel.LoggerFocusRequested += OnLoggerFocusRequested;
+            _viewModel.ActivationsRequested += OpenActivations;
             _viewModel.ColumnLayoutResetRequested += OnColumnLayoutResetRequested;
             SubscribeColumnOptions(_viewModel.RecentQsos);
             ApplyDefaultColumnVisibility();

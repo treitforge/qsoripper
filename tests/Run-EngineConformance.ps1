@@ -7,12 +7,20 @@
     Builds the .NET CLI if needed, starts the Rust and managed .NET engines one at a time
     through the standard launcher helper, drives the same CLI workflow against each engine,
     and verifies that the client-observable logbook behavior matches after swapping engines.
+
+.PARAMETER IncludeTui
+    Run the keyboard and ADIF tests with both engines and both storage backends.
+
+.PARAMETER CliExecutable
+    Use this published CLI executable for all commands.
 #>
 
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
     [switch]$SkipBuild,
+    [switch]$IncludeTui,
+    [string]$CliExecutable,
     [switch]$EnforceOffline
 )
 
@@ -30,6 +38,9 @@ $guiTestProject = Join-Path $dotnetRoot 'QsoRipper.Gui.Tests/QsoRipper.Gui.Tests
 $guiTestDll = Join-Path $dotnetRoot 'QsoRipper.Gui.Tests/bin/Release/net10.0/QsoRipper.Gui.Tests.dll'
 $cliDll = Join-Path (Join-Path (Join-Path $cliRoot 'bin') 'Release') 'net10.0'
 $cliDll = Join-Path $cliDll 'QsoRipper.Cli.dll'
+if ($CliExecutable) {
+    $CliExecutable = (Resolve-Path -LiteralPath $CliExecutable).ProviderPath
+}
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $artifactsRoot = Join-Path $repoRoot 'artifacts'
@@ -73,12 +84,12 @@ function Invoke-Cli {
     )
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = 'dotnet'
+    $startInfo.FileName = if ($CliExecutable) { $CliExecutable } else { 'dotnet' }
     $startInfo.WorkingDirectory = $repoRoot
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     $startInfo.UseShellExecute = $false
-    $startInfo.ArgumentList.Add($cliDll)
+    if (-not $CliExecutable) { $startInfo.ArgumentList.Add($cliDll) }
     $startInfo.ArgumentList.Add('--endpoint')
     $startInfo.ArgumentList.Add($script:engineEndpoint)
 
@@ -162,6 +173,58 @@ function Assert-ActivationCommands {
         $adif -notmatch '<SOTA_REF:10>W7O/CC-001' -or $adif -match 'W1S2S' -or $adif.Contains($id) -or
         [regex]::Matches($adif, '(?i)<eor>').Count -ne 1) {
         throw 'The CLI export must contain only the linked contact with all its references.'
+    }
+}
+
+function Build-TerminalVisitTest {
+    # Use one test binary for all storage and engine combinations.
+    Push-Location (Join-Path $repoRoot 'src/rust')
+    try {
+        $results = & cargo test --no-run -p qsoripper-tui --message-format=json-render-diagnostics
+        if ($LASTEXITCODE -ne 0) { throw 'The TUI test build failed.' }
+        foreach ($line in $results) {
+            $item = $line | ConvertFrom-Json
+            if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'qsoripper-tui' -and
+                $item.profile.test -and $item.executable) {
+                return $item.executable
+            }
+        }
+        throw 'Cargo did not report the TUI test binary.'
+    } finally {
+        Pop-Location
+    }
+}
+
+function Assert-TerminalVisit {
+    param([string]$ConfigPath, [string]$Storage)
+
+    $info = [Diagnostics.ProcessStartInfo]::new($terminalTest)
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = $runDirectory
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    foreach ($argument in @('portable::live::portable_visit', '--exact', '--ignored')) {
+        $info.ArgumentList.Add($argument)
+    }
+    foreach ($name in @($info.Environment.Keys | Where-Object { $_ -like 'QSORIPPER_*' })) {
+        $null = $info.Environment.Remove($name)
+    }
+    $info.Environment['QSORIPPER_TUI_TEST_ENDPOINT'] = $script:engineEndpoint
+    $info.Environment['QSORIPPER_TUI_TEST_ROOT'] = $runDirectory
+    $info.Environment['QSORIPPER_TUI_TEST_CONFIG'] = $ConfigPath
+    $info.Environment['QSORIPPER_TUI_TEST_STORAGE'] = $Storage
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $stdout = $output.GetAwaiter().GetResult()
+        $stderr = $errors.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0 -or $stdout -notmatch 'test result: ok\. 1 passed') {
+            throw "Terminal conformance failed or did not run.`n$stdout`n$stderr"
+        }
+    } finally {
+        $process.Dispose()
     }
 }
 
@@ -737,6 +800,10 @@ function Invoke-ConformanceScenario {
     Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'activation'
     Write-Step "Checking CLI activation logging and export against $EngineProfile ($Storage)"
     Assert-ActivationCommands -EngineProfile $EngineProfile -Storage $Storage
+    if ($IncludeTui) {
+        Write-Step "Checking terminal activation logging and export against $EngineProfile ($Storage)"
+        Assert-TerminalVisit -ConfigPath $ConfigPath -Storage $Storage
+    }
 
     return [pscustomobject]@{
         EngineProfile = $EngineProfile
@@ -882,7 +949,11 @@ function Select-ScenarioResult {
 }
 
 try {
-    if (-not $SkipBuild -or -not (Test-Path -LiteralPath $cliDll)) {
+    if ($IncludeTui) {
+        Write-Step "Building the isolated terminal test"
+        $terminalTest = Build-TerminalVisitTest
+    }
+    if (-not $CliExecutable -and (-not $SkipBuild -or -not (Test-Path -LiteralPath $cliDll))) {
         Write-Step 'Building QsoRipper CLI (Release)'
         dotnet build $cliProject -c Release
         if ($LASTEXITCODE -ne 0) {

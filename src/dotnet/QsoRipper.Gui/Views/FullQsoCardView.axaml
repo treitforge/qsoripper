@@ -32,13 +32,12 @@
 
   <Border Background="{DynamicResource SystemControlBackgroundAltHighBrush}"
           CornerRadius="12"
-          Width="1120"
-          Height="720"
+          MaxWidth="1120"
+          MaxHeight="720"
           KeyboardNavigation.TabNavigation="Cycle"
           Padding="20"
           BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
-          BorderThickness="1"
-          BoxShadow="0 12 36 0 #40000000">
+          BorderThickness="1">
     <DockPanel>
       <Grid DockPanel.Dock="Top"
             ColumnDefinitions="*,Auto"
@@ -154,6 +153,20 @@
               </StackPanel>
 
               <StackPanel Grid.Column="1" Spacing="10">
+                <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="8" RowSpacing="2">
+                  <TextBlock Classes="fieldLabel" Text="Worked sites   Ctrl+G" />
+                  <TextBlock Classes="fieldLabel" Grid.Column="1" Text="Local sites" />
+                  <TextBox x:Name="WorkedSitesBox" AutomationProperties.AutomationId="CardWorkedSitesBox"
+                           Text="{Binding WorkedSites, Mode=TwoWay}" Grid.Row="1" PlaceholderText="POTA / SOTA" />
+                  <TextBox Text="{Binding LocalSites, Mode=TwoWay}" Grid.Row="1" Grid.Column="1" PlaceholderText="From active visit" />
+                  <TextBlock Grid.Row="2" Text="{Binding WorkedSiteHint.Description}" ToolTip.Tip="{Binding WorkedSiteHint.Description}"
+                             TextTrimming="CharacterEllipsis" FontSize="11" />
+                  <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding LocalSiteHint.Description}" ToolTip.Tip="{Binding LocalSiteHint.Description}"
+                             TextTrimming="CharacterEllipsis" FontSize="11" />
+                  <Button Grid.Row="3" Content="POTA / SOTA   Ctrl+P" Command="{Binding OpenActivationsCommand}" />
+                  <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding ActivationLabel}" FontSize="11"
+                             VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding ActivationLabel}" />
+                </Grid>
                 <StackPanel>
                   <TextBlock Classes="fieldLabel" Text="Station callsign" />
                   <TextBox Text="{Binding StationCallsign, Mode=OneWay}" Classes="mono" IsReadOnly="True"

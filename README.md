@@ -456,6 +456,9 @@ Thus, local setup and profile tests do not require `grpcurl`.
 ### Portable activity
 
 Both engines store local and worked POTA and SOTA references on one contact.
+Press **Ctrl+P** in the desktop app or terminal to start, resume, inspect, stop, or export a visit.
+Press **Ctrl+G** in the logger to enter worked references.
+See [the portable logging procedure](docs/integrations/activity-catalog.md#use-the-desktop-app-or-terminal).
 Use [the activity catalog](docs/integrations/activity-catalog.md) for offline lookup and temporary operating locations.
 Only an explicit refresh can download catalog data.
 Use [the activation commands](docs/integrations/activity-catalog.md#use-the-cli) to log and export one visit at a time.

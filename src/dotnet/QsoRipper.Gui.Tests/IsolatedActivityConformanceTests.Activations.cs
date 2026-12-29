@@ -50,6 +50,7 @@ public sealed partial class IsolatedActivityConformanceTests
         await VerifyActivationContext(channel, visit);
         await VerifyActivationLifecycle(sessions, log, visit, request);
         await VerifyCorrections(sessions, log, visit, row);
+        await VerifyDesktopActivationAsync(channel, root);
     }
 
     private static StartActivationRequest StartParks(string operation) => new()

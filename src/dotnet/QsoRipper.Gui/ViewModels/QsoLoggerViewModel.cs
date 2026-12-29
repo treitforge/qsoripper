@@ -13,6 +13,7 @@ using QsoRipper.Domain;
 using QsoRipper.Gui.Services;
 using QsoRipper.Services;
 using QsoRipper.Shared.Formatting;
+using QsoRipper.Shared.Portable;
 using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Gui.ViewModels;
@@ -50,10 +51,10 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     // A poll can change every radio field while the operator is still on the same draft.
     internal readonly record struct DraftSnapshot(
         ulong Generation, ulong RadioInputRevision, string Comment, string Notes, string Contest,
-        string Exchange, bool TimerRunning, DateTimeOffset StartTime);
+        string Exchange, string WorkedSites, bool TimerRunning, DateTimeOffset StartTime);
 
     internal DraftSnapshot CaptureDraft() => new(
-        _draftGeneration, _radioInputRevision, Comment, Notes, ContestId, ExchangeSent, _timerRunning, _qsoStartTime);
+        _draftGeneration, _radioInputRevision, Comment, Notes, ContestId, ExchangeSent, WorkedSites, _timerRunning, _qsoStartTime);
 
     // ── Observable properties ────────────────────────────────────────────
 
@@ -77,6 +78,17 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
 
     [ObservableProperty]
     private string _comment = string.Empty;
+
+    [ObservableProperty]
+    private string _workedSites = string.Empty;
+
+    public SiteHint WorkedSiteHint { get; } = new();
+
+    partial void OnWorkedSitesChanged(string value)
+    {
+        WorkedSiteHint.Update(value, _engine);
+        LookupGrid = string.IsNullOrWhiteSpace(value) ? _lastLookupRecord?.GridSquare ?? "" : "";
+    }
 
     [ObservableProperty]
     private string _notes = string.Empty;
@@ -543,6 +555,12 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             qso.ExchangeSent = ExchangeSent.Trim();
         }
 
+        if (!PortableEntry.TryApply(qso, WorkedSites, false, out var siteError))
+        {
+            LogStatusText = siteError!;
+            return;
+        }
+
         if (ContactValidation.GetError(qso) is { } error)
         {
             LogStatusText = error;
@@ -862,6 +880,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         _lookupCts?.Cancel();
         Callsign = string.Empty;
         Comment = string.Empty;
+        WorkedSites = string.Empty;
         Notes = string.Empty;
         ContestId = string.Empty;
         ExchangeSent = string.Empty;
@@ -1003,7 +1022,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         {
             _lastLookupRecord = record;
             LookupName = BuildName(record.FirstName, record.LastName);
-            LookupGrid = record.GridSquare ?? string.Empty;
+            LookupGrid = string.IsNullOrWhiteSpace(WorkedSites) ? record.GridSquare ?? string.Empty : string.Empty;
             LookupCountry = record.Country ?? string.Empty;
             LookupStatusText = string.Empty;
         }
@@ -1050,7 +1069,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
                 {
                     _lastLookupRecord = record;
                     LookupName = BuildName(record.FirstName, record.LastName);
-                    LookupGrid = record.GridSquare ?? string.Empty;
+                    LookupGrid = string.IsNullOrWhiteSpace(WorkedSites) ? record.GridSquare ?? string.Empty : string.Empty;
                     LookupCountry = record.Country ?? string.Empty;
                     LookupStatusText = string.Empty;
                 }

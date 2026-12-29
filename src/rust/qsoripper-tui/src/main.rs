@@ -6,6 +6,7 @@ mod events;
 mod extra_fields;
 mod form;
 mod grpc;
+mod portable;
 mod reconciliation;
 mod safe_create;
 mod trash;
@@ -1264,6 +1265,13 @@ async fn run<B: ratatui::backend::Backend>(
 
     // Prefetch recent QSOs on startup.
     refresh_logbook(&mut app, &event_tx, &channel);
+    app.portable.check(
+        portable::Remote {
+            channel: &channel,
+            events: &event_tx,
+        },
+        true,
+    );
 
     terminal.draw(|f| ui::render_ui(&app, f))?;
 
@@ -1287,6 +1295,13 @@ async fn run<B: ratatui::backend::Backend>(
                 &rig_enabled_tx,
             );
             app.expire_status();
+            portable::Portable::after_event(
+                &mut app,
+                portable::Remote {
+                    channel: &channel,
+                    events: &event_tx,
+                },
+            );
             terminal.draw(|f| ui::render_ui(&app, f))?;
         }
     }
@@ -1305,6 +1320,14 @@ fn handle_event_with_channel(
     rig_enabled_tx: &watch::Sender<bool>,
 ) {
     match event {
+        AppEvent::Portable(message) => portable::Portable::receive(
+            app,
+            *message,
+            portable::Remote {
+                channel,
+                events: event_tx,
+            },
+        ),
         AppEvent::Key(key) => {
             handle_key_with_channel(app, key, channel, event_tx, lookup_tx, rig_enabled_tx);
         }
@@ -1722,6 +1745,7 @@ fn apply_lookup_result(app: &mut App, result: Option<app::CallsignInfo>) {
             }
         }
         if grpc::allow_lookup_grid(&app.form.callsign)
+            && app.form.worked_sites.trim().is_empty()
             && app
                 .editing_source_record
                 .as_ref()
@@ -1774,6 +1798,7 @@ fn handle_key_with_channel(
     let manual_edit = matches!(app.view, app::View::LogEntry | app::View::Advanced)
         && !app.terminal_too_small
         && !app.trash.open
+        && !app.portable.is_open()
         && app.extra_fields_editor.is_none()
         && app.reconciliation.is_none()
         && app.conflict_review.is_none()
@@ -1823,6 +1848,7 @@ fn handle_key_with_channel(
             )
         });
     handle_key_inner(app, key, channel, event_tx, lookup_tx, rig_enabled_tx);
+    portable::protect_worked_grid(app);
     if let Some(old_report) = old_report {
         match field {
             Field::RstSent if app.form.rst_sent != old_report || replacing_selection => {
@@ -1923,6 +1949,17 @@ fn handle_key_inner(
         app.trash.handle_key(key, event_tx, channel);
         return;
     }
+    if app.portable.is_open() {
+        portable::handle(
+            app,
+            key,
+            portable::Remote {
+                channel,
+                events: event_tx,
+            },
+        );
+        return;
+    }
     if app.pending_load.is_some() {
         match key.code {
             KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
@@ -1998,6 +2035,27 @@ fn handle_key_inner(
     }
     if matches!(app.view, app::View::Help) && matches!(key.code, KeyCode::F(9 | 11 | 12)) {
         return;
+    }
+
+    if key.modifiers == KeyModifiers::CONTROL && !matches!(app.view, app::View::Help) {
+        match key.code {
+            KeyCode::Char('p' | 'P') => {
+                portable::handle(
+                    app,
+                    key,
+                    portable::Remote {
+                        channel,
+                        events: event_tx,
+                    },
+                );
+                return;
+            }
+            KeyCode::Char('g' | 'G') => {
+                portable::focus_worked(app);
+                return;
+            }
+            _ => {}
+        }
     }
 
     if matches!(key.code, KeyCode::F(11)) {
@@ -2525,6 +2583,8 @@ fn handle_char_key(app: &mut App, c: char) {
             let ch = if matches!(
                 focused,
                 Field::Callsign
+                    | Field::WorkedSites
+                    | Field::LocalSites
                     | Field::StationCallsign
                     | Field::WorkedOperatorCallsign
                     | Field::SnapshotStationCallsign
@@ -2650,6 +2710,8 @@ fn advanced_tab_for_field(field: Field) -> AdvancedTab {
         | Field::Submode
         | Field::Comment
         | Field::Notes
+        | Field::WorkedSites
+        | Field::LocalSites
         | Field::CwDecodeRxWpm => AdvancedTab::Core,
         Field::WorkedOperatorCallsign
         | Field::WorkedName
@@ -2834,6 +2896,8 @@ fn load_record_into_form(
     app.form.extra_field_rows = Some(editor.rows);
     app.form.comment = src.comment.clone().unwrap_or_default();
     app.form.notes = src.notes.clone().unwrap_or_default();
+    app.form.worked_sites = portable::worked(src);
+    app.form.local_sites = portable::local(src);
     if let Some(hz) = src.frequency_hz {
         app.form.frequency_mhz = grpc::format_frequency_mhz(hz);
     } else if let Some(khz) = {
@@ -3588,6 +3652,10 @@ fn refresh_recent_qsos(
         return;
     }
     app.refresh_inflight = true;
+    app.portable.records_changed(portable::Remote {
+        channel,
+        events: event_tx,
+    });
     app.last_refresh = std::time::Instant::now();
     let tx = event_tx.clone();
     let channel = channel.clone();

@@ -1941,7 +1941,15 @@ Use the current revision for stop and resume.
 An explicit stop ID must never stop a different visit.
 Keep the operation ID for retries of an uncertain start.
 Preserve one QSO when the operator enters several parks.
-Entering references alone does not request a grid lookup.
+The desktop and terminal clients can preview a reference with a local catalog lookup.
+This preview does not set the worked grid.
+Do not use a callsign lookup to supply a home grid for a portable contact.
+Keep a grid that the operator entered.
+Show the active program, references, elapsed time, and contact count.
+Use the effective station profile for the map origin.
+Require an explicit stop before the operator changes the active visit.
+Require confirmation before the operator changes a saved contact's session assignment.
+Keep unrelated edits and the station snapshot when the assignment changes.
 Finish the export stream before publishing a new file.
 Do not overwrite an existing file.
 

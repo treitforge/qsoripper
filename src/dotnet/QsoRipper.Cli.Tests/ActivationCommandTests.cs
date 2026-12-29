@@ -100,12 +100,12 @@ public sealed class ActivationCommandTests
         var temp = Directory.CreateTempSubdirectory();
         try
         {
-        var path = Path.Combine(temp.FullName, "visit.adi");
-        await Assert.ThrowsAsync<InvalidDataException>(() => ActivityClient.SaveAdifAsync(path, Chunks(true), CancellationToken.None));
-        Assert.Empty(temp.EnumerateFiles());
-        await ActivityClient.SaveAdifAsync(path, Chunks(false), CancellationToken.None);
-        await Assert.ThrowsAsync<IOException>(() => ActivityClient.SaveAdifAsync(path, Chunks(true), CancellationToken.None));
-        Assert.Equal("<EOH><CALL:4>W1AW<EOR>", await File.ReadAllTextAsync(path));
+            var path = Path.Combine(temp.FullName, "visit.adi");
+            await Assert.ThrowsAsync<InvalidDataException>(() => ActivityClient.SaveAdifAsync(path, Chunks(true), CancellationToken.None));
+            Assert.Empty(temp.EnumerateFiles());
+            await ActivityClient.SaveAdifAsync(path, Chunks(false), CancellationToken.None);
+            await Assert.ThrowsAsync<IOException>(() => ActivityClient.SaveAdifAsync(path, Chunks(true), CancellationToken.None));
+            Assert.Equal("<EOH><CALL:4>W1AW<EOR>", await File.ReadAllTextAsync(path));
         }
         finally
         { temp.Delete(recursive: true); }
@@ -163,8 +163,13 @@ public sealed class ActivationCommandTests
     {
         private readonly ActivationSession _session = new()
         {
-            SessionId = Visit, Program = ActivityProgram.Pota, Status = ActivationStatus.Active, Revision = 4,
-            References = { "US-0001" }, StartedAt = Timestamp.FromDateTime(DateTime.UnixEpoch), Notes = "Two parks",
+            SessionId = Visit,
+            Program = ActivityProgram.Pota,
+            Status = ActivationStatus.Active,
+            Revision = 4,
+            References = { "US-0001" },
+            StartedAt = Timestamp.FromDateTime(DateTime.UnixEpoch),
+            Notes = "Two parks",
             StationSnapshot = new() { StationCallsign = "W1TEST", ActivityLocation = new() { DisplayName = "Acadia" } },
         };
 

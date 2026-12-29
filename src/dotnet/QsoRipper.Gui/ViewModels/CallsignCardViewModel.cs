@@ -476,7 +476,7 @@ internal sealed partial class CallsignCardViewModel : ObservableObject
         return null;
     }
 
-    private static GeoReference? BuildOriginReference(ActiveStationContext? context)
+    internal static GeoReference? BuildOriginReference(ActiveStationContext? context)
     {
         var profile = context?.EffectiveActiveProfile;
         if (profile is null)

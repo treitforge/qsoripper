@@ -7,6 +7,8 @@ namespace QsoRipper.Gui.Views;
 
 internal sealed partial class FullQsoCardView : UserControl
 {
+    private int _focusRequest;
+
     public FullQsoCardView()
     {
         InitializeComponent();
@@ -50,9 +52,12 @@ internal sealed partial class FullQsoCardView : UserControl
             return;
         }
 
-        Dispatcher.UIThread.Post(
-            () => FocusTab(viewModel.SelectedTabIndex, GetFocusTargetName(viewModel.SelectedTabIndex)),
-            DispatcherPriority.Background);
+        var request = _focusRequest;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (request == _focusRequest)
+            { FocusTab(viewModel.SelectedTabIndex, GetFocusTargetName(viewModel.SelectedTabIndex)); }
+        }, DispatcherPriority.Background);
     }
 
     private void FocusCurrentTab()
@@ -71,6 +76,8 @@ internal sealed partial class FullQsoCardView : UserControl
 
     internal void FocusWorkedCallsign() => FocusTab(0, "WorkedCallsignBox");
 
+    internal void FocusWorkedSites() => FocusTab(0, "WorkedSitesBox");
+
     private void FocusTab(int index, string targetName)
     {
         if (this.FindControl<TabControl>("CardTabs") is { } tabs)
@@ -78,9 +85,13 @@ internal sealed partial class FullQsoCardView : UserControl
             tabs.SelectedIndex = index;
         }
 
-        Dispatcher.UIThread.Post(
-            () => this.FindControl<Control>(targetName)?.Focus(),
-            DispatcherPriority.Loaded);
+        // A direct field shortcut takes precedence over the tab's default focus.
+        var request = ++_focusRequest;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (request == _focusRequest)
+            { this.FindControl<Control>(targetName)?.Focus(); }
+        }, DispatcherPriority.Loaded);
     }
 
     private static string GetFocusTargetName(int index) =>

@@ -15,6 +15,7 @@ namespace QsoRipper.Gui.Services;
 internal sealed class EngineGrpcService : IEngineClient, IDisposable
 {
     private readonly GrpcChannel _channel;
+    public Shared.Portable.IActivityClient Activities { get; }
     private readonly SetupService.SetupServiceClient _setupClient;
     private readonly LogbookService.LogbookServiceClient _logbookClient;
     private readonly LookupService.LookupServiceClient _lookupClient;
@@ -26,6 +27,7 @@ internal sealed class EngineGrpcService : IEngineClient, IDisposable
     public EngineGrpcService(GrpcChannel channel)
     {
         _channel = channel;
+        Activities = new Shared.Portable.ActivityClient(channel.CreateCallInvoker());
         _setupClient = new SetupService.SetupServiceClient(channel);
         _logbookClient = new LogbookService.LogbookServiceClient(channel);
         _lookupClient = new LookupService.LookupServiceClient(channel);

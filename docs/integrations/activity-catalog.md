@@ -86,6 +86,85 @@ Saved contacts keep their site and source version.
 Use the [engine specification](../architecture/engine-specification.md#313-activitycatalogservice) for RPC limits and errors.
 These operations do not start or end a durable activation session.
 
+## Use the desktop app or terminal
+
+### Start a visit
+
+1. Select the station profile for this visit.
+2. Press **Ctrl+P**.
+3. Select POTA or SOTA. In the terminal, **F2** changes the program.
+4. Press **Ctrl+L** to enter local references.
+5. Enter one summit, or enter park references with commas between them.
+   Put the operating site first.
+6. Press **Ctrl+Enter** in the desktop app or **F6** in the terminal.
+7. Check the program and references.
+8. Press **Esc** to return to the logger.
+
+The logger shows the active visit, elapsed hours and minutes, and QSO count.
+The engine adds the local references and visit ID to each new QSO.
+You can log an ordinary QSO without a visit.
+An active visit supplies the station location for distance and bearing calculations.
+It does not change the permanent station profile.
+
+### Find a site
+
+Press **Ctrl+F** in the visits window.
+Enter a name or reference.
+Press **Enter** to search the local catalog.
+Use the arrow keys to select a result.
+Press **Enter** to use it as a local site.
+Alternatively, press **Ctrl+G** to add the worked site to the QSO.
+
+Select **Update catalog** in the desktop app or press **F4** in the terminal for a catalog update.
+You can enter exact references if the catalog is stale or unavailable.
+The logger does not wait for a catalog update.
+
+### Log a park-to-park or summit-to-summit contact
+
+1. Enter the callsign, band, mode, and reports.
+2. Press **Ctrl+G**.
+3. Enter the worked references. For example, enter `US-0015,US-10000,W7O/CC-001`.
+4. Press **F10** to log one contact.
+
+The field accepts multiple parks and one summit.
+The logger does not use a home grid from callsign lookup for a portable contact.
+The site name and grid are for reference.
+Use the QSO card to enter a known grid.
+
+### Stop, resume, or export
+
+Press **Ctrl+P**.
+Use **Stop visit** or **F7** to stop the active visit.
+Stop the active visit before you start or resume a different one.
+Use **F5** to check the result if the engine connection fails.
+
+Select a visit in the history list.
+In the terminal, press **F3** to focus the list.
+Use the start time in UTC and the visit ID to distinguish visits to the same site.
+Select **Resume** or press **F8** to continue the selected visit.
+Select **Export ADIF** or press **Ctrl+E** to export that visit to a new file.
+In the terminal, enter the file path and press **Enter**.
+An export includes only linked contacts that are not in Trash.
+Stopping and exporting do not start an upload.
+
+### Correct a saved contact
+
+Open the QSO card to change local or worked references.
+Save changes to the callsign or local references before you change the visit.
+Press **Ctrl+P** with the contact open.
+Select the correct visit.
+Select **Assign to visit** or press **F9** in the terminal.
+To remove the link, select **Detach** or press **F10** in the terminal.
+
+Review the request before you confirm.
+Confirmation changes the link immediately.
+Assignment replaces local references for the selected program.
+Detachment keeps the references.
+Both actions keep the original station snapshot.
+Canceling other edits on the card does not undo a confirmed assignment.
+
+See the [shortcut list](../keyboard-shortcuts.md#pota-and-sota).
+
 ## Use the CLI
 
 Select the correct engine and station profile.

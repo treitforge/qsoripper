@@ -96,23 +96,23 @@ internal static class PortableEntry
         return true;
     }
 
+    internal static string? VisitError(ActivityProgram program, int parkCount, bool hasSummit) => program switch
+    {
+        ActivityProgram.Pota when parkCount is 0 or > 32 || hasSummit => "For POTA, enter 1 to 32 parks. Put the operating site first.",
+        ActivityProgram.Sota when !hasSummit || parkCount != 0 => "For SOTA, enter one summit.",
+        ActivityProgram.Pota or ActivityProgram.Sota => null,
+        _ => "Select POTA or SOTA.",
+    };
+
     internal static StartActivationRequest Start(ActivityProgram program, string text, string notes, string operationId)
     {
-        if (program is not (ActivityProgram.Pota or ActivityProgram.Sota))
-        {
-            throw new FormatException("Select POTA or SOTA.");
-        }
         if (!TryParse(text, out var parks, out var summit, out var error))
         {
             throw new FormatException(error);
         }
-        if (program == ActivityProgram.Pota && (parks.Count is 0 or > 32 || summit is not null))
+        if (VisitError(program, parks.Count, summit is not null) is { } reason)
         {
-            throw new FormatException("For POTA, enter 1 to 32 parks. Put the operating site first.");
-        }
-        if (program == ActivityProgram.Sota && (summit is null || parks.Count != 0))
-        {
-            throw new FormatException("For SOTA, enter one summit.");
+            throw new FormatException(reason);
         }
         if (notes.Contains('\0', StringComparison.Ordinal) || Encoding.UTF8.GetByteCount(notes) > 4096)
         {

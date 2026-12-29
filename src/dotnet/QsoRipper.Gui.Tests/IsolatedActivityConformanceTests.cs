@@ -8,23 +8,26 @@ using QsoRipper.Services;
 
 namespace QsoRipper.Gui.Tests;
 
-public sealed class IsolatedActivityConformanceTests
+public sealed partial class IsolatedActivityConformanceTests
 {
     private const ActivityProgram Parks = ActivityProgram.Pota;
     private const ActivityProgram Summits = ActivityProgram.Sota;
 
-    [IsolatedMergeFact]
-    public async Task OfflineSitesAndStationHistorySurviveEngineSwitch()
+    private static GrpcChannel ConnectToFixture(out string root)
     {
-        var root = Path.GetFullPath(Required("QSORIPPER_MERGE_TEST_ROOT"));
+        root = Path.GetFullPath(Required("QSORIPPER_MERGE_TEST_ROOT"));
         var config = Path.GetFullPath(Required("QSORIPPER_MERGE_TEST_CONFIG"));
         var endpoint = new Uri(Required("QSORIPPER_MERGE_TEST_ENDPOINT"));
-        var storage = Required("QSORIPPER_MERGE_TEST_STORAGE");
         Assert.True(IPAddress.TryParse(endpoint.Host, out var address) && IPAddress.IsLoopback(address));
         Assert.True(IsWithin(root, config));
         Assert.True(File.Exists(Path.Combine(root, ".merge-conformance-fixture")));
+        return GrpcChannel.ForAddress(endpoint);
+    }
 
-        using var channel = GrpcChannel.ForAddress(endpoint);
+    private static async Task VerifyFixture(GrpcChannel channel, string root)
+    {
+        var config = Path.GetFullPath(Required("QSORIPPER_MERGE_TEST_CONFIG"));
+        var storage = Required("QSORIPPER_MERGE_TEST_STORAGE");
         var setup = (await new SetupService.SetupServiceClient(channel).GetSetupStatusAsync(new GetSetupStatusRequest())).Status;
         var control = new DeveloperControlService.DeveloperControlServiceClient(channel);
         var runtime = (await control.GetRuntimeConfigAsync(new GetRuntimeConfigRequest())).Snapshot;
@@ -36,6 +39,14 @@ public sealed class IsolatedActivityConformanceTests
             Assert.True(IsWithin(root, Path.GetFullPath(runtime.PersistenceLocation)));
         }
 
+    }
+
+    [IsolatedMergeFact]
+    public async Task OfflineSitesAndStationHistorySurviveEngineSwitch()
+    {
+        using var channel = ConnectToFixture(out var root);
+        await VerifyFixture(channel, root);
+        var control = new DeveloperControlService.DeveloperControlServiceClient(channel);
         var catalog = new ActivityCatalogService.ActivityCatalogServiceClient(channel);
         var station = new StationProfileService.StationProfileServiceClient(channel);
         var log = new LogbookService.LogbookServiceClient(channel);

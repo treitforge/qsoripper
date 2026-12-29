@@ -312,7 +312,8 @@ Updates an existing QSO record by `local_id`.
    Clients that need the stored row call `GetQso`.
 
 The engine preserves all engine-owned fields from the existing row.
-These fields include `local_id`, `station_callsign`, `station_snapshot`, `created_at`, `qrz_logid`, and `qrz_bookid`.
+These fields include `local_id`, `station_callsign`, `station_snapshot`, `activation_session_id`, `created_at`, `qrz_logid`, and `qrz_bookid`.
+Use `SetQsoActivation` to change a link. See section 3.14.
 They also include sync state, delete state, and optional QRZ linkage.
 When a client shows the station callsign, station snapshot, QRZ links, or LoTW confirmations, it must make these values read-only.
 The operator can change the active station profile for new QSOs without changing an existing QSO.
@@ -645,6 +646,7 @@ Remove valid shadow copies when a dedicated value exists.
 For different case variants of one tag, use the first valid key in ordinal order.
 If all variants are invalid, export only the first key in ordinal order.
 An import refresh replaces each supplied valid list or summit and keeps omitted fields.
+For a linked QSO, keep the local references of the activation program.
 Export each standard field once.
 Preserve `SIG`, `SIG_INFO`, `MY_SIG`, and `MY_SIG_INFO` independently in `extra_fields`, including their original whitespace.
 A reference alone does not start an activation or verify the worked grid.
@@ -1402,7 +1404,8 @@ Returns the currently active station context.
 
 **Behavior:**
 - Return the saved station profile, any session override, and the effective profile in `ActiveStationContext`.
-- Apply a selected activity location last. See section 3.13.
+- For an active session, use its station snapshot. See section 3.14.
+- Otherwise, apply a selected activity location last. See section 3.13.
 - If no active profile is set, return an empty context (not an error).
 
 #### SetSessionStationProfileOverride
@@ -1801,6 +1804,133 @@ The selection does not create a durable activation session.
 
 ---
 
+### 3.14 ActivationService
+
+An `ActivationSession` identifies one visit in one logbook.
+Use the session ID to select contacts.
+Two visits to the same park on the same day have different IDs.
+Never infer membership from a date, time, callsign, grid, or reference.
+
+| RPC | Purpose |
+|---|---|
+| `StartActivation` | Start one visit or find the result of an earlier start. |
+| `StopActivation` | Close the specified visit. |
+| `ResumeActivation` | Continue a closed visit with the same ID. |
+| `GetActiveActivation` | Get the active session for the current station context. |
+| `GetActivation` | Read one session by ID. |
+| `ListActivations` | Read a page of sessions in this logbook. |
+| `SetQsoActivation` | Assign, move, or detach one saved QSO. |
+| `ListActivationQsos` | Stream one page of the contacts for a session. |
+| `ExportActivationAdif` | Stream ADIF for all contacts in the session except those in trash. |
+
+#### Station context and location
+
+Use the effective station profile before a temporary location or activation changes the site.
+Set `station_context_id` to the station callsign, operator callsign, and profile name, with `|` between fields.
+Trim each value.
+Use uppercase ASCII callsigns and keep the case of the profile name.
+If the operator callsign is empty, use the station callsign.
+Use an empty name for an unnamed profile.
+
+Permit only one active session per context in the logbook.
+A different operator or profile can have a separate active session.
+A profile change does not close the previous session.
+Return to the original context to use that session again.
+`GetActiveActivation` returns an absent `session` when no session applies.
+
+Save a copy of the first site's catalog record at the start.
+Keep its display name, region or association, grid, coordinates, elevation, and source data when available.
+Keep the station and operator identity in `station_snapshot`.
+If the local catalog has no match, keep the program and reference.
+Leave unknown location fields empty.
+Do not copy the home location or require a network request.
+
+An active session supplies `ActiveStationContext.activation_session_id`, `activity_location`, the effective station profile, and the origin for distance and bearing.
+Start and resume clear the temporary site.
+Reject temporary site selection and clearing with `FAILED_PRECONDITION` during an activation.
+Stop restores the underlying station profile.
+Refresh, restart, stop, and resume do not change a saved snapshot.
+
+#### Lifecycle and retries
+
+Require a selected station for start, stop, and resume.
+Stop and resume also require the original context.
+Return `FAILED_PRECONDITION` if these conditions are absent.
+Use nonzero UUIDs with hyphens for session and operation IDs.
+Return `INVALID_ARGUMENT` for invalid input and `NOT_FOUND` for an unknown session or contact.
+
+For `StartActivation`, supply a new `operation_id`, one program, and 1 to 32 park references or one summit reference.
+Use the reference rules in section 3.2.
+Use at most 64 ASCII bytes per input reference.
+Remove duplicate parks after normalization and keep the first occurrence.
+Permit up to 4,096 UTF-8 bytes of notes without NUL.
+
+The engine assigns a new `session_id` and sets status to `ACTIVE` at revision 1.
+Set `started_at`, `created_at`, and `updated_at` to the same UTC time in milliseconds.
+Keep the operation ID for the life of the session.
+A retry with the same context, program, ordered references, and notes returns the current session, even after a stop.
+It does not reopen the session.
+Return `ALREADY_EXISTS` for incompatible reuse of an operation ID or a second active visit in the same context.
+
+Stop and resume require `session_id` and `expected_revision` in the range 1 through 2^63 minus 2.
+Stop sets status to `CLOSED` and records `ended_at`.
+Resume sets status to `ACTIVE` and clears `ended_at`.
+Each change increments the revision and sets `updated_at`.
+Keep the original start time.
+If the target status already applies, accept the current or immediately preceding revision without a write.
+Return `ABORTED` for other stale revisions.
+Return `ALREADY_EXISTS` if another session prevents a resume.
+
+#### Logging and corrections
+
+Ignore a client-supplied session ID on create.
+For `LogQso` and the first successful `LogQsoOnce`, read the active session for the current context.
+Copy its ID, station snapshot, and local references to the new QSO in the same write.
+Use `my_pota_refs` for POTA and `my_sota_ref` for SOTA.
+Keep the other program and the worked references independent.
+Never read the catalog on the save path.
+Replays keep the original link, even when a different session is active.
+
+Reject conflicting local references on create or edit.
+Return `INVALID_ARGUMENT` for a standard save or `REJECTED` for `LogQsoOnce`.
+Preserve the link and its local references on unrelated edits, omitted fields, merges, and import refreshes.
+Reject a replacement with `ABORTED` if a concurrent write changes the record between read and commit.
+ADIF imports do not start a session or inherit an active session.
+Never include the session or operation ID in ADIF.
+
+For `SetQsoActivation`, supply the QSO `local_id`.
+Omit `expected_session_id` for an unlinked contact.
+Omit the target `session_id` to detach.
+If the requested link already applies, return the saved contact without a write.
+Return `ABORTED` if the expected link differs or a concurrent change prevents the write.
+
+Accept an active or closed target session with the same station callsign.
+Use its local references.
+Require `replace_local_references` to replace conflicting local references for its program.
+Return `FAILED_PRECONDITION` for a station mismatch, a reference conflict, or a contact in trash.
+Keep the original station snapshot and worked fields.
+Detach keeps the recorded local references.
+Only a change to the exported references marks a synchronized contact as modified.
+Membership changes do not initiate an upload.
+
+#### Lists, deletion, and export
+
+For both lists, use a zero-based offset up to 2,147,483,647 and a limit up to 500.
+A zero limit selects 100 entries.
+List sessions by descending start time and then descending session ID.
+List and export contacts by ascending UTC time and then ascending local ID.
+Use the exact stored link, including for a closed session.
+
+Soft deletion keeps the link.
+Hide contacts in trash unless `ListActivationQsos.include_deleted` is true.
+Restore returns the contact to the list and export.
+Purge removes only the contact and its link.
+An empty session remains available.
+Use the standard ADIF serializer and `include_header` for export.
+Do not upload the result or change sync status.
+
+---
+
 ## 4. Storage Contract
 
 ### 4.1 Backend Selection
@@ -1816,7 +1946,7 @@ Selection is controlled by the `QSORIPPER_STORAGE_BACKEND` environment variable.
 
 The engine must keep the open logbook when the operator changes settings without changing the storage target.
 This rule includes station profile changes, session overrides, and runtime configuration resets.
-Keep the logbook identity, contacts, trash, lookup snapshots, and pending operations.
+Keep the logbook identity, contacts, activation sessions, trash, lookup snapshots, and pending operations.
 The storage target changes when the backend changes or the active SQLite database path changes.
 An unused SQLite path does not change the memory logbook.
 
@@ -1854,12 +1984,28 @@ The SQLite backend stores QSO records as protobuf binary blobs in a `record` col
 | `band` | `INTEGER` | `NOT NULL` | Proto Band enum value (indexed) |
 | `mode` | `INTEGER` | `NOT NULL` | Proto Mode enum value (indexed) |
 | `contest_id` | `TEXT` | | Contest identifier (indexed) |
+| `activation_session_id` | `TEXT` | Nullable foreign key | Exact membership in `activation_sessions` |
 | `created_at_ms` | `INTEGER` | | Creation timestamp in ms |
 | `updated_at_ms` | `INTEGER` | | Last update timestamp in ms |
 | `sync_status` | `INTEGER` | `NOT NULL` | Proto SyncStatus enum value (indexed) |
 | `record` | `BLOB` | `NOT NULL` | Full QsoRecord serialized as protobuf |
 
 **Design rationale:** The `record` BLOB stores the complete proto-serialized `QsoRecord`. Extraction columns duplicate key fields for efficient SQL-level filtering and indexing. When reading, the engine deserializes from the `record` BLOB to get the full domain object.
+
+#### `activation_sessions` table
+
+Store the serialized `ActivationSession` in `record`.
+Use `session_id` as the primary key and a unique index on `operation_id`.
+Index `started_at_ms` and `session_id` for paging.
+Enforce unique `context_id` where `status = 1` (active).
+Check the expected `revision` in the same write that changes the status.
+Apply these constraints across independent SQLite connections.
+
+Index linked QSOs by `activation_session_id`, `utc_timestamp_ms`, and `local_id`.
+Write the indexed fields and the protobuf record together.
+Existing contacts start with a null link.
+Both engines must reopen the same SQLite file with all sessions, links, and retry results intact.
+The memory backend enforces the same rules for the life of the logbook.
 
 #### `sync_metadata` table
 
@@ -2767,6 +2913,7 @@ Both engines currently report the following capabilities:
 | `setup` | First-run setup wizard |
 | `station-profiles` | Station profile management |
 | `activity-catalog` | Offline POTA and SOTA catalogs and local site selection |
+| `activation-sessions` | Activation lifecycle, contact membership, and ADIF export |
 | `runtime-config` | Runtime configuration updates |
 | `rig-control` | rigctld integration |
 | `space-weather` | NOAA space weather data |

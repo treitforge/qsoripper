@@ -68,6 +68,8 @@ message QsoRecord {
   repeated string pota_refs = 134;     // ADIF POTA_REF
   optional string my_sota_ref = 135;   // ADIF MY_SOTA_REF
   optional string sota_ref = 136;      // ADIF SOTA_REF
+  // Engine-owned membership. ADIF carries references only.
+  optional string activation_session_id = 137;
   optional string worked_country = 42;
   optional uint32 worked_dxcc = 43;
   optional string worked_state = 44;

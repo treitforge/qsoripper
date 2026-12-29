@@ -60,6 +60,7 @@ app.MapGrpcService<ManagedRigControlGrpcService>();
 app.MapGrpcService<ManagedSpaceWeatherGrpcService>();
 app.MapGrpcService<ManagedGreatCircleGrpcService>();
 app.MapGrpcService<ManagedActivityCatalogGrpcService>();
+app.MapGrpcService<ManagedActivationGrpcService>();
 app.MapGrpcService<ManagedCwGrpcService>();
 app.MapGet("/", () => "QsoRipper .NET engine host. Use a gRPC client.");
 

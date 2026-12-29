@@ -8,6 +8,7 @@
 mod cache;
 mod provider;
 mod search;
+mod sessions;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +33,7 @@ use std::{
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 
+#[derive(Clone)]
 pub(crate) struct CatalogService {
     runtime: Arc<RuntimeConfigManager>,
     setup: Arc<SetupState>,

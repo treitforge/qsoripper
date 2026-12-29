@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "services/export_activation_adif_request.proto";
+import "services/export_activation_adif_response.proto";
+import "services/get_activation_request.proto";
+import "services/get_activation_response.proto";
+import "services/get_active_activation_request.proto";
+import "services/get_active_activation_response.proto";
+import "services/list_activation_qsos_request.proto";
+import "services/list_activation_qsos_response.proto";
+import "services/list_activations_request.proto";
+import "services/list_activations_response.proto";
+import "services/resume_activation_request.proto";
+import "services/resume_activation_response.proto";
+import "services/set_qso_activation_request.proto";
+import "services/set_qso_activation_response.proto";
+import "services/start_activation_request.proto";
+import "services/start_activation_response.proto";
+import "services/stop_activation_request.proto";
+import "services/stop_activation_response.proto";
+
+service ActivationService {
+  rpc StartActivation(StartActivationRequest) returns (StartActivationResponse);
+  rpc StopActivation(StopActivationRequest) returns (StopActivationResponse);
+  rpc ResumeActivation(ResumeActivationRequest) returns (ResumeActivationResponse);
+  rpc GetActiveActivation(GetActiveActivationRequest) returns (GetActiveActivationResponse);
+  rpc GetActivation(GetActivationRequest) returns (GetActivationResponse);
+  rpc ListActivations(ListActivationsRequest) returns (ListActivationsResponse);
+  rpc SetQsoActivation(SetQsoActivationRequest) returns (SetQsoActivationResponse);
+  rpc ListActivationQsos(ListActivationQsosRequest) returns (stream ListActivationQsosResponse);
+  rpc ExportActivationAdif(ExportActivationAdifRequest) returns (stream ExportActivationAdifResponse);
+}

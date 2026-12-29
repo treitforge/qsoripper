@@ -47,6 +47,7 @@ use qsoripper_core::proto::qsoripper::domain::{
     Band, ConflictPolicy, ContestCalendarEntry, Mode, StationProfile,
 };
 use qsoripper_core::proto::qsoripper::services::{
+    activation_service_server::ActivationServiceServer,
     activity_catalog_service_server::ActivityCatalogServiceServer,
     contest_calendar_service_server::{ContestCalendarService, ContestCalendarServiceServer},
     cw_service_server::{CwService, CwServiceServer},
@@ -183,7 +184,8 @@ where
         .add_service(SpaceWeatherServiceServer::new(space_weather_service))
         .add_service(RigControlServiceServer::new(rig_control_service))
         .add_service(GreatCircleServiceServer::new(great_circle_service))
-        .add_service(ActivityCatalogServiceServer::new(catalog_service))
+        .add_service(ActivityCatalogServiceServer::new(catalog_service.clone()))
+        .add_service(ActivationServiceServer::new(catalog_service))
         .add_service(CwServiceServer::new(cw_service))
         .add_service(DeveloperControlServiceServer::new(
             developer_control_service,
@@ -663,7 +665,11 @@ impl LogbookService for DeveloperLogbookService {
         &self,
         request: Request<LogQsoRequest>,
     ) -> Result<Response<LogQsoResponse>, Status> {
-        let (engine, active_station_profile) = self.runtime_config.create_context().await;
+        let (engine, active_station_profile) = self
+            .runtime_config
+            .create_context()
+            .await
+            .map_err(map_storage_error)?;
         let request = request.into_inner();
         let qso = request
             .qso
@@ -904,7 +910,11 @@ impl LogbookService for DeveloperLogbookService {
         )
         .map_err(|_| Status::invalid_argument("Invalid QSO request."))?
         .to_vec();
-        let (engine, station) = self.runtime_config.create_context().await;
+        let (engine, station) = self
+            .runtime_config
+            .create_context()
+            .await
+            .map_err(map_storage_error)?;
         let store = engine.logbook_store();
         if store.logbook_identity().await.map_err(map_storage_error)? != expected_logbook_id {
             return Err(Status::failed_precondition(
@@ -1653,6 +1663,7 @@ const RUST_ENGINE_CAPABILITIES: &[&str] = &[
     "setup",
     "station-profiles",
     "activity-catalog",
+    "activation-sessions",
     "runtime-config",
     "rig-control",
     "contest-calendar",
@@ -2468,6 +2479,7 @@ fn qso_list_query_from_request(request: &ListQsosRequest) -> Result<QsoListQuery
         band_filter,
         mode_filter,
         contest_id: request.contest_id.as_deref().and_then(non_empty_string),
+        activation_session_id: None,
         limit: (request.limit > 0).then_some(request.limit),
         offset: request.offset,
         sort,

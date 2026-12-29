@@ -6,7 +6,7 @@ using QsoRipper.Services;
 
 namespace QsoRipper.Engine.DotNet.Tests;
 
-public sealed class ActivityCatalogTests : IDisposable
+public sealed partial class ActivityCatalogTests : IDisposable
 {
     private const ActivityProgram Parks = ActivityProgram.Pota;
     private const ActivityProgram Summits = ActivityProgram.Sota;

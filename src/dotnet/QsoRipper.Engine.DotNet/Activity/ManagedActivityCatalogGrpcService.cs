@@ -128,17 +128,17 @@ internal sealed class ManagedActivityCatalogGrpcService(ManagedEngineState state
         {
             throw Error(StatusCode.FailedPrecondition, "The activity has no valid coordinates.");
         }
-        try
-        {
-            return new() { Context = state.SelectActivity(site) };
-        }
-        catch (NoActiveStationProfileException)
-        {
-            throw Error(StatusCode.FailedPrecondition, "Select a station profile first.");
-        }
+        return new() { Context = SelectSite(site) };
     }
 
     public override Task<ClearActivityLocationResponse> ClearActivityLocation(
         ClearActivityLocationRequest request, ServerCallContext context) =>
-        Task.FromResult(new ClearActivityLocationResponse { Context = state.SelectActivity(null) });
+        Task.FromResult(new ClearActivityLocationResponse { Context = SelectSite(null) });
+
+    private ActiveStationContext SelectSite(ActivityLocation? site)
+    {
+        try
+        { return state.SelectActivity(site); }
+        catch (InvalidOperationException error) { throw Error(StatusCode.FailedPrecondition, error.Message); }
+    }
 }

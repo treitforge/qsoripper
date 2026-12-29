@@ -1,3 +1,5 @@
+mod activation;
+
 use super::*;
 use crate::runtime_config::{
     STATION_CALLSIGN_ENV_VAR, STATION_COUNTY_ENV_VAR, STATION_GRID_ENV_VAR,
@@ -193,7 +195,7 @@ async fn service_uses_local_origin_and_preserves_qso_history() -> TestResult {
     assert!((second.distance_km - 1.11195).abs() < 0.00001);
     assert_eq!(second.bearing_degrees, Some(0.0));
 
-    let (log, effective) = engine.runtime.create_context().await;
+    let (log, effective) = engine.runtime.create_context().await?;
     let saved = log
         .log_qso_with_station_profile(draft(), effective.as_ref())
         .await?;
@@ -218,7 +220,7 @@ async fn service_uses_local_origin_and_preserves_qso_history() -> TestResult {
     engine
         .select_activity_location(select(Sota, "W7O/CC-001"))
         .await?;
-    let (log, effective) = engine.runtime.create_context().await;
+    let (log, effective) = engine.runtime.create_context().await?;
     let summit = log
         .log_qso_with_station_profile(draft(), effective.as_ref())
         .await?;

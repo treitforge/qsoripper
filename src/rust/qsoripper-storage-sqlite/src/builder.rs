@@ -87,6 +87,7 @@ impl SqliteStorageBuilder {
             .map_err(map_sqlite_error)?;
         apply_soft_delete_migration(&connection)?;
         apply_import_key_migration(&connection)?;
+        apply_activation_migration(&connection)?;
         apply_lotw_sync_metadata_migration(&connection)?;
         connection
             .execute(HISTORY_INDEX_MIGRATION)
@@ -136,6 +137,29 @@ impl SqliteStorageBuilder {
                 .collect(),
         })
     }
+}
+
+fn apply_activation_migration(connection: &ConnectionThreadSafe) -> Result<(), StorageError> {
+    crate::with_immediate_transaction(connection, || {
+        connection
+            .execute(crate::migrations::ACTIVATION_SESSIONS)
+            .map_err(map_sqlite_error)?;
+        if !has_column(connection, "qsos", "activation_session_id")? {
+            connection
+                .execute(
+                    "ALTER TABLE qsos ADD COLUMN activation_session_id TEXT
+                     REFERENCES activation_sessions(session_id)",
+                )
+                .map_err(map_sqlite_error)?;
+        }
+        connection
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_qsos_activation
+                 ON qsos(activation_session_id, utc_timestamp_ms, local_id)
+                 WHERE activation_session_id IS NOT NULL",
+            )
+            .map_err(map_sqlite_error)
+    })
 }
 
 fn apply_import_key_migration(connection: &ConnectionThreadSafe) -> Result<(), StorageError> {

@@ -10,7 +10,7 @@ namespace QsoRipper.Engine.DotNet;
 internal static class ManagedQsoMerge
 {
     private static readonly HashSet<int> EngineFields =
-        [1, 2, 3, 10, 17, 32, 33, 70, 71, 72, 73, 74, 118, 119, 120, 121, 122];
+        [1, 2, 3, 10, 17, 32, 33, 70, 71, 72, 73, 74, 118, 119, 120, 121, 122, 137];
     private static readonly int[][] CoupledFields =
     [
         [13, 116, 15], // band and transmit frequency

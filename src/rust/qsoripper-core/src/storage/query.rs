@@ -30,6 +30,8 @@ pub struct QsoListQuery {
     pub mode_filter: Option<Mode>,
     /// Restrict results to a single contest identifier.
     pub contest_id: Option<String>,
+    /// Exact session membership, independent of time and activity references.
+    pub activation_session_id: Option<String>,
     /// Maximum number of rows to return. `None` means unbounded.
     pub limit: Option<u32>,
     /// Number of rows to skip before returning results.
@@ -49,6 +51,7 @@ impl Default for QsoListQuery {
             band_filter: None,
             mode_filter: None,
             contest_id: None,
+            activation_session_id: None,
             limit: None,
             offset: 0,
             sort: QsoSortOrder::NewestFirst,

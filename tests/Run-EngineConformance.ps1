@@ -149,7 +149,7 @@ function Assert-ProtectedMergeConformance {
     param(
         [string]$ConfigPath,
         [string]$Storage,
-        [ValidateSet('merge', 'once', 'reconciliation', 'activity')][string]$TestKind = 'merge',
+        [ValidateSet('merge', 'once', 'reconciliation', 'activity', 'activation')][string]$TestKind = 'merge',
         [string]$Phase = '',
         [string]$StatePath = ''
     )
@@ -163,7 +163,8 @@ function Assert-ProtectedMergeConformance {
     $testFilter = switch ($TestKind) {
         'once' { 'FullyQualifiedName~IsolatedIdempotencyConformanceTests' }
         'reconciliation' { 'FullyQualifiedName~IsolatedReconciliationConformanceTests' }
-        'activity' { 'FullyQualifiedName~IsolatedActivityConformanceTests' }
+        'activity' { 'FullyQualifiedName~IsolatedActivityConformanceTests.OfflineSitesAndStationHistorySurviveEngineSwitch' }
+        'activation' { 'FullyQualifiedName~IsolatedActivityConformanceTests.ActivationSessionsSurviveEngineSwitch' }
         default { 'FullyQualifiedName~IsolatedMergeConformanceTests' }
     }
     foreach ($argument in @('vstest', $guiTestDll, "--TestCaseFilter:$testFilter")) {
@@ -677,6 +678,8 @@ function Invoke-ConformanceScenario {
     Write-Step "Checking offline activity locations against $EngineProfile ($Storage)"
     Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'activity'
     Assert-WorkedActivityLocation -EngineProfile $EngineProfile
+    Write-Step "Checking activation sessions against $EngineProfile ($Storage)"
+    Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'activation'
 
     return [pscustomobject]@{
         EngineProfile = $EngineProfile
@@ -764,6 +767,13 @@ function Assert-SharedSetupRoundTrip {
     Write-Step "Checking offline catalogs and portable contacts with $SecondEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activity' -Phase 'replay' -StatePath $operationState
 
+    Write-Step "Starting a durable activation with $SecondEngineProfile"
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activation' -Phase 'seed' -StatePath $operationState
+    Stop-TestEngine
+
+    Write-Step "Checking the active session and export with $FirstEngineProfile"
+    $null = Start-TestEngine -EngineProfile $FirstEngineProfile -ConfigPath $configPath -Storage '' -SqlitePath '' -OfflineCatalog
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activation' -Phase 'replay' -StatePath $operationState
     Stop-TestEngine
 }
 

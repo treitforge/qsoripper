@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+message ListActivationQsosRequest {
+  string session_id = 1;
+  uint32 limit = 2;
+  uint32 offset = 3;
+  bool include_deleted = 4;
+}

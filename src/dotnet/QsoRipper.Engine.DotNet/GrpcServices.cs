@@ -312,6 +312,10 @@ internal sealed class ManagedLogbookGrpcService(ManagedEngineState state)
         {
             return Task.FromResult(state.UpdateQso(request));
         }
+        catch (QsoMergeConflictException ex)
+        {
+            throw new RpcException(new Status(StatusCode.Aborted, ex.Message));
+        }
         catch (QsoSoftDeletedException ex)
         {
             throw new RpcException(new Status(StatusCode.FailedPrecondition, ex.Message));

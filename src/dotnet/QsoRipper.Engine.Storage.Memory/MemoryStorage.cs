@@ -280,6 +280,11 @@ public sealed partial class MemoryStorage : IEngineStorage, ILogbookStore, ILook
                 items = items.Where(q => q.Mode == mode);
             }
 
+            if (query.ActivationSessionId is { } sessionId)
+            {
+                items = items.Where(q => q.HasActivationSessionId && q.ActivationSessionId == sessionId);
+            }
+
             if (!string.IsNullOrWhiteSpace(query.ContestId))
             {
                 items = items.Where(q =>

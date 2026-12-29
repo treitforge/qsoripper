@@ -86,6 +86,30 @@ Saved contacts keep their site and source version.
 Use the [engine specification](../architecture/engine-specification.md#313-activitycatalogservice) for RPC limits and errors.
 These operations do not start or end a durable activation session.
 
+## Record a visit
+
+Use `ActivationService` when you need a separate log for each visit.
+SQLite keeps the sessions and contact links across engine restarts.
+Memory storage keeps them only while the logbook remains open.
+
+1. Select the station profile for this visit.
+2. Call `StartActivation` with a new operation UUID and the program.
+   Include one summit or a list of parks.
+   Put the reference for your operating location first.
+3. Keep the returned session ID and revision.
+4. Log contacts with `LogQso` or `LogQsoOnce`.
+   The engine supplies the local references.
+   Supply the worked references separately.
+5. Call `StopActivation` with the session ID and current revision.
+6. Use `ExportActivationAdif` with that ID to export only the contacts from this visit.
+
+Use the same operation UUID to retry an uncertain start.
+Use `ResumeActivation` to continue an earlier visit.
+Use a new start for a different visit to the same site.
+An import never selects a session automatically.
+Use `SetQsoActivation` to correct a link after logging.
+See the [activation contract](../architecture/engine-specification.md#314-activationservice) for retry and correction rules.
+
 ## Confirm the worked location
 
 Use `--worked-site` only when you know the site of the other station.

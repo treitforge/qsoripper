@@ -22,6 +22,11 @@ pub trait EngineStorage: Send + Sync {
 /// Persistence operations for the QSO logbook and sync metadata.
 #[tonic::async_trait]
 pub trait LogbookStore: Send + Sync {
+    /// The activation store shares the QSO database and its lifetime.
+    fn activations(&self) -> Option<&dyn super::ActivationStore> {
+        None
+    }
+
     /// Acquire an exclusive provider/QSO upload lease without waiting.
     /// The lease is released when its value is dropped.
     async fn try_upload_lease(

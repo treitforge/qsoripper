@@ -15,4 +15,5 @@ message ActiveStationContext {
   qsoripper.domain.StationProfile session_override_profile = 5;
   repeated string warnings = 6;
   qsoripper.domain.ActivityLocation activity_location = 7;
+  optional string activation_session_id = 8;
 }

@@ -26,6 +26,9 @@ public sealed record QsoListQuery
     /// <summary>Exact match on the contest identifier (case-insensitive).</summary>
     public string? ContestId { get; init; }
 
+    /// <summary>Exact session membership, independent of time and activity references.</summary>
+    public string? ActivationSessionId { get; init; }
+
     /// <summary>Maximum number of records to return. <c>null</c> means no limit.</summary>
     public int? Limit { get; init; }
 

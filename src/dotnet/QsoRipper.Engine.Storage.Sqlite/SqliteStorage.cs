@@ -140,10 +140,10 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                     """
                     INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign,
                         utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record,
-                        deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint)
+                        deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint, activation_session_id)
                     VALUES ($local_id, $qrz_logid, $qrz_bookid, $station_callsign, $worked_callsign,
                         $utc_timestamp_ms, $band, $mode, $contest_id, $created_at_ms, $updated_at_ms, $sync_status, $record,
-                        $deleted_at_ms, $pending_remote_delete, $external_identity, $import_fingerprint)
+                        $deleted_at_ms, $pending_remote_delete, $external_identity, $import_fingerprint, $activation_session_id)
                     """;
                 BindQsoParameters(cmd, qso);
                 ExecuteQsoWrite(cmd);
@@ -481,6 +481,12 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                 cmd.Parameters.AddWithValue("$mode", (int)mode);
             }
 
+            if (query.ActivationSessionId is { } sessionId)
+            {
+                whereClauses.Add("activation_session_id = $activation_session_id");
+                cmd.Parameters.AddWithValue("$activation_session_id", sessionId);
+            }
+
             if (!string.IsNullOrWhiteSpace(query.ContestId))
             {
                 whereClauses.Add("contest_id = $contest_id COLLATE NOCASE");
@@ -813,6 +819,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
 
             ApplySoftDeleteMigration();
             ApplyImportKeyMigration();
+            ApplyActivationMigration();
             ApplyLotwSyncMetadataMigration();
         }
     }
@@ -906,6 +913,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
         cmd.Parameters.AddWithValue("$band", (int)qso.Band);
         cmd.Parameters.AddWithValue("$mode", (int)qso.Mode);
         cmd.Parameters.AddWithValue("$contest_id", (object?)NullIfEmpty(qso.ContestId) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$activation_session_id", qso.HasActivationSessionId ? qso.ActivationSessionId : DBNull.Value);
         cmd.Parameters.AddWithValue("$created_at_ms", NullableMsToDbValue(TimestampToMs(qso.CreatedAt)));
         cmd.Parameters.AddWithValue("$updated_at_ms", NullableMsToDbValue(TimestampToMs(qso.UpdatedAt)));
         cmd.Parameters.AddWithValue("$sync_status", (int)qso.SyncStatus);
@@ -938,7 +946,8 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                 deleted_at_ms = $deleted_at_ms,
                 pending_remote_delete = $pending_remote_delete,
                 external_identity = $external_identity,
-                import_fingerprint = $import_fingerprint
+                import_fingerprint = $import_fingerprint,
+                activation_session_id = $activation_session_id
             WHERE local_id = $local_id
             """;
         if (expectedRecord is not null)
@@ -1125,10 +1134,10 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                 insert.CommandText = """
                     INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign,
                         utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record,
-                        deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint)
+                        deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint, activation_session_id)
                     VALUES ($local_id, $qrz_logid, $qrz_bookid, $station_callsign, $worked_callsign,
                         $utc_timestamp_ms, $band, $mode, $contest_id, $created_at_ms, $updated_at_ms, $sync_status, $record,
-                        $deleted_at_ms, $pending_remote_delete, $external_identity, $import_fingerprint)
+                        $deleted_at_ms, $pending_remote_delete, $external_identity, $import_fingerprint, $activation_session_id)
                     """;
                 BindQsoParameters(insert, proposed);
                 ExecuteQsoWrite(insert);

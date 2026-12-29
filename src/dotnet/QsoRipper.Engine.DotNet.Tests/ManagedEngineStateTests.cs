@@ -2363,7 +2363,7 @@ public sealed class ManagedEngineStateTests : IDisposable
         }
     }
 
-    private sealed class TestServerStreamWriter<T> : IServerStreamWriter<T>
+    internal sealed class TestServerStreamWriter<T> : IServerStreamWriter<T>
     {
         public List<T> Messages { get; } = [];
 

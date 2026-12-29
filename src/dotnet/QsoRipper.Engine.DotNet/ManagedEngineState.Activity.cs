@@ -11,6 +11,10 @@ internal sealed partial class ManagedEngineState
     {
         lock (_gate)
         {
+            if (ActiveActivationNoLock() is not null)
+            {
+                throw new InvalidOperationException("Stop the active session before changing the temporary location.");
+            }
             _activity = site is null ? null : (GetBaseProfileNoLock() ?? throw new NoActiveStationProfileException(), site.Clone());
             return BuildActiveStationContextNoLock();
         }
@@ -24,7 +28,10 @@ internal sealed partial class ManagedEngineState
         }
     }
 
-    private StationProfile? GetEffectiveActiveProfileNoLock()
+    private StationProfile? GetEffectiveActiveProfileNoLock() => ActiveActivationNoLock() is { } session
+        ? ActivationRules.EffectiveProfile(session) : GetTemporaryProfileNoLock();
+
+    private StationProfile? GetTemporaryProfileNoLock()
     {
         if (_activity is not { } active)
         {
@@ -56,7 +63,15 @@ internal sealed partial class ManagedEngineState
 
     private void ApplyStationContextNoLock(QsoRecord qso)
     {
-        ManagedQsoParity.MaterializeStationSnapshotForCreate(qso, GetEffectiveActiveProfileNoLock());
+        qso.ClearActivationSessionId();
+        if (ActiveActivationNoLock() is { } session)
+        {
+            ActivationRules.Link(qso, session, replace: false);
+            qso.StationSnapshot = session.StationSnapshot.Clone();
+            qso.StationCallsign = session.StationSnapshot.StationCallsign;
+            return;
+        }
+        ManagedQsoParity.MaterializeStationSnapshotForCreate(qso, GetTemporaryProfileNoLock());
         if (_activity is not { } active || qso.StationSnapshot is not { } snapshot)
         {
             return;

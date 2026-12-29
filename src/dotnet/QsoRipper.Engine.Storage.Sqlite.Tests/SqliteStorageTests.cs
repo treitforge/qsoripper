@@ -807,6 +807,17 @@ public sealed class SqliteStorageTests : IDisposable
     //  Helpers
     // ──────────────────────────────────────────────
 
+    private static void AssertUsesIndex(SqliteCommand cmd, string index)
+    {
+        using var reader = cmd.ExecuteReader();
+        var details = new List<string>();
+        while (reader.Read())
+        {
+            details.Add(reader.GetString(3));
+        }
+        Assert.Contains(details, detail => detail.Contains(index, StringComparison.Ordinal));
+    }
+
     private async Task InsertThreeQsos()
     {
         // q1: 2026-01-15T12:00Z, 20m FT8
@@ -1169,6 +1180,7 @@ public sealed class SqliteStorageTests : IDisposable
                 foreach (var id in new[] { "first", "second" })
                 {
                     var legacy = MakeQso(id, "W1AW", Band._20M, Mode.Ft8, "2026-04-01T00:00:00Z");
+                    legacy.MyPotaRefs.Add("US-0001");
                     legacy.ExtraFields["APP_POTACAT_UUID"] = "FB443E8E-F4F5-472E-8CCD-0EBBE404AC09";
                     using var insert = raw.CreateCommand();
                     insert.CommandText = "INSERT INTO qsos (local_id, station_callsign, worked_callsign, band, mode, sync_status, record) VALUES ($id, 'K7RND', 'W1AW', 0, 0, 0, $record)";
@@ -1185,6 +1197,9 @@ public sealed class SqliteStorageTests : IDisposable
             {
                 var first = await storage.Logbook.GetQsoAsync("first");
                 Assert.NotNull(first);
+                Assert.Equal("US-0001", Assert.Single(first.MyPotaRefs));
+                Assert.False(first.HasActivationSessionId);
+                Assert.Empty(await storage.ListActivationsAsync(10, 0));
                 var key = QsoImportKey.External(first);
                 Assert.NotNull(key);
                 Assert.Equal(2, (await storage.Logbook.FindImportKeyAsync(key.Value)).Count);
@@ -1207,6 +1222,17 @@ public sealed class SqliteStorageTests : IDisposable
             {
                 verify.Open();
                 using var cmd = verify.CreateCommand();
+                cmd.CommandText = "SELECT count(*) FROM qsos WHERE activation_session_id IS NOT NULL";
+                Assert.Equal(0L, cmd.ExecuteScalar());
+                cmd.CommandText = """
+                    EXPLAIN QUERY PLAN SELECT record FROM activation_sessions WHERE context_id='K7TST' AND status=1
+                    """;
+                AssertUsesIndex(cmd, "idx_activation_active");
+                cmd.CommandText = """
+                    EXPLAIN QUERY PLAN SELECT record FROM qsos WHERE deleted_at_ms IS NULL AND activation_session_id='visit'
+                    ORDER BY utc_timestamp_ms, local_id LIMIT 100
+                    """;
+                AssertUsesIndex(cmd, "idx_qsos_activation");
                 cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_qsos_deleted_at_ms'";
                 using var reader = cmd.ExecuteReader();
                 Assert.True(reader.Read(), "idx_qsos_deleted_at_ms should exist after migrating a legacy DB");

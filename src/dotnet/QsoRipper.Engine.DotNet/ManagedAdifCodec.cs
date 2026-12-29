@@ -736,6 +736,7 @@ internal static class ManagedAdifCodec
         }
 
         qso.LotwSyncStatus = DeriveLotwSyncStatus(qso);
+        ActivityReferences.Normalize(qso);
 
         return qso;
     }
@@ -960,9 +961,11 @@ internal static class ManagedAdifCodec
         AddOptionalStringField(fields, "COMMENT", qso.Comment);
         AddOptionalStringField(fields, "NOTES", qso.Notes);
 
+        fields.AddRange(ActivityReferences.Fields(qso));
         foreach (var pair in qso.ExtraFields)
         {
-            if (pair.Key == Storage.QsoImportKey.FingerprintField || FieldIsOverridden(qso, stationSnapshot, pair.Key))
+            if (pair.Key == Storage.QsoImportKey.FingerprintField || ActivityReferences.Overrides(qso, pair.Key)
+                || FieldIsOverridden(qso, stationSnapshot, pair.Key))
             {
                 continue;
             }

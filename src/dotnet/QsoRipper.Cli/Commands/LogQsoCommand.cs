@@ -32,7 +32,8 @@ internal static class LogQsoCommand
             }
             args = args[1..];
         }
-        if (!TryBuildQso(callsign, args, out var qso, out var noEnrich, out var fromRig, out var error))
+        var site = new WorkedSite();
+        if (!TryBuildQso(callsign, args, out var qso, out var noEnrich, out var fromRig, out var error, site))
         {
             if (protectedCreate)
             {
@@ -82,6 +83,7 @@ internal static class LogQsoCommand
         }
 
         ApplyDefaultRst(requestQso);
+        await site.FillGridAsync(channel, requestQso);
 
         if (!noEnrich)
         {
@@ -132,7 +134,8 @@ internal static class LogQsoCommand
         return TryBuildQso(callsign, args, out qso, out noEnrich, out _, out error);
     }
 
-    internal static bool TryBuildQso(string callsign, string[] args, out QsoRecord? qso, out bool noEnrich, out bool fromRig, out string? error)
+    internal static bool TryBuildQso(string callsign, string[] args, out QsoRecord? qso, out bool noEnrich, out bool fromRig, out string? error,
+        WorkedSite? site = null)
     {
         qso = null;
         noEnrich = false;
@@ -191,7 +194,7 @@ internal static class LogQsoCommand
             qso.Mode = mode.Value;
         }
 
-        if (!TryApplyOptionalArgs(args, qso, optionalArgsStart, ref noEnrich, out error))
+        if (!TryApplyOptionalArgs(args, qso, optionalArgsStart, ref noEnrich, out error, site))
         {
             return false;
         }
@@ -240,7 +243,8 @@ internal static class LogQsoCommand
         return TryApplyOptionalArgs(args, qso, 2, ref noEnrich, out error);
     }
 
-    internal static bool TryApplyOptionalArgs(string[] args, QsoRecord qso, int startIndex, ref bool noEnrich, out string? error)
+    internal static bool TryApplyOptionalArgs(string[] args, QsoRecord qso, int startIndex, ref bool noEnrich, out string? error,
+        WorkedSite? site = null)
     {
         error = null;
 
@@ -328,6 +332,12 @@ internal static class LogQsoCommand
                 case "--name":
                     error = "Missing value for --name.";
                     return false;
+                case "--worked-site":
+                    if (!(site ??= new WorkedSite()).TrySelect(++i < args.Length ? args[i] : "", qso, out error))
+                    {
+                        return false;
+                    }
+                    break;
                 case "--grid" when i < args.Length - 1:
                     qso.WorkedGrid = args[++i].ToUpperInvariant();
                     break;
@@ -594,7 +604,7 @@ internal static class LogQsoCommand
 
     internal static bool TryFillLookupGrid(QsoRecord qso, CallsignRecord record)
     {
-        if (qso.HasWorkedGrid || qso.WorkedCallsign.Contains('/', StringComparison.Ordinal)
+        if (qso.HasWorkedGrid || ActivitySite.NeedsWorkedLocation(qso)
             || string.IsNullOrWhiteSpace(record.GridSquare))
         {
             return false;

@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
         .build_server(true)
         .build_client(true)
+        .boxed(".qsoripper.domain.StationSnapshot.activity_location")
         .compile_protos(&protos, &[&proto_root])?;
 
     let dsp_root = PathBuf::from("../../../src/c/qsoripper-dsp");

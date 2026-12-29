@@ -26,6 +26,7 @@ public sealed partial class MemoryStorage
         }
 
         var stored = qso.Clone();
+        ActivityReferences.Normalize(stored);
         RemoveQsoCore(stored.LocalId);
         _qsos[stored.LocalId] = stored;
         UpdateQrzLogidIndexCore(stored.LocalId, stored);

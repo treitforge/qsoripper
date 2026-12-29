@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+csv = "1.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha2 = "0.10"
+tempfile = "3"
 time = { workspace = true }
 dotenvy = "0.15"
 keyring-core = "1.1"
@@ -33,9 +37,6 @@ apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 dbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust", "vendored"] }
-
-[dev-dependencies]
-tempfile = "3"
 
 [lints]
 workspace = true

@@ -43,8 +43,7 @@ async fn import_warns_once_for_accepted_portable_grids() -> Result<(), Box<dyn s
     assert!(first
         .warnings
         .iter()
-        .any(|w| w
-            == "Imported or refreshed QSOs with slash callsigns and unverified grid sources: 1."));
+        .any(|w| w == "Imported or refreshed portable QSOs with unverified grid sources: 1."));
     let skipped = engine
         .import_adif_qsos(vec![portable.clone()], None, false)
         .await?;
@@ -77,7 +76,6 @@ async fn import_warns_once_for_accepted_portable_grids() -> Result<(), Box<dyn s
     assert!(refreshed
         .warnings
         .iter()
-        .any(|w| w
-            == "Imported or refreshed QSOs with slash callsigns and unverified grid sources: 1."));
+        .any(|w| w == "Imported or refreshed portable QSOs with unverified grid sources: 1."));
     Ok(())
 }

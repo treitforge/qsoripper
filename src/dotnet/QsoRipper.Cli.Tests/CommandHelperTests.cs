@@ -9,6 +9,21 @@ namespace QsoRipper.Cli.Tests;
 public sealed class CommandHelperTests
 {
     [Fact]
+    public void Explicit_worked_site_is_separate_from_the_home_grid_and_local_station()
+    {
+        Assert.True(LogQsoCommand.TryBuildQso("W1AW", ["20m", "CW", "--worked-site", "us-0001"],
+            out var park, out _, out var error), error);
+        Assert.Equal("US-0001", Assert.Single(park!.PotaRefs));
+        Assert.Empty(park.MyPotaRefs);
+        Assert.False(LogQsoCommand.TryFillLookupGrid(park, new CallsignRecord { GridSquare = "FN31" }));
+        Assert.False(park.HasWorkedGrid);
+        var enrich = false;
+        Assert.True(UpdateQsoCommand.TryApplyUpdates(["--worked-site", "w7o/cc-001"], park, ref enrich, out error), error);
+        Assert.Equal("W7O/CC-001", park.SotaRef);
+        Assert.False(park.HasMySotaRef);
+    }
+
+    [Fact]
     public void Logging_and_editing_reject_a_frequency_on_another_band()
     {
         Assert.False(LogQsoCommand.TryBuildQso("W1AW", ["20m", "FT8", "--freq", "7.100"], out _, out _, out var error));

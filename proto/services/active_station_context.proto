@@ -4,6 +4,7 @@ package qsoripper.services;
 
 option csharp_namespace = "QsoRipper.Services";
 
+import "domain/activity_location.proto";
 import "domain/station_profile.proto";
 
 message ActiveStationContext {
@@ -13,4 +14,6 @@ message ActiveStationContext {
   bool has_session_override = 4;
   qsoripper.domain.StationProfile session_override_profile = 5;
   repeated string warnings = 6;
+  qsoripper.domain.ActivityLocation activity_location = 7;
+  optional string activation_session_id = 8;
 }

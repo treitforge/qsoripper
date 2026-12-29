@@ -1,5 +1,7 @@
 //! In-memory storage adapter for `QsoRipper` engine services.
 
+mod activation;
+
 use qsoripper_core::application::logbook::is_pending_sync_status;
 use qsoripper_core::domain::import::ImportKey;
 use qsoripper_core::domain::lookup::normalize_callsign;
@@ -32,6 +34,7 @@ impl Default for MemoryStorage {
 #[derive(Debug)]
 struct MemoryState {
     logbook_id: String,
+    activations: activation::Sessions,
     create_operations: BTreeMap<String, CreateOperation>,
     create_operations_by_local_id: BTreeMap<String, Vec<String>>,
     upload_claims: BTreeMap<(String, CreateSyncProvider), UploadClaim>,
@@ -58,6 +61,7 @@ impl Default for MemoryState {
     fn default() -> Self {
         Self {
             logbook_id: qsoripper_core::domain::qso::new_local_id(),
+            activations: activation::Sessions::default(),
             create_operations: BTreeMap::new(),
             create_operations_by_local_id: BTreeMap::new(),
             upload_claims: BTreeMap::new(),
@@ -170,7 +174,8 @@ impl MemoryState {
         Ok(())
     }
 
-    fn put_qso(&mut self, qso: QsoRecord) -> Result<(), StorageError> {
+    fn put_qso(&mut self, mut qso: QsoRecord) -> Result<(), StorageError> {
+        qsoripper_core::domain::activity::normalize(&mut qso);
         self.ensure_import_key(&qso)?;
         self.remove_qso(&qso.local_id);
         for key in ImportKey::keys(&qso) {
@@ -237,6 +242,10 @@ impl EngineStorage for MemoryStorage {
 
 #[tonic::async_trait]
 impl LogbookStore for MemoryStorage {
+    fn activations(&self) -> Option<&dyn qsoripper_core::storage::ActivationStore> {
+        Some(self)
+    }
+
     async fn has_unresolved_qrz_delete(&self, local_id: &str) -> Result<bool, StorageError> {
         Ok(self
             .state
@@ -1210,6 +1219,11 @@ fn matches_query(record: &QsoRecord, query: &QsoListQuery) -> bool {
         }
     }
 
+    if query.activation_session_id.is_some()
+        && record.activation_session_id != query.activation_session_id
+    {
+        return false;
+    }
     if let Some(contest_id) = query.contest_id.as_deref() {
         if record.contest_id.as_deref() != Some(contest_id) {
             return false;

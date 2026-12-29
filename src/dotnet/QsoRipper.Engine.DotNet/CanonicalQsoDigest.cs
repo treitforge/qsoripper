@@ -27,7 +27,7 @@ internal static class CanonicalQsoDigest
 
     private static byte[] Canonicalize(ReadOnlySpan<byte> bytes, bool isQso)
     {
-        var fields = new List<(ulong Tag, byte[] Data, byte[] SortKey)>();
+        var fields = new List<(ulong Tag, byte[] Data, byte[]? SortKey)>();
         var offset = 0;
         while (offset < bytes.Length)
         {
@@ -77,16 +77,14 @@ internal static class CanonicalQsoDigest
                     throw new InvalidDataException("Unsupported protobuf wire type.");
             }
             var data = output.ToArray();
-            fields.Add((tag, data, sortKey ?? data));
+            fields.Add((tag, data, sortKey));
         }
 
-        fields.Sort(static (left, right) =>
-        {
-            var order = left.Tag.CompareTo(right.Tag);
-            return order != 0 ? order : left.SortKey.AsSpan().SequenceCompareTo(right.SortKey);
-        });
+        // Stable ordering keeps repeated park references in the submitted order.
+        // Only map entries have a secondary sort key.
         using var result = new MemoryStream();
-        foreach (var (_, data, _) in fields)
+        foreach (var (_, data, _) in fields.OrderBy(f => f.Tag)
+            .ThenBy(f => f.SortKey, Comparer<byte[]?>.Create((a, b) => a.AsSpan().SequenceCompareTo(b))))
         {
             result.Write(data);
         }

@@ -723,7 +723,7 @@ fn report_station_callsign(qso: &QsoRecord) -> &str {
 
 fn merge_confirmation_enrichment(target: &mut QsoRecord, source: &QsoRecord) {
     if fill_string(&mut target.worked_grid, source.worked_grid.as_deref()) {
-        target.worked_grid_unverified = target.worked_callsign.contains('/');
+        target.worked_grid_unverified = crate::domain::activity::needs_worked_location(target);
     }
     fill_string(&mut target.worked_state, source.worked_state.as_deref());
     fill_string(&mut target.worked_county, source.worked_county.as_deref());

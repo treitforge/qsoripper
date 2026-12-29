@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+message SetQsoActivationRequest {
+  string local_id = 1;
+  // Omit to detach. A missing expected ID means that the contact has no link.
+  optional string session_id = 2;
+  optional string expected_session_id = 3;
+  bool replace_local_references = 4;
+}

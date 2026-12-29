@@ -441,8 +441,9 @@ impl AdifMapper {
         }
 
         qso.lotw_sync_status = derive_lotw_sync_status(&qso).into();
+        crate::domain::activity::normalize(&mut qso);
 
-        qso.worked_grid_unverified = qso.worked_callsign.contains('/')
+        qso.worked_grid_unverified = crate::domain::activity::needs_worked_location(&qso)
             && qso
                 .worked_grid
                 .as_deref()
@@ -774,9 +775,23 @@ impl AdifMapper {
             }
         }
 
+        if !qso.my_pota_refs.is_empty() {
+            push_field(&mut fields, "MY_POTA_REF", qso.my_pota_refs.join(","));
+        }
+        if !qso.pota_refs.is_empty() {
+            push_field(&mut fields, "POTA_REF", qso.pota_refs.join(","));
+        }
+        if let Some(value) = &qso.my_sota_ref {
+            push_field(&mut fields, "MY_SOTA_REF", value);
+        }
+        if let Some(value) = &qso.sota_ref {
+            push_field(&mut fields, "SOTA_REF", value);
+        }
+
         // Extra fields (round-trip overflow)
         for (k, v) in &qso.extra_fields {
             if k == crate::domain::import::FINGERPRINT_FIELD
+                || crate::domain::activity::overrides(qso, k)
                 || field_is_overridden(qso, station_snapshot.as_ref(), k)
             {
                 continue;
@@ -1301,6 +1316,10 @@ mod tests {
         home.insert("CALL", "W1AW").unwrap();
         home.insert("GRIDSQUARE", "FN31").unwrap();
         assert!(!AdifMapper::record_to_qso(&home).worked_grid_unverified);
+        home.insert("MY_POTA_REF", "US-0002").unwrap();
+        assert!(!AdifMapper::record_to_qso(&home).worked_grid_unverified);
+        home.insert("POTA_REF", "US-0001").unwrap();
+        assert!(AdifMapper::record_to_qso(&home).worked_grid_unverified);
         let mut no_grid = Record::new();
         no_grid.insert("CALL", "W1AW/8").unwrap();
         assert!(!AdifMapper::record_to_qso(&no_grid).worked_grid_unverified);

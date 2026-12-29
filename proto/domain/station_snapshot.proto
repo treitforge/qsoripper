@@ -4,6 +4,8 @@ package qsoripper.domain;
 
 option csharp_namespace = "QsoRipper.Domain";
 
+import "domain/activity_location.proto";
+
 // Immutable local-station values captured on a saved QSO.
 message StationSnapshot {
   optional string profile_name = 1;  // Active profile label at save time
@@ -22,4 +24,5 @@ message StationSnapshot {
   optional string arrl_section = 14;  // Logging station ARRL section used for this QSO
   optional double altitude_meters = 15;  // Logging station altitude in meters above mean sea level (ADIF MY_ALTITUDE)
   optional string gridsquare_ext = 16;  // Logging station Maidenhead grid square extension (ADIF MY_GRIDSQUARE_EXT)
+  ActivityLocation activity_location = 17;  // Local selection at creation, independent of later refreshes
 }

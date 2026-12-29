@@ -13,6 +13,14 @@ namespace QsoRipper.Engine.Storage.Sqlite;
 /// </summary>
 public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILookupSnapshotStore, IDisposable
 {
+    private static QsoRecord DecodeQso(byte[] bytes)
+    {
+        // Upgrade legacy records on read. The next write persists the dedicated fields.
+        var record = QsoRecord.Parser.ParseFrom(bytes);
+        ActivityReferences.Normalize(record);
+        return record;
+    }
+
     private const string MigrationSql =
         """
         CREATE TABLE IF NOT EXISTS qsos (
@@ -132,10 +140,10 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                     """
                     INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign,
                         utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record,
-                        deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint)
+                        deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint, activation_session_id)
                     VALUES ($local_id, $qrz_logid, $qrz_bookid, $station_callsign, $worked_callsign,
                         $utc_timestamp_ms, $band, $mode, $contest_id, $created_at_ms, $updated_at_ms, $sync_status, $record,
-                        $deleted_at_ms, $pending_remote_delete, $external_identity, $import_fingerprint)
+                        $deleted_at_ms, $pending_remote_delete, $external_identity, $import_fingerprint, $activation_session_id)
                     """;
                 BindQsoParameters(cmd, qso);
                 ExecuteQsoWrite(cmd);
@@ -182,7 +190,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             select.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
             select.Parameters.AddWithValue("$local_id", expected.LocalId);
             var payload = select.ExecuteScalar() as byte[];
-            if (payload is null || !QsoRecordEquality.AreEqual(QsoRecord.Parser.ParseFrom(payload), expected))
+            if (payload is null || !QsoRecordEquality.AreEqual(DecodeQso(payload), expected))
             {
                 return new ValueTask<bool>(false);
             }
@@ -211,7 +219,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             select.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
             select.Parameters.AddWithValue("$local_id", expected.LocalId);
             var payload = select.ExecuteScalar() as byte[];
-            if (payload is null || !QsoRecordEquality.AreEqual(QsoRecord.Parser.ParseFrom(payload), expected) ||
+            if (payload is null || !QsoRecordEquality.AreEqual(DecodeQso(payload), expected) ||
                 GetUploadClaimCore(expected.LocalId, CreateSyncProvider.Qrz, transaction) is not null)
             {
                 return ValueTask.FromResult(false);
@@ -253,7 +261,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                     return new ValueTask<QsoRecord?>((QsoRecord?)null);
                 }
 
-                var stored = QsoRecord.Parser.ParseFrom(payload);
+                var stored = DecodeQso(payload);
                 afterRead?.Invoke();
                 afterRead = null;
                 var unchangedSinceUploadStarted = Equals(stored.UpdatedAt, expectedUpdatedAt);
@@ -363,7 +371,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             {
                 return false;
             }
-            var existing = QsoRecord.Parser.ParseFrom(payload);
+            var existing = DecodeQso(payload);
             afterRead?.Invoke();
             afterRead = null;
             if (GetQrzDeleteAttemptCore(localId, null) is not null)
@@ -410,7 +418,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             if (reader.Read())
             {
                 var blob = (byte[])reader["record"];
-                return new ValueTask<QsoRecord?>(QsoRecord.Parser.ParseFrom(blob));
+                return new ValueTask<QsoRecord?>(DecodeQso(blob));
             }
 
             return new ValueTask<QsoRecord?>((QsoRecord?)null);
@@ -473,6 +481,12 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                 cmd.Parameters.AddWithValue("$mode", (int)mode);
             }
 
+            if (query.ActivationSessionId is { } sessionId)
+            {
+                whereClauses.Add("activation_session_id = $activation_session_id");
+                cmd.Parameters.AddWithValue("$activation_session_id", sessionId);
+            }
+
             if (!string.IsNullOrWhiteSpace(query.ContestId))
             {
                 whereClauses.Add("contest_id = $contest_id COLLATE NOCASE");
@@ -510,7 +524,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             while (reader.Read())
             {
                 var blob = (byte[])reader["record"];
-                results.Add(QsoRecord.Parser.ParseFrom(blob));
+                results.Add(DecodeQso(blob));
             }
 
             IReadOnlyList<QsoRecord> readOnly = results;
@@ -562,7 +576,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             while (reader.Read())
             {
                 var blob = (byte[])reader["record"];
-                entries.Add(QsoRecord.Parser.ParseFrom(blob));
+                entries.Add(DecodeQso(blob));
             }
 
             return new ValueTask<QsoHistoryPage>(new QsoHistoryPage(entries, total));
@@ -805,6 +819,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
 
             ApplySoftDeleteMigration();
             ApplyImportKeyMigration();
+            ApplyActivationMigration();
             ApplyLotwSyncMetadataMigration();
         }
     }
@@ -898,6 +913,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
         cmd.Parameters.AddWithValue("$band", (int)qso.Band);
         cmd.Parameters.AddWithValue("$mode", (int)qso.Mode);
         cmd.Parameters.AddWithValue("$contest_id", (object?)NullIfEmpty(qso.ContestId) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$activation_session_id", qso.HasActivationSessionId ? qso.ActivationSessionId : DBNull.Value);
         cmd.Parameters.AddWithValue("$created_at_ms", NullableMsToDbValue(TimestampToMs(qso.CreatedAt)));
         cmd.Parameters.AddWithValue("$updated_at_ms", NullableMsToDbValue(TimestampToMs(qso.UpdatedAt)));
         cmd.Parameters.AddWithValue("$sync_status", (int)qso.SyncStatus);
@@ -930,7 +946,8 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                 deleted_at_ms = $deleted_at_ms,
                 pending_remote_delete = $pending_remote_delete,
                 external_identity = $external_identity,
-                import_fingerprint = $import_fingerprint
+                import_fingerprint = $import_fingerprint,
+                activation_session_id = $activation_session_id
             WHERE local_id = $local_id
             """;
         if (expectedRecord is not null)
@@ -952,7 +969,7 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
         using var cmd = _connection.CreateCommand();
         cmd.CommandText = "SELECT record FROM qsos WHERE local_id = $local_id";
         cmd.Parameters.AddWithValue("$local_id", localId);
-        return cmd.ExecuteScalar() is byte[] payload ? QsoRecord.Parser.ParseFrom(payload) : null;
+        return cmd.ExecuteScalar() is byte[] payload ? DecodeQso(payload) : null;
     }
 
     private static object NullableMsToDbValue(long? value)
@@ -1117,10 +1134,10 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
                 insert.CommandText = """
                     INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign,
                         utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record,
-                        deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint)
+                        deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint, activation_session_id)
                     VALUES ($local_id, $qrz_logid, $qrz_bookid, $station_callsign, $worked_callsign,
                         $utc_timestamp_ms, $band, $mode, $contest_id, $created_at_ms, $updated_at_ms, $sync_status, $record,
-                        $deleted_at_ms, $pending_remote_delete, $external_identity, $import_fingerprint)
+                        $deleted_at_ms, $pending_remote_delete, $external_identity, $import_fingerprint, $activation_session_id)
                     """;
                 BindQsoParameters(insert, proposed);
                 ExecuteQsoWrite(insert);
@@ -1260,6 +1277,6 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
             return null;
         }
         return new LogQsoOperation((byte[])reader.GetValue(0), reader.GetString(1), reader.GetInt32(2), reader.GetInt32(3),
-            reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : QsoRecord.Parser.ParseFrom((byte[])reader.GetValue(5)));
+            reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : DecodeQso((byte[])reader.GetValue(5)));
     }
 }

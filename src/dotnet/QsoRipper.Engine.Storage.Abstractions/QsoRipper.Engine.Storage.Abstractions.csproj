@@ -13,6 +13,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Shared\Validation\ActivitySite.cs" Link="Shared\Validation\ActivitySite.cs" />
     <Protobuf Include="..\..\..\proto\domain\*.proto"
               ProtoRoot="..\..\..\proto"
               GrpcServices="None" />

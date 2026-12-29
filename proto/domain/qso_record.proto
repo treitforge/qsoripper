@@ -59,9 +59,17 @@ message QsoRecord {
   optional string worked_operator_callsign = 38;
   optional string worked_operator_name = 40;
   optional string worked_grid = 41;
-  // True when an imported slash-call grid has no verified location source.
+  // True when an imported portable grid has no verified location source.
   // This marker applies to the current worked_grid value only.
   bool worked_grid_unverified = 132;
+
+  // --- Portable activities (one physical contact, in operator order) ---
+  repeated string my_pota_refs = 133;  // ADIF MY_POTA_REF
+  repeated string pota_refs = 134;     // ADIF POTA_REF
+  optional string my_sota_ref = 135;   // ADIF MY_SOTA_REF
+  optional string sota_ref = 136;      // ADIF SOTA_REF
+  // Engine-owned membership. ADIF carries references only.
+  optional string activation_session_id = 137;
   optional string worked_country = 42;
   optional uint32 worked_dxcc = 43;
   optional string worked_state = 44;

@@ -15,6 +15,7 @@ var persistedSetup = SharedSetupConfigPersistence.Load(options.ConfigPath);
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.ConfigureKestrel(kestrel => ConfigureListenEndpoint(kestrel, options.ListenAddress));
 builder.Services.AddGrpc();
+builder.Services.AddSingleton(_ => new ActivityCatalog(options.ConfigPath));
 builder.Services.AddSingleton(_ =>
     new ManagedCwController(ManagedCwKeyerConfig.FromSources(
         persistedSetup.Config.CwKeying,
@@ -58,6 +59,8 @@ app.MapGrpcService<ManagedContestCalendarGrpcService>();
 app.MapGrpcService<ManagedRigControlGrpcService>();
 app.MapGrpcService<ManagedSpaceWeatherGrpcService>();
 app.MapGrpcService<ManagedGreatCircleGrpcService>();
+app.MapGrpcService<ManagedActivityCatalogGrpcService>();
+app.MapGrpcService<ManagedActivationGrpcService>();
 app.MapGrpcService<ManagedCwGrpcService>();
 app.MapGet("/", () => "QsoRipper .NET engine host. Use a gRPC client.");
 

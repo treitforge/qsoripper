@@ -51,7 +51,7 @@ internal static class CliCommandMetadata
             "--comment" or "--notes" or "--name" or "--time-off" or "--tx-power" or "--submode" or
             "--contest-id" or "--serial-sent" or "--serial-rcvd" or "--exchange-sent" or "--exchange-rcvd" or
             "--prop-mode" or "--sat-name" or "--sat-mode" or "--iota" or "--arrl-section" or "--state" or
-            "--worked-county" or "--skcc" or "--cq-zone" => true,
+            "--worked-county" or "--skcc" or "--cq-zone" or "--worked-site" => true,
             _ => false,
         };
     }

@@ -63,6 +63,7 @@ Proto files under `proto/` are the **single source of truth** for all shared typ
 | **EngineService** | Engine identity, version, and capability discovery |
 | **SetupService** | First-run and shared engine settings, persisted config status, bootstrap storage/station defaults |
 | **StationProfileService** | Persisted station profile CRUD, active profile selection, bounded session overrides |
+| **ActivityCatalogService** | Offline park and summit lookup, nearby sites, refresh, and temporary location |
 | **LookupService** | Callsign lookups -- unary, streaming, cached, plus optional batch/DXCC surfaces |
 | **LogbookService** | QSO CRUD, QRZ logbook sync, ADIF import/export |
 | **DeveloperControlService** | Developer-only runtime config inspection and mutation |
@@ -450,6 +451,12 @@ It also manages active-profile selection and limited in-memory session overrides
 
 The Debug Host `/engine` page supplies setup and station-profile editor forms.
 Thus, local setup and profile tests do not require `grpcurl`.
+
+### Portable activity
+
+Both engines store local and worked POTA and SOTA references on one contact.
+Use [the activity catalog](docs/integrations/activity-catalog.md) for offline lookup and temporary operating locations.
+Only an explicit refresh can download catalog data.
 
 ### Local lookup debug workflow
 

@@ -7,7 +7,8 @@ use crate::domain::station::{
 };
 use crate::domain::validation::ContactFields;
 use crate::proto::qsoripper::domain::{
-    Band, LotwSyncStatus, Mode, QslStatus, QsoRecord, StationProfile, SyncStatus,
+    ActivationSession, ActivityLocation, ActivityProgram, Band, LotwSyncStatus, Mode, QslStatus,
+    QsoRecord, StationProfile, SyncStatus,
 };
 use crate::storage::{
     DeletedRecordsFilter, EngineStorage, LogbookCounts, QsoListQuery, StorageError, SyncMetadata,
@@ -27,13 +28,33 @@ pub const IMPORT_IDENTITY_CONFLICT: &str =
 #[derive(Clone)]
 pub struct LogbookEngine {
     storage: Arc<dyn EngineStorage>,
+    activity_location: Option<Arc<ActivityLocation>>,
+    activation: Option<Arc<ActivationSession>>,
 }
 
 impl LogbookEngine {
     /// Create a logbook engine backed by the provided storage implementation.
     #[must_use]
     pub fn new(storage: Arc<dyn EngineStorage>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            activity_location: None,
+            activation: None,
+        }
+    }
+
+    /// Attach the selected local site to new operator saves only.
+    #[must_use]
+    pub fn with_activity_location(mut self, location: Option<Arc<ActivityLocation>>) -> Self {
+        self.activity_location = location;
+        self
+    }
+
+    /// Capture the current visit at the start of an operator save.
+    #[must_use]
+    pub fn with_activation(mut self, activation: ActivationSession) -> Self {
+        self.activation = Some(Arc::new(activation));
+        self
     }
 
     /// Return the active storage backend name for diagnostics and startup logs.
@@ -88,7 +109,7 @@ impl LogbookEngine {
         qso: QsoRecord,
         active_station_profile: Option<&crate::proto::qsoripper::domain::StationProfile>,
     ) -> Result<QsoRecord, LogbookError> {
-        let qso = Self::prepare_log_qso_with_station_profile(qso, active_station_profile)?;
+        let qso = self.prepare_log_qso_with_station_profile(qso, active_station_profile)?;
         self.storage.logbook().insert_qso(&qso).await?;
         Ok(qso)
     }
@@ -98,6 +119,7 @@ impl LogbookEngine {
     /// # Errors
     /// Returns an error when station context or required values are missing.
     pub fn prepare_log_qso_with_station_profile(
+        &self,
         mut qso: QsoRecord,
         active_station_profile: Option<&crate::proto::qsoripper::domain::StationProfile>,
     ) -> Result<QsoRecord, LogbookError> {
@@ -108,6 +130,7 @@ impl LogbookEngine {
         // linkage are engine-owned on the public LogQso path.
         qso.local_id = new_local_id();
         qso.station_callsign.clear();
+        qso.activation_session_id = None;
         qso.station_snapshot = None;
         qso.sync_status = SyncStatus::LocalOnly as i32;
         qso.qrz_logid = None;
@@ -125,6 +148,25 @@ impl LogbookEngine {
 
         materialize_station_snapshot_for_create(&mut qso, Some(active_station_profile));
         normalize_qso_for_persistence(&mut qso);
+        if let Some(session) = self.activation.as_ref() {
+            super::activation::link(&mut qso, session, false)
+                .map_err(|error| LogbookError::Validation(error.to_string()))?;
+            qso.station_snapshot.clone_from(&session.station_snapshot);
+        } else if let (Some(site), Some(snapshot)) =
+            (self.activity_location.as_deref(), &mut qso.station_snapshot)
+        {
+            snapshot.activity_location = Some(Box::new(site.clone()));
+            snapshot.altitude_meters = site.altitude_meters;
+            match site.program() {
+                ActivityProgram::Pota if qso.my_pota_refs.is_empty() => {
+                    qso.my_pota_refs.push(site.reference.clone());
+                }
+                ActivityProgram::Sota if qso.my_sota_ref.is_none() => {
+                    qso.my_sota_ref = Some(site.reference.clone());
+                }
+                _ => {}
+            }
+        }
         validate_qso_for_persistence(&qso)?;
         validate_client_coordinates(&qso, None)?;
         ContactFields::from(&qso)
@@ -168,14 +210,41 @@ impl LogbookEngine {
         if existing.deleted_at.is_some() {
             return Err(LogbookError::AlreadyDeleted(qso.local_id));
         }
-        let qso = prepare_qso_update(qso, &existing, validate_client_fields)?;
+        let mut qso = prepare_qso_update(qso, &existing, validate_client_fields)?;
+        self.retain_activation(&existing, &mut qso, false).await?;
 
-        let updated = self.storage.logbook().update_qso(&qso).await?;
+        // A concurrent membership correction must survive a legacy full replacement.
+        let updated = self
+            .storage
+            .logbook()
+            .update_qso_if_unchanged(&existing, &qso)
+            .await?;
         if updated {
             Ok(qso)
         } else {
-            Err(LogbookError::NotFound(qso.local_id))
+            Err(LogbookError::ConcurrentUpdate)
         }
+    }
+
+    async fn retain_activation(
+        &self,
+        current: &QsoRecord,
+        replacement: &mut QsoRecord,
+        importing: bool,
+    ) -> Result<(), LogbookError> {
+        let Some(id) = current.activation_session_id.as_deref() else {
+            return Ok(());
+        };
+        if current.my_pota_refs == replacement.my_pota_refs
+            && current.my_sota_ref == replacement.my_sota_ref
+        {
+            return Ok(());
+        }
+        let session = self.activations()?.get(id).await?.ok_or_else(|| {
+            StorageError::CorruptData("Missing activation for linked contact.".into())
+        })?;
+        super::activation::link(replacement, &session, importing)
+            .map_err(|error| LogbookError::Validation(error.to_string()))
     }
 
     /// Merge a client's changes against the current record and commit atomically.
@@ -187,8 +256,8 @@ impl LogbookEngine {
         base: QsoRecord,
         desired: QsoRecord,
     ) -> Result<QsoRecord, LogbookError> {
-        self.merge_qso_update_resolved(base, desired, None, &[])
-            .await
+        // The retry loop holds several full QSO snapshots across storage awaits.
+        Box::pin(self.merge_qso_update_resolved(base, desired, None, &[])).await
     }
 
     /// Merge a QSO with optional choices for the exact conflict snapshot.
@@ -251,7 +320,9 @@ impl LogbookEngine {
                     }
                 })?
             };
-            let replacement = prepare_qso_update(merged, &existing, true)?;
+            let mut replacement = prepare_qso_update(merged, &existing, true)?;
+            self.retain_activation(&existing, &mut replacement, false)
+                .await?;
             if self
                 .storage
                 .logbook()
@@ -463,7 +534,8 @@ impl LogbookEngine {
         let mut unverified_grid_count = 0_u32;
 
         for (index, mut qso) in qsos.into_iter().enumerate() {
-            let has_unverified_grid = qso.worked_callsign.contains('/')
+            qso.activation_session_id = None;
+            let has_unverified_grid = crate::domain::activity::needs_worked_location(&qso)
                 && qso
                     .worked_grid
                     .as_deref()
@@ -512,7 +584,7 @@ impl LogbookEngine {
 
         if unverified_grid_count > 0 {
             summary.warnings.push(format!(
-                "Imported or refreshed QSOs with slash callsigns and unverified grid sources: {unverified_grid_count}."
+                "Imported or refreshed portable QSOs with unverified grid sources: {unverified_grid_count}."
             ));
         }
 
@@ -698,6 +770,7 @@ impl LogbookEngine {
                 }
             }
             let mut merged = merge_qso_for_refresh(current.clone(), &import);
+            self.retain_activation(&current, &mut merged, true).await?;
             ImportKey::retain_original(&current, &mut merged);
             let mut comparable_current = current.clone();
             comparable_current.updated_at = merged.updated_at;
@@ -839,6 +912,8 @@ fn prepare_qso_update(
     ImportKey::retain_original(existing, &mut qso);
     qso.station_callsign.clone_from(&existing.station_callsign);
     qso.station_snapshot.clone_from(&existing.station_snapshot);
+    qso.activation_session_id
+        .clone_from(&existing.activation_session_id);
     qso.deleted_at.clone_from(&existing.deleted_at);
     qso.pending_remote_delete = existing.pending_remote_delete;
     qso.lotw_sent = existing.lotw_sent;
@@ -951,6 +1026,7 @@ impl AdifImportOutcome {
 }
 
 fn normalize_qso_for_persistence(qso: &mut QsoRecord) {
+    crate::domain::activity::normalize(qso);
     qso.station_callsign = qso.station_callsign.trim().to_uppercase();
     qso.worked_callsign = qso.worked_callsign.trim().to_uppercase();
 }
@@ -1011,6 +1087,9 @@ fn validate_client_coordinates(
 }
 
 fn validate_qso_for_persistence(qso: &QsoRecord) -> Result<(), LogbookError> {
+    if let Some(message) = crate::domain::activity::validation_error(qso) {
+        return Err(LogbookError::Validation(message.into()));
+    }
     if qso.station_callsign.trim().is_empty() {
         return Err(LogbookError::Validation(
             "station_callsign is required.".into(),
@@ -1230,6 +1309,15 @@ fn merge_qso_for_refresh(mut existing: QsoRecord, import: &QsoRecord) -> QsoReco
         import.worked_arrl_section.as_deref(),
     );
 
+    if !import.my_pota_refs.is_empty() {
+        existing.my_pota_refs.clone_from(&import.my_pota_refs);
+    }
+    if !import.pota_refs.is_empty() {
+        existing.pota_refs.clone_from(&import.pota_refs);
+    }
+    merge_optional_str(&mut existing.my_sota_ref, import.my_sota_ref.as_deref());
+    merge_optional_str(&mut existing.sota_ref, import.sota_ref.as_deref());
+
     // Contest fields.
     merge_optional_str(&mut existing.contest_id, import.contest_id.as_deref());
     merge_optional_str(&mut existing.serial_sent, import.serial_sent.as_deref());
@@ -1256,6 +1344,7 @@ fn merge_qso_for_refresh(mut existing: QsoRecord, import: &QsoRecord) -> QsoReco
     for (key, value) in &import.extra_fields {
         existing.extra_fields.insert(key.clone(), value.clone());
     }
+    crate::domain::activity::normalize(&mut existing);
 
     existing.updated_at = Some(now_timestamp());
 

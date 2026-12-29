@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use qsoripper_core::application::activation::{self, ActivationError};
 use qsoripper_core::application::logbook::LogbookEngine;
 use qsoripper_core::contest_calendar::{
     CatalogEnrichingContestCalendarProvider, ContestCalendarMonitor, ContestCalendarProvider,
@@ -20,7 +21,10 @@ use qsoripper_core::lookup::{
     QRZ_MAX_RETRIES_ENV_VAR, QRZ_USER_AGENT_ENV_VAR, QRZ_XML_BASE_URL_ENV_VAR,
     QRZ_XML_CAPTURE_ONLY_ENV_VAR, QRZ_XML_PASSWORD_ENV_VAR, QRZ_XML_USERNAME_ENV_VAR,
 };
-use qsoripper_core::proto::qsoripper::domain::StationProfile;
+use qsoripper_core::proto::qsoripper::domain::{
+    ActivationSession, ActivationStatus, ActivityLocation, StationProfile,
+};
+use qsoripper_core::proto::qsoripper::services::StartActivationRequest;
 use qsoripper_core::proto::qsoripper::services::{
     ApplyRuntimeConfigRequest, ResetRuntimeConfigRequest, RuntimeConfigDefinition,
     RuntimeConfigMutation, RuntimeConfigMutationKind, RuntimeConfigSnapshot, RuntimeConfigValue,
@@ -39,7 +43,7 @@ use qsoripper_core::space_weather::{
     NOAA_SOLAR_INDICES_URL_ENV_VAR, NOAA_SPACE_WEATHER_ENABLED_ENV_VAR,
     NOAA_STALE_AFTER_SECONDS_ENV_VAR,
 };
-use qsoripper_core::storage::EngineStorage;
+use qsoripper_core::storage::{EngineStorage, StorageError};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::station_profile_support::{
@@ -113,6 +117,46 @@ struct RuntimeBindings {
     rig_control_monitor: Arc<RigControlMonitor>,
     lookup_provider_summary: String,
     active_station_profile: Option<StationProfile>,
+    activity_location: Option<Arc<ActivityLocation>>,
+}
+
+impl RuntimeBindings {
+    async fn activation(&self) -> Result<Option<ActivationSession>, StorageError> {
+        let Some(profile) = &self.active_station_profile else {
+            return Ok(None);
+        };
+        let log = LogbookEngine::new(self.storage.clone());
+        log.activations()?
+            .active(&activation::context_id(profile))
+            .await
+    }
+
+    // A failed read must not present the home station as the active portable site.
+    async fn operating_profile(&self) -> Option<StationProfile> {
+        match self.activation().await {
+            Ok(Some(session)) => activation::effective_profile(&session).ok(),
+            Ok(None) => self.effective_profile(),
+            Err(_) => None,
+        }
+    }
+
+    fn effective_profile(&self) -> Option<StationProfile> {
+        let base = self.active_station_profile.as_ref()?;
+        let Some(site) = self.activity_location.as_deref() else {
+            return Some(base.clone());
+        };
+        // A portable site cannot inherit the home county, zones or country.
+        Some(StationProfile {
+            profile_name: base.profile_name.clone(),
+            station_callsign: base.station_callsign.clone(),
+            operator_callsign: base.operator_callsign.clone(),
+            operator_name: base.operator_name.clone(),
+            grid: Some(site.grid.clone()),
+            latitude: site.coordinates.as_ref().map(|p| p.latitude),
+            longitude: site.coordinates.as_ref().map(|p| p.longitude),
+            ..StationProfile::default()
+        })
+    }
 }
 
 pub(crate) struct RuntimeConfigManager {
@@ -165,12 +209,14 @@ impl RuntimeConfigManager {
         let overrides = self.overrides.read().await.clone();
         let bindings = self.bindings.read().await.clone();
         let base_values = merged_base_values(&config_file_values, &self.startup_values);
-        build_snapshot(
+        let mut snapshot = build_snapshot(
             &base_values,
             session_station_profile_override.as_ref(),
             &overrides,
             &bindings,
-        )
+        );
+        snapshot.active_station_profile = bindings.operating_profile().await;
+        snapshot
     }
 
     pub(crate) async fn apply_request(
@@ -216,6 +262,112 @@ impl RuntimeConfigManager {
             LogbookEngine::new(Arc::clone(&bindings.storage)),
             bindings.active_station_profile.clone(),
         )
+    }
+
+    // Read storage, location, and profile together. Historical imports use logbook_context.
+    pub(crate) async fn create_context(
+        &self,
+    ) -> Result<(LogbookEngine, Option<StationProfile>), StorageError> {
+        let bindings = self.bindings.read().await;
+        let log = LogbookEngine::new(Arc::clone(&bindings.storage));
+        if let Some(session) = bindings.activation().await? {
+            let profile = activation::effective_profile(&session)?;
+            return Ok((log.with_activation(session), Some(profile)));
+        }
+        Ok((
+            log.with_activity_location(bindings.activity_location.clone()),
+            bindings.effective_profile(),
+        ))
+    }
+
+    pub(crate) async fn active_activation(
+        &self,
+    ) -> Result<Option<ActivationSession>, StorageError> {
+        self.bindings.read().await.activation().await
+    }
+
+    pub(crate) async fn start_activation(
+        &self,
+        request: StartActivationRequest,
+        site: Option<ActivityLocation>,
+    ) -> Result<ActivationSession, ActivationError> {
+        let _update = self.update.lock().await;
+        let (log, profile) = self.logbook_context().await;
+        let profile = profile.ok_or(ActivationError::Precondition(
+            "Select a station profile first.",
+        ))?;
+        let session = log.start_activation(&profile, request, site).await?;
+        if session.status() == ActivationStatus::Active {
+            self.bindings.write().await.activity_location = None;
+        }
+        Ok(session)
+    }
+
+    pub(crate) async fn transition_activation(
+        &self,
+        id: &str,
+        revision: u64,
+        resume: bool,
+    ) -> Result<ActivationSession, ActivationError> {
+        let _update = self.update.lock().await;
+        let (log, profile) = self.logbook_context().await;
+        let profile = profile.ok_or(ActivationError::Precondition(
+            "Select a station profile first.",
+        ))?;
+        let session = log
+            .transition_activation(&profile, id, revision, resume)
+            .await?;
+        if resume {
+            self.bindings.write().await.activity_location = None;
+        }
+        Ok(session)
+    }
+
+    pub(crate) async fn select_activity(
+        &self,
+        site: Option<ActivityLocation>,
+    ) -> Result<(), &'static str> {
+        let _update = self.update.lock().await;
+        let mut bindings = self.bindings.write().await;
+        if site.is_some() && bindings.active_station_profile.is_none() {
+            return Err("Select a station profile first.");
+        }
+        if bindings
+            .activation()
+            .await
+            .map_err(|_| "Cannot read the active session.")?
+            .is_some()
+        {
+            return Err("Stop the active session before changing the temporary location.");
+        }
+        bindings.activity_location = site.map(Arc::new);
+        Ok(())
+    }
+
+    pub(crate) async fn station_context(
+        &self,
+    ) -> (
+        Option<StationProfile>,
+        Option<ActivityLocation>,
+        Option<String>,
+    ) {
+        let bindings = self.bindings.read().await;
+        match bindings.activation().await {
+            Ok(Some(session)) => {
+                let profile = activation::effective_profile(&session).ok();
+                let site = session
+                    .station_snapshot
+                    .and_then(|s| s.activity_location)
+                    .map(|s| *s);
+                (profile, site, Some(session.session_id))
+            }
+            Ok(None) => (
+                bindings.effective_profile(),
+                bindings.activity_location.as_deref().cloned(),
+                None,
+            ),
+            Err(_) => (None, None, None),
+        }
     }
 
     pub(crate) async fn lookup_coordinator(&self) -> Arc<LookupCoordinator> {
@@ -339,7 +491,7 @@ impl RuntimeConfigManager {
     }
 
     pub(crate) async fn effective_station_profile(&self) -> Option<StationProfile> {
-        self.bindings.read().await.active_station_profile.clone()
+        self.bindings.read().await.operating_profile().await
     }
 
     async fn updated_bindings(
@@ -1213,6 +1365,12 @@ fn build_runtime_bindings(
     let space_weather_monitor = build_space_weather_monitor(values);
     let rig_control_monitor = build_rig_control_monitor(values);
     let active_station_profile = build_active_station_profile(values)?;
+    let activity_location = current
+        .filter(|old| {
+            old.active_station_profile == active_station_profile
+                && Arc::ptr_eq(&old.storage, &storage)
+        })
+        .and_then(|old| old.activity_location.clone());
 
     Ok(RuntimeBindings {
         storage,
@@ -1223,6 +1381,7 @@ fn build_runtime_bindings(
         rig_control_monitor,
         lookup_provider_summary,
         active_station_profile,
+        activity_location,
     })
 }
 
@@ -1528,7 +1687,7 @@ fn build_snapshot(
         active_storage_backend: active_storage_backend.to_owned(),
         lookup_provider_summary: bindings.lookup_provider_summary.clone(),
         warnings,
-        active_station_profile: bindings.active_station_profile.clone(),
+        active_station_profile: bindings.effective_profile(),
         persistence_summary,
         persistence_location,
     }

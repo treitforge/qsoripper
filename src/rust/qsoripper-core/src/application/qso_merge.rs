@@ -85,6 +85,8 @@ fn merge_candidate(
                     base.worked_altitude_meters,
                 )
                 || $record.worked_gridsquare_ext != base.worked_gridsquare_ext
+                || $record.pota_refs != base.pota_refs
+                || $record.sota_ref != base.sota_ref
         };
     }
     let cross_station_conflict = desired.worked_callsign != current.worked_callsign
@@ -138,6 +140,10 @@ fn merge_candidate(
         qso_complete,
         cw_decode_rx_wpm,
         cw_decode_transcript,
+        my_pota_refs,
+        pota_refs,
+        my_sota_ref,
+        sota_ref,
     );
 
     macro_rules! double_field {
@@ -204,6 +210,8 @@ fn merge_candidate(
             "worked_longitude",
             "worked_altitude_meters",
             "worked_gridsquare_ext",
+            "pota_refs",
+            "sota_ref",
         ];
         conflicts.retain(|group| {
             !group
@@ -325,6 +333,10 @@ pub(super) fn resolve_qso(
                 qso_complete,
                 cw_decode_rx_wpm,
                 cw_decode_transcript,
+                my_pota_refs,
+                pota_refs,
+                my_sota_ref,
+                sota_ref,
             );
         }
     }
@@ -358,6 +370,33 @@ mod tests {
             result.extra_fields.get("B").map(String::as_str),
             Some("two\nlines")
         );
+    }
+
+    #[test]
+    fn keeps_local_and_worked_activity_edits_separate() {
+        let base = QsoRecord {
+            worked_callsign: "K1ABC".into(),
+            ..Default::default()
+        };
+        let desired = QsoRecord {
+            pota_refs: vec!["US-4321".into(), "US-1234".into()],
+            ..base.clone()
+        };
+        let current = QsoRecord {
+            my_sota_ref: Some("W7O/CC-001".into()),
+            ..base.clone()
+        };
+        let result = merge_qso(&base, &desired, &current).unwrap();
+        assert_eq!(result.pota_refs, desired.pota_refs);
+        assert_eq!(result.my_sota_ref, current.my_sota_ref);
+        let changed = QsoRecord {
+            worked_callsign: "K1XYZ".into(),
+            ..base.clone()
+        };
+        assert!(merge_qso(&base, &desired, &changed).is_err());
+        let mut reordered = desired.clone();
+        reordered.pota_refs.reverse();
+        assert!(merge_qso(&base, &desired, &reordered).is_err());
     }
 
     #[test]

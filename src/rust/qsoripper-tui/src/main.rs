@@ -1722,6 +1722,10 @@ fn apply_lookup_result(app: &mut App, result: Option<app::CallsignInfo>) {
             }
         }
         if grpc::allow_lookup_grid(&app.form.callsign)
+            && app
+                .editing_source_record
+                .as_ref()
+                .is_none_or(|record| record.pota_refs.is_empty() && record.sota_ref.is_none())
             && app.form.worked_grid.is_empty()
             && !app.lookup_manual_fields.contains(&Field::WorkedGrid)
         {
@@ -4830,6 +4834,30 @@ mod tests {
     }
 
     #[test]
+    fn summit_contact_does_not_inherit_lookup_grid_while_editing() {
+        let mut app = make_app();
+        app.form.callsign = "W1AW".into();
+        app.editing_source_record = Some(qsoripper_core::proto::qsoripper::domain::QsoRecord {
+            worked_callsign: "W1AW".into(),
+            sota_ref: Some("W7O/CC-001".into()),
+            ..Default::default()
+        });
+        apply_lookup_result(
+            &mut app,
+            Some(app::CallsignInfo {
+                callsign: "W1AW".into(),
+                name: None,
+                qth: None,
+                grid: Some("FN31".into()),
+                country: None,
+                cq_zone: None,
+                dxcc: None,
+            }),
+        );
+        assert!(app.form.worked_grid.is_empty());
+    }
+
+    #[test]
     fn portable_call_lookup_does_not_fill_grid() {
         for callsign in ["W1AW/8", "W1AW/P", "W1AW/M", "DX/W1AW"] {
             let mut app = make_app();
@@ -5646,6 +5674,7 @@ mod tests {
                     arrl_section: Some("WWA".to_string()),
                     altitude_meters: None,
                     gridsquare_ext: None,
+                    activity_location: None,
                 }),
                 comment: Some("solid copy".to_string()),
                 notes: Some("first QSO with W1AW".to_string()),

@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/activation_session.proto";
+
+message StartActivationResponse {
+  qsoripper.domain.ActivationSession session = 1;
+}

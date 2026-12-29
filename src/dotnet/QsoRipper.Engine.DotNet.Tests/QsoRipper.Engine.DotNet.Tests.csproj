@@ -22,6 +22,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="..\..\..\tests\fixtures\activity_*.csv"
+             Link="%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\..\tests\fixtures\activity_references.adi"
+             Link="activity_references.adi"
+             CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\..\tests\fixtures\lotw_confirmations.adi"
              Link="lotw_confirmations.adi"
              CopyToOutputDirectory="PreserveNewest" />

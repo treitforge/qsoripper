@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/nearby_activity.proto";
+
+message NearbyActivitiesResponse {
+  repeated qsoripper.domain.NearbyActivity results = 1;
+}

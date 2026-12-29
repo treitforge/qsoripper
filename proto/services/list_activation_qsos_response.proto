@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/qso_record.proto";
+
+message ListActivationQsosResponse {
+  qsoripper.domain.QsoRecord qso = 1;
+}

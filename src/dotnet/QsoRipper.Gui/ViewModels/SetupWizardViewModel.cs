@@ -9,6 +9,7 @@ using QsoRipper.Gui.Services;
 using QsoRipper.Gui.Utilities;
 using QsoRipper.Services;
 using QsoRipper.Shared.Persistence;
+using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Gui.ViewModels;
 

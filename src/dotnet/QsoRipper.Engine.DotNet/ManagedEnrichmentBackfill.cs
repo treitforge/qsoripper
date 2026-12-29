@@ -160,16 +160,15 @@ internal sealed partial class ManagedEngineState
     private static bool NeedsEnrichment(QsoRecord qso)
     {
         return IsMissing(qso.HasWorkedOperatorName, qso.WorkedOperatorName)
-            || (!qso.WorkedCallsign.Contains('/', StringComparison.Ordinal) && IsMissing(qso.HasWorkedGrid, qso.WorkedGrid))
+            || (!ActivityReferences.NeedsWorkedLocation(qso)
+                && (IsMissing(qso.HasWorkedGrid, qso.WorkedGrid) || !qso.HasWorkedLatitude || !qso.HasWorkedLongitude))
             || IsMissing(qso.HasWorkedCountry, qso.WorkedCountry)
             || !qso.HasWorkedDxcc
             || IsMissing(qso.HasWorkedState, qso.WorkedState)
             || IsMissing(qso.HasWorkedCounty, qso.WorkedCounty)
             || !qso.HasWorkedCqZone
             || !qso.HasWorkedItuZone
-            || IsMissing(qso.HasWorkedContinent, qso.WorkedContinent)
-            || !qso.HasWorkedLatitude
-            || !qso.HasWorkedLongitude;
+            || IsMissing(qso.HasWorkedContinent, qso.WorkedContinent);
     }
 
     private static bool MergeMissingEnrichment(QsoRecord qso, CallsignRecord record)
@@ -180,9 +179,11 @@ internal sealed partial class ManagedEngineState
             : $"{record.FirstName} {record.LastName}".Trim();
 
         changed |= FillString(qso.HasWorkedOperatorName, qso.WorkedOperatorName, fullName, value => qso.WorkedOperatorName = value);
-        if (!qso.WorkedCallsign.Contains('/', StringComparison.Ordinal))
+        if (!ActivityReferences.NeedsWorkedLocation(qso))
         {
             changed |= FillString(qso.HasWorkedGrid, qso.WorkedGrid, record.GridSquare, value => qso.WorkedGrid = value);
+            changed |= FillDouble(qso.HasWorkedLatitude, record.HasLatitude ? record.Latitude : null, value => qso.WorkedLatitude = value);
+            changed |= FillDouble(qso.HasWorkedLongitude, record.HasLongitude ? record.Longitude : null, value => qso.WorkedLongitude = value);
         }
         var country = !string.IsNullOrWhiteSpace(record.DxccCountryName)
             ? record.DxccCountryName
@@ -194,8 +195,6 @@ internal sealed partial class ManagedEngineState
         changed |= FillUInt32(qso.HasWorkedCqZone, record.HasCqZone ? record.CqZone : null, value => qso.WorkedCqZone = value);
         changed |= FillUInt32(qso.HasWorkedItuZone, record.HasItuZone ? record.ItuZone : null, value => qso.WorkedItuZone = value);
         changed |= FillString(qso.HasWorkedContinent, qso.WorkedContinent, record.DxccContinent, value => qso.WorkedContinent = value);
-        changed |= FillDouble(qso.HasWorkedLatitude, record.HasLatitude ? record.Latitude : null, value => qso.WorkedLatitude = value);
-        changed |= FillDouble(qso.HasWorkedLongitude, record.HasLongitude ? record.Longitude : null, value => qso.WorkedLongitude = value);
         return changed;
     }
 

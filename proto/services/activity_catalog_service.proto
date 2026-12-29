@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "services/clear_activity_location_request.proto";
+import "services/clear_activity_location_response.proto";
+import "services/get_activity_catalog_status_request.proto";
+import "services/get_activity_catalog_status_response.proto";
+import "services/lookup_activity_request.proto";
+import "services/lookup_activity_response.proto";
+import "services/nearby_activities_request.proto";
+import "services/nearby_activities_response.proto";
+import "services/refresh_activity_catalog_request.proto";
+import "services/refresh_activity_catalog_response.proto";
+import "services/search_activities_request.proto";
+import "services/search_activities_response.proto";
+import "services/select_activity_location_request.proto";
+import "services/select_activity_location_response.proto";
+
+// Only RefreshActivityCatalog can access a provider. Selection is local to this engine process.
+service ActivityCatalogService {
+  rpc LookupActivity(LookupActivityRequest) returns (LookupActivityResponse);
+  rpc SearchActivities(SearchActivitiesRequest) returns (SearchActivitiesResponse);
+  rpc NearbyActivities(NearbyActivitiesRequest) returns (NearbyActivitiesResponse);
+  rpc GetActivityCatalogStatus(GetActivityCatalogStatusRequest) returns (GetActivityCatalogStatusResponse);
+  rpc RefreshActivityCatalog(RefreshActivityCatalogRequest) returns (RefreshActivityCatalogResponse);
+  rpc SelectActivityLocation(SelectActivityLocationRequest) returns (SelectActivityLocationResponse);
+  rpc ClearActivityLocation(ClearActivityLocationRequest) returns (ClearActivityLocationResponse);
+}

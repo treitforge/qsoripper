@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.domain;
+
+option csharp_namespace = "QsoRipper.Domain";
+
+enum ActivityProgram {
+  ACTIVITY_PROGRAM_UNSPECIFIED = 0;
+  ACTIVITY_PROGRAM_POTA = 1;
+  ACTIVITY_PROGRAM_SOTA = 2;
+}

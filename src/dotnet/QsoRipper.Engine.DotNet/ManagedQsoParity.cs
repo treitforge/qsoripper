@@ -152,6 +152,7 @@ internal static class ManagedQsoParity
 
         qso.StationCallsign = qso.StationCallsign.Trim().ToUpperInvariant();
         qso.WorkedCallsign = qso.WorkedCallsign.Trim().ToUpperInvariant();
+        ActivityReferences.Normalize(qso);
     }
 
     public static void ValidateClientFields(QsoRecord qso, QsoRecord? previous)
@@ -180,6 +181,11 @@ internal static class ManagedQsoParity
     public static void ValidateQsoForPersistence(QsoRecord qso)
     {
         ArgumentNullException.ThrowIfNull(qso);
+
+        if (ActivityReferences.ValidationError(qso) is { } error)
+        {
+            throw new InvalidOperationException(error);
+        }
 
         if (string.IsNullOrWhiteSpace(qso.StationCallsign))
         {
@@ -469,8 +475,26 @@ internal static class ManagedQsoParity
         {
             merged.ExtraFields[pair.Key] = pair.Value;
         }
+        MergeActivityReferences(merged, incoming);
 
         return merged;
+    }
+
+    private static void MergeActivityReferences(QsoRecord merged, QsoRecord incoming)
+    {
+        if (incoming.MyPotaRefs.Count > 0)
+        {
+            merged.MyPotaRefs.Clear();
+            merged.MyPotaRefs.AddRange(incoming.MyPotaRefs);
+        }
+        if (incoming.PotaRefs.Count > 0)
+        {
+            merged.PotaRefs.Clear();
+            merged.PotaRefs.AddRange(incoming.PotaRefs);
+        }
+        MergeOptionalString(incoming.MySotaRef, value => merged.MySotaRef = value);
+        MergeOptionalString(incoming.SotaRef, value => merged.SotaRef = value);
+        ActivityReferences.Normalize(merged);
     }
 
     public static QsoRecord MergeQsoForRefresh(QsoRecord existing, QsoRecord import)
@@ -540,6 +564,7 @@ internal static class ManagedQsoParity
         {
             merged.ExtraFields[pair.Key] = pair.Value;
         }
+        MergeActivityReferences(merged, import);
 
         merged.UpdatedAt = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
         return merged;

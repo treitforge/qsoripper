@@ -39,12 +39,14 @@ internal static class UpdateQsoCommand
         var enrich = false;
         var qso = baseline.Clone();
 
-        if (!TryApplyUpdates(args, qso, ref enrich, out var error, baseline))
+        var site = new WorkedSite();
+        if (!TryApplyUpdates(args, qso, ref enrich, out var error, baseline, site))
         {
             Console.Error.WriteLine(error);
             return 1;
         }
 
+        await site.FillGridAsync(channel, qso);
         return await SubmitAsync(channel, client, new MergeQsoUpdateRequest { BaseQso = baseline, Qso = qso },
             enrich, structured: false);
     }
@@ -97,12 +99,14 @@ internal static class UpdateQsoCommand
             Console.Error.WriteLine(ex.Message);
             return 1;
         }
-        if (!TryBuildProtectedUpdate(localId, args, input, out var request, out var enrich, out var error))
+        var site = new WorkedSite();
+        if (!TryBuildProtectedUpdate(localId, args, input, out var request, out var enrich, out var error, site))
         {
             Console.Error.WriteLine(error);
             return 1;
         }
-        return await SubmitAsync(channel, client, request!, enrich, structured: true);
+        await site.FillGridAsync(channel, request!.Qso);
+        return await SubmitAsync(channel, client, request, enrich, structured: true);
     }
 
     private static async Task<int> SubmitAsync(GrpcChannel channel, LogbookService.LogbookServiceClient client,
@@ -214,7 +218,7 @@ internal static class UpdateQsoCommand
     };
 
     internal static bool TryBuildProtectedUpdate(string localId, string[] args, StructuredQsoInput input,
-        out MergeQsoUpdateRequest? request, out bool enrich, out string? error)
+        out MergeQsoUpdateRequest? request, out bool enrich, out string? error, WorkedSite? site = null)
     {
         request = null;
         enrich = false;
@@ -224,7 +228,7 @@ internal static class UpdateQsoCommand
             return false;
         }
         var desired = baseline.Clone();
-        if (!TryApplyUpdates(args, desired, ref enrich, out error, baseline))
+        if (!TryApplyUpdates(args, desired, ref enrich, out error, baseline, site))
         { return false; }
         if (input.ReplaceExtraFields)
         {
@@ -251,7 +255,8 @@ internal static class UpdateQsoCommand
         return true;
     }
 
-    internal static bool TryApplyUpdates(string[] args, QsoRecord qso, ref bool enrich, out string? error, QsoRecord? previous = null)
+    internal static bool TryApplyUpdates(string[] args, QsoRecord qso, ref bool enrich, out string? error, QsoRecord? previous = null,
+        WorkedSite? site = null)
     {
         previous ??= qso.Clone();
         var explicitSubmode = false;
@@ -267,6 +272,12 @@ internal static class UpdateQsoCommand
                 case "--call":
                     error = "Missing value for --call.";
                     return false;
+                case "--worked-site":
+                    if (!(site ??= new WorkedSite()).TrySelect(++i < args.Length ? args[i] : "", qso, out error))
+                    {
+                        return false;
+                    }
+                    break;
                 case "--grid" when i < args.Length - 1:
                     qso.WorkedGrid = args[++i].ToUpperInvariant();
                     break;

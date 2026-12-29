@@ -21,7 +21,7 @@ internal sealed class IsolatedProviderRaceFactAttribute : FactAttribute
     }
 }
 
-public sealed class IsolatedProviderRaceTests
+public sealed partial class IsolatedProviderRaceTests
 {
     [IsolatedProviderRaceFact]
     public async Task RustAndDotnetSerializeConcurrentQrzUploads()

@@ -97,6 +97,7 @@ internal sealed partial class ManagedEngineState
             }
 
             var replacement = ManagedQsoParity.MergeQsoForRefresh(current, import);
+            RetainActivation(current, replacement, importing: true);
             QsoImportKey.RetainOriginal(current, replacement);
             var updatedAt = replacement.UpdatedAt;
             replacement.UpdatedAt = current.UpdatedAt;

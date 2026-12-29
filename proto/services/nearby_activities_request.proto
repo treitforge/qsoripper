@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/activity_program.proto";
+import "domain/geo_point.proto";
+
+message NearbyActivitiesRequest {
+  qsoripper.domain.ActivityProgram program = 1;
+  qsoripper.domain.GeoPoint origin = 2;
+  optional double radius_km = 3;
+  uint32 limit = 4;
+}

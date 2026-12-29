@@ -1,5 +1,6 @@
 //! `SQLite` storage adapter for `QsoRipper` engine services.
 
+mod activation;
 mod builder;
 mod migrations;
 
@@ -323,9 +324,9 @@ fn import_fingerprint(qso: &QsoRecord) -> Value {
 }
 
 fn insert_qso_row(connection: &ConnectionThreadSafe, qso: &QsoRecord) -> Result<(), StorageError> {
-    execute_statement(connection, "INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign, utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record, deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &[
+    execute_statement(connection, "INSERT INTO qsos (local_id, qrz_logid, qrz_bookid, station_callsign, worked_callsign, utc_timestamp_ms, band, mode, contest_id, created_at_ms, updated_at_ms, sync_status, record, deleted_at_ms, pending_remote_delete, external_identity, import_fingerprint, activation_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &[
         Value::from(qso.local_id.as_str()), Value::from(qso.qrz_logid.as_deref()), Value::from(qso.qrz_bookid.as_deref()), Value::from(qso.station_callsign.as_str()), Value::from(qso.worked_callsign.as_str()), Value::from(timestamp_to_millis(qso.utc_timestamp.as_ref())), Value::Integer(i64::from(qso.band)), Value::Integer(i64::from(qso.mode)), Value::from(qso.contest_id.as_deref()), Value::from(timestamp_to_millis(qso.created_at.as_ref())), Value::from(timestamp_to_millis(qso.updated_at.as_ref())), Value::Integer(i64::from(qso.sync_status)), Value::Binary(encode_message(qso)), Value::from(timestamp_to_millis(qso.deleted_at.as_ref())), Value::Integer(i64::from(qso.pending_remote_delete)),
-        external_identity(qso), import_fingerprint(qso),
+        external_identity(qso), import_fingerprint(qso), Value::from(qso.activation_session_id.as_deref()),
     ]).map_err(|error| map_insert_error(error, &qso.local_id))?;
     Ok(())
 }
@@ -346,6 +347,10 @@ impl EngineStorage for SqliteStorage {
 
 #[tonic::async_trait]
 impl LogbookStore for SqliteStorage {
+    fn activations(&self) -> Option<&dyn qsoripper_core::storage::ActivationStore> {
+        Some(self)
+    }
+
     async fn has_unresolved_qrz_delete(&self, local_id: &str) -> Result<bool, StorageError> {
         let connection = self.connection()?;
         Ok(query_optional::<String>(
@@ -1217,6 +1222,10 @@ impl LogbookStore for SqliteStorage {
             values.push(Value::Integer(i64::from(mode as i32)));
         }
 
+        if let Some(session_id) = query.activation_session_id.as_deref() {
+            sql.push_str(" AND activation_session_id = ?");
+            values.push(Value::from(session_id));
+        }
         if let Some(contest_id) = query.contest_id.as_deref() {
             sql.push_str(" AND contest_id = ?");
             values.push(Value::String(contest_id.to_string()));
@@ -1669,7 +1678,8 @@ fn update_qso_record(
              deleted_at_ms = ?,
              pending_remote_delete = ?,
              external_identity = ?,
-             import_fingerprint = ?
+             import_fingerprint = ?,
+             activation_session_id = ?
          WHERE local_id = ?",
         &[
             Value::from(qso.qrz_logid.as_deref()),
@@ -1688,6 +1698,7 @@ fn update_qso_record(
             Value::Integer(i64::from(qso.pending_remote_delete)),
             external_identity(qso),
             import_fingerprint(qso),
+            Value::from(qso.activation_session_id.as_deref()),
             Value::from(qso.local_id.as_str()),
         ],
     )
@@ -1761,7 +1772,11 @@ fn encode_message<T: Message>(message: &T) -> Vec<u8> {
 }
 
 fn decode_qso(payload: &[u8]) -> Result<QsoRecord, StorageError> {
-    QsoRecord::decode(payload).map_err(|err| StorageError::CorruptData(err.to_string()))
+    let mut qso =
+        QsoRecord::decode(payload).map_err(|err| StorageError::CorruptData(err.to_string()))?;
+    // Upgrade old records on read. The next write persists the dedicated fields.
+    qsoripper_core::domain::activity::normalize(&mut qso);
+    Ok(qso)
 }
 
 fn prepare_statement<'a>(

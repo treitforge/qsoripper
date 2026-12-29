@@ -712,7 +712,8 @@ internal static class AdifCodec
             qso.StationSnapshot = stationSnapshot;
         }
 
-        qso.WorkedGridUnverified = qso.WorkedCallsign.Contains('/', StringComparison.Ordinal)
+        ActivityReferences.Normalize(qso);
+        qso.WorkedGridUnverified = ActivityReferences.NeedsWorkedLocation(qso)
             && !string.IsNullOrWhiteSpace(qso.WorkedGrid);
         return qso;
     }
@@ -938,12 +939,16 @@ internal static class AdifCodec
         AppendOptional(sb, "APP_QRZLOG_LOGID", qso.QrzLogid);
         AppendOptional(sb, "APP_QRZLOG_QSO_ID", qso.QrzBookid);
 
+        foreach (var field in ActivityReferences.Fields(qso))
+        {
+            AppendField(sb, field.Key, field.Value);
+        }
         // Round-trip: emit any extra fields the parser didn't map.
         foreach (var extra in qso.ExtraFields)
         {
             // Skip keys we emitted via the dedicated proto fields so we
             // never emit the same ADIF key twice.
-            if (IsDedicatedAdifKey(extra.Key))
+            if (IsDedicatedAdifKey(extra.Key) || ActivityReferences.Overrides(qso, extra.Key))
             {
                 continue;
             }

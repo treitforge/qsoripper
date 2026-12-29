@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "services/match_sota_spot_request.proto";
+import "services/match_sota_spot_response.proto";
+
+service SotaSpotService {
+  rpc MatchSotaSpot(MatchSotaSpotRequest) returns (MatchSotaSpotResponse);
+}

@@ -5,11 +5,14 @@ using QsoRipper.Shared.Portable;
 
 namespace QsoRipper.Gui.Tests;
 
-public sealed class PotaSpotCheckTests
+public sealed class WorkedSpotCheckTests
 {
-    private sealed class Feed : IPotaSpotClient
+    private sealed class Feed : ISpotClient
     {
         internal MatchPotaSpotRequest? Query;
+        internal readonly TaskCompletionSource<MatchSotaSpotResponse> Summit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<MatchSotaSpotResponse> MatchSummitAsync(MatchSotaSpotRequest query, CancellationToken ct) => Summit.Task;
         internal readonly TaskCompletionSource<MatchPotaSpotResponse> Reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task<MatchPotaSpotResponse> MatchSpotAsync(MatchPotaSpotRequest query, CancellationToken ct)
@@ -20,11 +23,41 @@ public sealed class PotaSpotCheckTests
     }
 
     [Fact]
+    public async Task SummitCheckPreservesParkAndIgnoresSupersededResponse()
+    {
+        var feed = new Feed();
+        var site = "";
+        var check = new WorkedSpotCheck(() => feed, () => new("K1TST/P", "14.250", "SSB", site), value => site = value);
+        var park = check.CheckCommand.ExecuteAsync(null);
+        site = "US-0001";
+        var summit = check.CheckSotaCommand.ExecuteAsync(null);
+        feed.Summit.SetResult(new() { References = { "W7O/CC-001" } });
+        await summit;
+        feed.Reply.SetResult(new() { References = { "IT-1128" } });
+        await park;
+        Assert.Equal("US-0001,W7O/CC-001", site);
+        Assert.Equal("SOTA spot matched.", check.Status);
+    }
+
+    [Fact]
+    public async Task ManualSummitTakesPriorityOverPendingCheck()
+    {
+        var feed = new Feed();
+        var site = "";
+        var check = new WorkedSpotCheck(() => feed, () => new("K1TST/P", "14.250", "SSB", site), value => site = value);
+        var pending = check.CheckSotaCommand.ExecuteAsync(null);
+        site = "W7O/CC-002";
+        feed.Summit.SetResult(new() { References = { "W7O/CC-001" } });
+        await pending;
+        Assert.Equal("W7O/CC-002", site);
+    }
+
+    [Fact]
     public async Task ExplicitCheckConvertsMhzAndAppliesOnePark()
     {
         var feed = new Feed();
         var site = "";
-        var check = new PotaSpotCheck(() => feed, () => new("IW9FFI", "14.250", "SSB", site), value => site = value);
+        var check = new WorkedSpotCheck(() => feed, () => new("IW9FFI", "14.250", "SSB", site), value => site = value);
         Assert.Null(feed.Query);
         feed.Reply.SetResult(new() { References = { "IT-1128" } });
         await check.CheckCommand.ExecuteAsync(null);
@@ -40,7 +73,7 @@ public sealed class PotaSpotCheckTests
     public async Task NoRequestForHzInMhzFieldOrManualSite(string mhz, string site)
     {
         var feed = new Feed();
-        var check = new PotaSpotCheck(() => feed, () => new("IW9FFI", mhz, "SSB", site), _ => Assert.Fail());
+        var check = new WorkedSpotCheck(() => feed, () => new("IW9FFI", mhz, "SSB", site), _ => Assert.Fail());
         await check.CheckCommand.ExecuteAsync(null);
         Assert.Null(feed.Query);
         Assert.NotEmpty(check.Status);
@@ -54,7 +87,7 @@ public sealed class PotaSpotCheckTests
     public async Task UncertainResultsNeverApply(string scenario)
     {
         var feed = new Feed();
-        var check = new PotaSpotCheck(() => feed, () => new("IW9FFI", "14.250", "SSB", ""), _ => Assert.Fail());
+        var check = new WorkedSpotCheck(() => feed, () => new("IW9FFI", "14.250", "SSB", ""), _ => Assert.Fail());
         var pending = check.CheckCommand.ExecuteAsync(null);
         switch (scenario)
         {

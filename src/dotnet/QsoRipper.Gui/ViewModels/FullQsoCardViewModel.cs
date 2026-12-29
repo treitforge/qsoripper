@@ -90,7 +90,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     private FullQsoCardViewModel(IEngineClient engine, QsoLoggerViewModel? logger, QsoRecord? sourceQso, StationProfile? activeStationProfile, bool restoreAsNew = false)
     {
         _engine = engine;
-        Spot = new PotaSpotCheck(() => engine.Activities,
+        Spot = new WorkedSpotCheck(() => engine.Activities,
             () => new(WorkedCallsign, FrequencyMhz, string.IsNullOrWhiteSpace(Submode) ? SelectedMode : Submode, WorkedSites),
             site => WorkedSites = site);
         PropertyChanged += (_, e) =>
@@ -135,7 +135,7 @@ internal sealed partial class FullQsoCardViewModel : ObservableObject, IDisposab
     public IReadOnlyList<string> QslStatusOptions { get; } = QslStatusLabels;
 
     public bool IsEditingExisting => _sourceQso is not null;
-    public PotaSpotCheck Spot { get; }
+    public WorkedSpotCheck Spot { get; }
     public IRelayCommand? OpenStationProfileCommand { get; internal set; }
     public string StationSnapshotHint => IsEditingExisting
         ? "This QSO keeps its original station data. Profile changes apply to new QSOs."

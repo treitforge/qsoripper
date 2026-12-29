@@ -76,6 +76,10 @@ public sealed class PortableLoggingTests
         Assert.True(panel.HasActive);
         Assert.False(panel.CanResume);
         Assert.Contains("Stale", panel.Catalog, StringComparison.Ordinal);
+        Assert.IsType<UxActivityClient>(engine.Activities).ActiveCount = 15;
+        await panel.RefreshCommand.ExecuteAsync(null);
+        Assert.Contains("15 QSOs", panel.ActiveSummary, StringComparison.Ordinal);
+        Assert.Contains("15 QSOs", panel.Detail, StringComparison.Ordinal);
         panel.SelectedVisit = panel.Visits[1];
         Assert.Contains("Stopped  SOTA", panel.Detail, StringComparison.Ordinal);
         Assert.Contains("00:32", panel.Detail, StringComparison.Ordinal);
@@ -214,6 +218,13 @@ public sealed class PortableLoggingTests
                 Assert.Equal("K7TST", main.Logger.Callsign);
                 Assert.Equal("US-0001,W7O/CC-001", main.Logger.WorkedSites);
                 Assert.True(worked.IsFocused);
+                main.IsInspectorOpen = true;
+                Dispatcher.UIThread.RunJobs();
+                Key(window, PhysicalKey.P);
+                panel = Assert.IsType<ActivationWindow>(Assert.Single(window.OwnedWindows));
+                Key(panel, PhysicalKey.Escape, RawInputModifiers.None);
+                Assert.Empty(window.OwnedWindows);
+                main.IsInspectorOpen = false;
                 main.OpenQsoCardCommand.Execute(null);
                 Dispatcher.UIThread.RunJobs();
                 var view = window.GetVisualDescendants().OfType<FullQsoCardView>().Single();

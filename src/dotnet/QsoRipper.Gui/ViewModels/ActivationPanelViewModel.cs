@@ -234,6 +234,8 @@ internal sealed partial class ActivationPanelViewModel(IActivityClient client, Q
         _offset = offset;
         HasPrevious = offset != 0;
         HasNext = page.Sessions.Count > PageSize;
+        // A contact can change the count without changing the session record.
+        SelectedVisit = null;
         Visits.Clear();
         foreach (var visit in page.Sessions.Take((int)PageSize))
         { Visits.Add(new(visit)); }

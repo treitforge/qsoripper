@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Input;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using QsoRipper.Domain;
@@ -27,7 +28,7 @@ internal static class UxCaptureRunner
     public static MainWindow CreateWindow(IClassicDesktopStyleApplicationLifetime desktop, UxCaptureOptions options)
     {
         var fixture = UxCaptureFixture.Load(options.FixturePath);
-        var portable = options.Scenario is "portable" or "portable-edit" or "portable-visits" or "portable-assign";
+        var portable = options.Scenario is "portable" or "portable-edit" or "portable-visits" or "portable-assign" or "portable-reopen";
         var engine = new UxFixtureEngineClient(fixture) { Activities = portable ? new UxActivityClient() : null };
         var viewModel = new MainWindowViewModel(engine);
         var window = new MainWindow
@@ -176,6 +177,27 @@ internal static class UxCaptureRunner
         UxCaptureOptions options, MainWindowViewModel viewModel, UxFixtureEngineClient engine, MainWindow window)
     {
         await viewModel.RefreshActivationAsync();
+        if (options.Scenario == "portable-reopen")
+        {
+            viewModel.IsInspectorOpen = true;
+            await WaitForRenderAsync();
+            OpenVisits().Close();
+            await WaitForRenderAsync();
+            OpenVisits();
+            await WaitForRenderAsync();
+            return null;
+
+            ActivationWindow OpenVisits()
+            {
+                window.RaiseEvent(new KeyEventArgs
+                {
+                    RoutedEvent = InputElement.KeyDownEvent,
+                    Key = Key.P,
+                    KeyModifiers = KeyModifiers.Control,
+                });
+                return window.OwnedWindows.OfType<ActivationWindow>().Single(w => w.IsVisible);
+            }
+        }
         viewModel.Logger.WorkedSites = "US-0001,W7O/CC-001";
         if (options.Scenario is "portable-edit" or "portable-assign")
         {

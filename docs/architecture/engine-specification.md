@@ -1990,6 +1990,24 @@ Return distinct valid park references in ordinal order, including additional par
 An empty list indicates no match.
 Clients must not choose between multiple parks automatically.
 
+### 3.16 SotaSpotService
+
+The [service contract](../../proto/services/sota_spot_service.proto) defines one unary RPC, `MatchSotaSpot`.
+Set `QSORIPPER_SOTA_SPOTS_ENABLED=1` to permit requests.
+Apply the input, privacy, timeout, size, error, and age rules from section 3.15.
+Read the latest 100 spots from SOTAwatch on request.
+Compare the complete activator callsign, including portable suffixes, and the mode without regard to case.
+Convert MHz to Hz for an exact comparison.
+Ignore spots at or before a QRT report for the same activator and summit.
+Return distinct valid summit references in ordinal order.
+Clients must not select a summit automatically if multiple summits match.
+
+For offline checks, set `QSORIPPER_POTA_SPOTS_FILE` or `QSORIPPER_SOTA_SPOTS_FILE` to a local JSON file in the corresponding feed format.
+Each service requires its own enable flag.
+Read the file on each request.
+Return `UNAVAILABLE` if the file cannot be read or parsed.
+Never fall back to the network when a file is specified.
+
 ## 4. Storage Contract
 
 ### 4.1 Backend Selection

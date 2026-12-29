@@ -60,6 +60,7 @@ use qsoripper_core::proto::qsoripper::services::{
     pota_spot_service_server::PotaSpotServiceServer,
     rig_control_service_server::{RigControlService, RigControlServiceServer},
     setup_service_server::SetupServiceServer,
+    sota_spot_service_server::SotaSpotServiceServer,
     space_weather_service_server::{SpaceWeatherService, SpaceWeatherServiceServer},
     station_profile_service_server::StationProfileServiceServer,
     AbortCwRequest, AbortCwResponse, AdifChunk, ApplyRuntimeConfigRequest,
@@ -188,6 +189,7 @@ where
         .add_service(GreatCircleServiceServer::new(great_circle_service))
         .add_service(ActivityCatalogServiceServer::new(catalog_service.clone()))
         .add_service(PotaSpotServiceServer::new(pota_spots::Spots))
+        .add_service(SotaSpotServiceServer::new(pota_spots::Spots))
         .add_service(ActivationServiceServer::new(catalog_service))
         .add_service(CwServiceServer::new(cw_service))
         .add_service(DeveloperControlServiceServer::new(

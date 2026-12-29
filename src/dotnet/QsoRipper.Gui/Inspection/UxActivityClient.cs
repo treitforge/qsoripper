@@ -47,14 +47,16 @@ internal sealed class UxActivityClient : IActivityClient
         EndedAt = Timestamp.FromDateTime(DateTime.UtcNow.AddDays(-1)),
     };
 
+    internal ulong ActiveCount { get; set; } = 14;
+
     public Task<GetActiveActivationResponse> ActiveAsync(CancellationToken ct) =>
-        Task.FromResult(new GetActiveActivationResponse { Session = _active, QsoCount = 14 });
+        Task.FromResult(new GetActiveActivationResponse { Session = _active, QsoCount = ActiveCount });
 
     public Task<ListActivationsResponse> ListAsync(uint offset, uint limit, CancellationToken ct) =>
         Task.FromResult(new ListActivationsResponse { Sessions = { _active, _stopped } });
 
     public Task<GetActivationResponse> GetAsync(string id, CancellationToken ct) =>
-        Task.FromResult(id == _active.SessionId ? new GetActivationResponse { Session = _active, QsoCount = 14 }
+        Task.FromResult(id == _active.SessionId ? new GetActivationResponse { Session = _active, QsoCount = ActiveCount }
             : new GetActivationResponse { Session = _stopped, QsoCount = 7 });
 
     public Task<ActivityLocation?> LookupAsync(ActivityProgram program, string reference, CancellationToken ct)

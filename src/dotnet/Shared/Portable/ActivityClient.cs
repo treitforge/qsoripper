@@ -5,13 +5,16 @@ using QsoRipper.Services;
 
 namespace QsoRipper.Shared.Portable;
 
-internal interface IPotaSpotClient
+internal interface ISpotClient
 {
+    Task<MatchSotaSpotResponse> MatchSummitAsync(MatchSotaSpotRequest query, CancellationToken ct) =>
+        Task.FromException<MatchSotaSpotResponse>(new RpcException(new Status(StatusCode.Unimplemented, "")));
+
     Task<MatchPotaSpotResponse> MatchSpotAsync(MatchPotaSpotRequest query, CancellationToken ct) =>
         Task.FromException<MatchPotaSpotResponse>(new RpcException(new Status(StatusCode.Unimplemented, "")));
 }
 
-internal interface IActivityClient : IPotaSpotClient
+internal interface IActivityClient : ISpotClient
 {
     Task<GetActiveActivationResponse> ActiveAsync(CancellationToken ct);
     Task<GetActivationResponse> GetAsync(string id, CancellationToken ct);
@@ -31,6 +34,10 @@ internal sealed class ActivityClient(CallInvoker invoker) : IActivityClient
     private readonly ActivationService.ActivationServiceClient _visits = new(invoker);
     private readonly ActivityCatalogService.ActivityCatalogServiceClient _sites = new(invoker);
     private readonly PotaSpotService.PotaSpotServiceClient _spots = new(invoker);
+    private readonly SotaSpotService.SotaSpotServiceClient _summits = new(invoker);
+
+    public Task<MatchSotaSpotResponse> MatchSummitAsync(MatchSotaSpotRequest query, CancellationToken ct) =>
+        _summits.MatchSotaSpotAsync(query, deadline: Deadline, cancellationToken: ct).ResponseAsync;
 
     public Task<MatchPotaSpotResponse> MatchSpotAsync(MatchPotaSpotRequest query, CancellationToken ct) =>
         _spots.MatchPotaSpotAsync(query, deadline: Deadline, cancellationToken: ct).ResponseAsync;

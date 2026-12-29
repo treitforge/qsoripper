@@ -83,7 +83,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     private string _workedSites = string.Empty;
 
     public SiteHint WorkedSiteHint { get; } = new();
-    public PotaSpotCheck Spot { get; }
+    public WorkedSpotCheck Spot { get; }
 
     partial void OnWorkedSitesChanged(string value)
     {
@@ -131,7 +131,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     internal QsoLoggerViewModel(IEngineClient engine, CwQsoWpmAggregator? cwWpmAggregator, PendingQsoOperations? pendingOperations = null)
     {
         _engine = engine;
-        Spot = new PotaSpotCheck(() => engine.Activities,
+        Spot = new WorkedSpotCheck(() => engine.Activities,
             () => new(Callsign, FrequencyMhz, SelectedMode.Label, WorkedSites),
             site => WorkedSites = site);
         PropertyChanged += (_, e) =>

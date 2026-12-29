@@ -24,8 +24,8 @@ internal sealed partial class MainWindow
 
     private async void OpenActivations(object? sender, EventArgs e)
     {
-        if (_viewModel is not { } main || main.IsWizardOpen || main.IsEngineSwitching || OwnedWindows.Count != 0 ||
-            (IsAnyOverlayOpen() && !main.IsFullQsoCardOpen) || main.FullQsoCard is { IsSaving: true } or { HasPendingCreate: true })
+        if (_viewModel is not { } main || main.IsWizardOpen || main.IsEngineSwitching || OwnedWindows.OfType<ActivationWindow>().Any(w => w.IsVisible) ||
+            (IsAnyOverlayOpen(includeInspector: false) && !main.IsFullQsoCardOpen) || main.FullQsoCard is { IsSaving: true } or { HasPendingCreate: true })
         { return; }
         var focus = FocusManager?.GetFocusedElement();
         using var model = main.OpenActivationPanel();

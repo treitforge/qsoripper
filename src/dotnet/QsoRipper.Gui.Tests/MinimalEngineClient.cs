@@ -2,6 +2,7 @@ using Google.Protobuf.WellKnownTypes;
 using QsoRipper.Domain;
 using QsoRipper.Gui.Services;
 using QsoRipper.Services;
+using QsoRipper.Shared.Portable;
 
 namespace QsoRipper.Gui.Tests;
 
@@ -13,6 +14,9 @@ namespace QsoRipper.Gui.Tests;
 /// </summary>
 internal sealed class MinimalEngineClient : IEngineClient
 {
+    public IActivityClient? Activities { get; init; }
+    internal Func<CancellationToken, Task<GetActiveStationContextResponse>>? ReadStation { get; init; }
+
     public Task<GetSetupWizardStateResponse> GetWizardStateAsync(CancellationToken ct = default) => throw new NotImplementedException();
     public Task<ValidateSetupStepResponse> ValidateStepAsync(ValidateSetupStepRequest request, CancellationToken ct = default) => throw new NotImplementedException();
     public Task<TestQrzCredentialsResponse> TestQrzCredentialsAsync(string username, string password, CancellationToken ct = default) => throw new NotImplementedException();
@@ -30,6 +34,7 @@ internal sealed class MinimalEngineClient : IEngineClient
     public Task<GetRigStatusResponse> GetRigStatusAsync(CancellationToken ct = default) => throw new NotImplementedException();
     public Task<GetCurrentSpaceWeatherResponse> GetCurrentSpaceWeatherAsync(CancellationToken ct = default) => throw new NotImplementedException();
     public Task<ComputeGreatCircleResponse> ComputeGreatCircleAsync(ComputeGreatCircleRequest request, CancellationToken ct = default) => throw new NotImplementedException();
-    public Task<GetActiveStationContextResponse> GetActiveStationContextAsync(CancellationToken ct = default) => throw new NotImplementedException();
+    public Task<GetActiveStationContextResponse> GetActiveStationContextAsync(CancellationToken ct = default) =>
+        ReadStation?.Invoke(ct) ?? throw new NotImplementedException();
     public Task<PurgeDeletedQsosResponse> PurgeDeletedQsosAsync(IReadOnlyList<string>? localIds = null, Timestamp? olderThan = null, bool includePendingRemoteDeletes = false, CancellationToken ct = default) => throw new NotImplementedException();
 }

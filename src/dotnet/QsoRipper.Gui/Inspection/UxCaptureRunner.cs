@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Input;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using QsoRipper.Domain;
@@ -27,7 +28,8 @@ internal static class UxCaptureRunner
     public static MainWindow CreateWindow(IClassicDesktopStyleApplicationLifetime desktop, UxCaptureOptions options)
     {
         var fixture = UxCaptureFixture.Load(options.FixturePath);
-        var engine = new UxFixtureEngineClient(fixture);
+        var portable = options.Scenario is "portable" or "portable-edit" or "portable-visits" or "portable-assign" or "portable-reopen";
+        var engine = new UxFixtureEngineClient(fixture) { Activities = portable ? new UxActivityClient() : null };
         var viewModel = new MainWindowViewModel(engine);
         var window = new MainWindow
         {
@@ -40,6 +42,8 @@ internal static class UxCaptureRunner
             try
             {
                 await viewModel.CheckFirstRunAsync(focusSearch: false);
+
+                using var visits = portable ? await ShowPortableAsync(options, viewModel, engine, window) : null;
 
                 if (string.Equals(options.Scenario, "trash", StringComparison.Ordinal))
                 {
@@ -94,6 +98,19 @@ internal static class UxCaptureRunner
                     review.DecisionIndex = 0;
                     review.StatusText = "Check the remote log before you choose a result.";
                     viewModel.UploadReview = review;
+                }
+
+                if (options.Scenario == "pota-hunter")
+                {
+                    viewModel.Logger.Callsign = "IW9FFI";
+                    viewModel.Logger.FrequencyMhz = "14.250";
+                    viewModel.Logger.SelectedModeIndex = OperatorOptions.FindModeIndex(Mode.Ssb, null);
+                    var card = FullQsoCardViewModel.ForNew(engine, viewModel.Logger);
+                    viewModel.FullQsoCard = card;
+                    viewModel.IsFullQsoCardOpen = true;
+                    await WaitForRenderAsync();
+                    card.SelectedTabIndex = 1;
+                    await card.Spot.CheckCommand.ExecuteAsync(null);
                 }
 
                 if (string.Equals(options.Scenario, "unverified-grid", StringComparison.Ordinal))
@@ -154,6 +171,57 @@ internal static class UxCaptureRunner
         };
 
         return window;
+    }
+
+    private static async Task<ActivationPanelViewModel?> ShowPortableAsync(
+        UxCaptureOptions options, MainWindowViewModel viewModel, UxFixtureEngineClient engine, MainWindow window)
+    {
+        await viewModel.RefreshActivationAsync();
+        if (options.Scenario == "portable-reopen")
+        {
+            viewModel.IsInspectorOpen = true;
+            await WaitForRenderAsync();
+            OpenVisits().Close();
+            await WaitForRenderAsync();
+            OpenVisits();
+            await WaitForRenderAsync();
+            return null;
+
+            ActivationWindow OpenVisits()
+            {
+                window.RaiseEvent(new KeyEventArgs
+                {
+                    RoutedEvent = InputElement.KeyDownEvent,
+                    Key = Key.P,
+                    KeyModifiers = KeyModifiers.Control,
+                });
+                return window.OwnedWindows.OfType<ActivationWindow>().Single(w => w.IsVisible);
+            }
+        }
+        viewModel.Logger.WorkedSites = "US-0001,W7O/CC-001";
+        if (options.Scenario is "portable-edit" or "portable-assign")
+        {
+            var qso = (await engine.ListQsosAsync())[0].Clone();
+            qso.PotaRefs.Add("US-0001");
+            qso.MySotaRef = "W7O/CC-001";
+            viewModel.FullQsoCard = FullQsoCardViewModel.ForEdit(engine, qso);
+            viewModel.IsFullQsoCardOpen = true;
+        }
+        if (options.Scenario is "portable-visits" or "portable-assign")
+        {
+            var model = viewModel.OpenActivationPanel()!;
+            var visits = new ActivationWindow { DataContext = model };
+            visits.Show(window);
+            model.Query = "Harbor";
+            await model.SearchCommand.ExecuteAsync(null);
+            model.UseLocalCommand.Execute(null);
+            await Task.Delay(300);
+            if (options.Scenario == "portable-assign")
+            { model.PrepareLinkCommand.Execute("assign"); }
+            return model;
+        }
+        await Task.Delay(300);
+        return null;
     }
 
     private static async Task CaptureAsync(
@@ -225,6 +293,10 @@ internal static class UxCaptureRunner
 
     private static Visual ResolveTarget(MainWindow window, string targetName)
     {
+        if (string.Equals(targetName, "ActivationWindow", StringComparison.OrdinalIgnoreCase))
+        {
+            return window.OwnedWindows.OfType<ActivationWindow>().Single();
+        }
         if (string.Equals(targetName, "TrashWindow", StringComparison.OrdinalIgnoreCase))
         {
             return window.OwnedWindows.OfType<TrashWindow>().Single();

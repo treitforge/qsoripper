@@ -7,12 +7,20 @@
     Builds the .NET CLI if needed, starts the Rust and managed .NET engines one at a time
     through the standard launcher helper, drives the same CLI workflow against each engine,
     and verifies that the client-observable logbook behavior matches after swapping engines.
+
+.PARAMETER IncludeTui
+    Run the keyboard and ADIF tests with both engines and both storage backends.
+
+.PARAMETER CliExecutable
+    Use this published CLI executable for all commands.
 #>
 
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
     [switch]$SkipBuild,
+    [switch]$IncludeTui,
+    [string]$CliExecutable,
     [switch]$EnforceOffline
 )
 
@@ -30,6 +38,9 @@ $guiTestProject = Join-Path $dotnetRoot 'QsoRipper.Gui.Tests/QsoRipper.Gui.Tests
 $guiTestDll = Join-Path $dotnetRoot 'QsoRipper.Gui.Tests/bin/Release/net10.0/QsoRipper.Gui.Tests.dll'
 $cliDll = Join-Path (Join-Path (Join-Path $cliRoot 'bin') 'Release') 'net10.0'
 $cliDll = Join-Path $cliDll 'QsoRipper.Cli.dll'
+if ($CliExecutable) {
+    $CliExecutable = (Resolve-Path -LiteralPath $CliExecutable).ProviderPath
+}
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $artifactsRoot = Join-Path $repoRoot 'artifacts'
@@ -73,12 +84,12 @@ function Invoke-Cli {
     )
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = 'dotnet'
+    $startInfo.FileName = if ($CliExecutable) { $CliExecutable } else { 'dotnet' }
     $startInfo.WorkingDirectory = $repoRoot
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     $startInfo.UseShellExecute = $false
-    $startInfo.ArgumentList.Add($cliDll)
+    if (-not $CliExecutable) { $startInfo.ArgumentList.Add($cliDll) }
     $startInfo.ArgumentList.Add('--endpoint')
     $startInfo.ArgumentList.Add($script:engineEndpoint)
 
@@ -107,6 +118,113 @@ function Invoke-Cli {
         ExitCode = $process.ExitCode
         StdOut = $stdout
         StdErr = $stderr
+    }
+}
+
+function Assert-ActivationCommands {
+    param([string]$EngineProfile, [string]$Storage)
+
+    function Invoke-VisitCommand([string[]]$Options) {
+        $result = Invoke-Cli -Arguments (@('--engine', $EngineProfile, 'activation', '--json') + $Options)
+        Assert-CommandSucceeded -Result $result -Description "$EngineProfile activation $($Options[0])"
+        return ($result.StdOut | ConvertFrom-Json)
+    }
+
+    $sites = Invoke-VisitCommand @('search', 'pota', 'Acadia')
+    if ($sites.locations[0].reference -cne 'US-0001') { throw 'Missing local catalog match.' }
+    $start = @('start', 'pota', 'us-0001', 'US-0002', '--operation-id', [Guid]::NewGuid().ToString('D'))
+    $visit = Invoke-VisitCommand $start
+    $id = $visit.sessionId
+    if ($visit.stationSnapshot.activityLocation.grid -cne 'FN54VH' -or (Invoke-VisitCommand $start).sessionId -cne $id) {
+        throw 'The start retry or snapshot did not match the original visit.'
+    }
+    $conflict = Invoke-Cli -Arguments @('--engine', $EngineProfile, 'activation', 'start', 'sota', 'W7O/CC-001')
+    if ($conflict.ExitCode -ne 2) { throw 'A second activation must fail without replacing the first.' }
+    $logged = Invoke-Cli -Arguments @('--engine', $EngineProfile, 'log', 'W1P2P/P', '20m', 'CW', '--pota-ref', 'US-0015,US-10000',
+        '--sota-ref', 'W7O/CC-001', '--no-enrich')
+    Assert-CommandSucceeded -Result $logged -Description 'CLI park-to-park contact'
+    $active = Invoke-VisitCommand @('status')
+    if ($active.session.sessionId -cne $id -or $active.qsoCount -ne 1) { throw 'Incorrect active count.' }
+    $stopped = Invoke-VisitCommand @('stop')
+    if ($stopped.status -cne 'ACTIVATION_STATUS_CLOSED') { throw 'The visit did not stop.' }
+    $null = Invoke-VisitCommand @('resume', $id)
+    $null = Invoke-VisitCommand @('stop', $id)
+    $null = Invoke-VisitCommand @('start', 'sota', 'W7O/CC-001')
+    $summit = Invoke-Cli -Arguments @('--engine', $EngineProfile, 'log', 'W1S2S/P', '40m', 'CW', '--sota-ref', 'W7O/CC-002', '--no-enrich')
+    Assert-CommandSucceeded -Result $summit -Description 'CLI summit-to-summit contact'
+    $closed = Invoke-VisitCommand @('stop')
+    $sota = Invoke-VisitCommand @('show', $closed.sessionId)
+    if ($sota.qsos.Count -ne 1 -or $sota.qsos[0].mySotaRef -cne 'W7O/CC-001' -or $sota.qsos[0].sotaRef -cne 'W7O/CC-002') {
+        throw 'Wrong summit references.'
+    }
+    $page = Invoke-VisitCommand @('list', '--limit', '2')
+    $show = Invoke-VisitCommand @('show', $id)
+    if ($page.sessions.sessionId -cnotcontains $id -or $show.qsos.Count -ne 1 -or
+        ($show.qsos[0].myPotaRefs -join ',') -cne 'US-0001,US-0002' -or ($show.qsos[0].potaRefs -join ',') -cne 'US-0015,US-10000') {
+        throw 'The CLI did not preserve both sets of park references.'
+    }
+    $localId = $show.qsos[0].localId
+    $null = Invoke-VisitCommand @('detach', $localId, $id)
+    $null = Invoke-VisitCommand @('assign', $localId, $id)
+    $file = Join-Path $runDirectory "$EngineProfile-$Storage-visit.adi"
+    $null = Invoke-VisitCommand @('export', $id, '--output', $file, '--format', 'adif')
+    $adif = Get-Content -LiteralPath $file -Raw
+    if ($adif -notmatch '<MY_POTA_REF:15>US-0001,US-0002' -or $adif -notmatch '<POTA_REF:16>US-0015,US-10000' -or
+        $adif -notmatch '<SOTA_REF:10>W7O/CC-001' -or $adif -match 'W1S2S' -or $adif.Contains($id) -or
+        [regex]::Matches($adif, '(?i)<eor>').Count -ne 1) {
+        throw 'The CLI export must contain only the linked contact with all its references.'
+    }
+}
+
+function Build-TerminalVisitTest {
+    # Use one test binary for all storage and engine combinations.
+    Push-Location (Join-Path $repoRoot 'src/rust')
+    try {
+        $results = & cargo test --no-run -p qsoripper-tui --message-format=json-render-diagnostics
+        if ($LASTEXITCODE -ne 0) { throw 'The TUI test build failed.' }
+        foreach ($line in $results) {
+            $item = $line | ConvertFrom-Json
+            if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'qsoripper-tui' -and
+                $item.profile.test -and $item.executable) {
+                return $item.executable
+            }
+        }
+        throw 'Cargo did not report the TUI test binary.'
+    } finally {
+        Pop-Location
+    }
+}
+
+function Assert-TerminalVisit {
+    param([string]$ConfigPath, [string]$Storage)
+
+    $info = [Diagnostics.ProcessStartInfo]::new($terminalTest)
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = $runDirectory
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    foreach ($argument in @('portable::live::portable_visit', '--exact', '--ignored')) {
+        $info.ArgumentList.Add($argument)
+    }
+    foreach ($name in @($info.Environment.Keys | Where-Object { $_ -like 'QSORIPPER_*' })) {
+        $null = $info.Environment.Remove($name)
+    }
+    $info.Environment['QSORIPPER_TUI_TEST_ENDPOINT'] = $script:engineEndpoint
+    $info.Environment['QSORIPPER_TUI_TEST_ROOT'] = $runDirectory
+    $info.Environment['QSORIPPER_TUI_TEST_CONFIG'] = $ConfigPath
+    $info.Environment['QSORIPPER_TUI_TEST_STORAGE'] = $Storage
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $stdout = $output.GetAwaiter().GetResult()
+        $stderr = $errors.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0 -or $stdout -notmatch 'test result: ok\. 1 passed') {
+            throw "Terminal conformance failed or did not run.`n$stdout`n$stderr"
+        }
+    } finally {
+        $process.Dispose()
     }
 }
 
@@ -680,6 +798,12 @@ function Invoke-ConformanceScenario {
     Assert-WorkedActivityLocation -EngineProfile $EngineProfile
     Write-Step "Checking activation sessions against $EngineProfile ($Storage)"
     Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'activation'
+    Write-Step "Checking CLI activation logging and export against $EngineProfile ($Storage)"
+    Assert-ActivationCommands -EngineProfile $EngineProfile -Storage $Storage
+    if ($IncludeTui) {
+        Write-Step "Checking terminal activation logging and export against $EngineProfile ($Storage)"
+        Assert-TerminalVisit -ConfigPath $ConfigPath -Storage $Storage
+    }
 
     return [pscustomobject]@{
         EngineProfile = $EngineProfile
@@ -766,6 +890,11 @@ function Assert-SharedSetupRoundTrip {
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'reconciliation' -Phase 'replay' -StatePath $operationState
     Write-Step "Checking offline catalogs and portable contacts with $SecondEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activity' -Phase 'replay' -StatePath $operationState
+    $update = Invoke-Cli -Arguments @('--engine', $SecondEngineProfile, 'activation', 'catalog', 'refresh', 'pota', '--json')
+    $cache = $update.StdOut | ConvertFrom-Json
+    if ($update.ExitCode -ne 1 -or -not $cache.lastError -or $cache.locationCount -ne 5) {
+        throw 'A failed catalog refresh must report the error and keep the last usable park list.'
+    }
 
     Write-Step "Starting a durable activation with $SecondEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activation' -Phase 'seed' -StatePath $operationState
@@ -825,7 +954,11 @@ function Select-ScenarioResult {
 }
 
 try {
-    if (-not $SkipBuild -or -not (Test-Path -LiteralPath $cliDll)) {
+    if ($IncludeTui) {
+        Write-Step "Building the isolated terminal test"
+        $terminalTest = Build-TerminalVisitTest
+    }
+    if (-not $CliExecutable -and (-not $SkipBuild -or -not (Test-Path -LiteralPath $cliDll))) {
         Write-Step 'Building QsoRipper CLI (Release)'
         dotnet build $cliProject -c Release
         if ($LASTEXITCODE -ne 0) {

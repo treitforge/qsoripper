@@ -183,6 +183,8 @@ internal sealed class SwitchableEngineClient : IEngineClient, IDisposable
     public Task<IReadOnlyList<QsoRecord>> ListQsosAsync(CancellationToken ct = default) =>
         SnapshotClient().ListQsosAsync(ct);
 
+    public Shared.Portable.IActivityClient? Activities => SnapshotClient().Activities;
+
     public Task<IReadOnlyList<QsoRecord>> ListDeletedQsosAsync(CancellationToken ct = default) =>
         SnapshotClient().ListDeletedQsosAsync(ct);
 

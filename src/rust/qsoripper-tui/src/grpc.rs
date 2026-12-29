@@ -143,7 +143,7 @@ pub(crate) fn build_new_qso(form: &LogForm, lookup: LookupEnrichment) -> anyhow:
     let (lookup_grid, lookup_country, lookup_cq_zone, lookup_dxcc) =
         lookup.unwrap_or((None, None, None, None));
 
-    let qso = QsoRecord {
+    let mut qso = QsoRecord {
         worked_callsign: form.callsign.to_uppercase(),
         station_callsign: form.station_callsign.to_uppercase(),
         band: i32::from(band),
@@ -184,7 +184,7 @@ pub(crate) fn build_new_qso(form: &LogForm, lookup: LookupEnrichment) -> anyhow:
         exchange_sent: opt_string(&form.exchange_sent),
         exchange_received: opt_string(&form.exchange_rcvd),
         worked_grid: opt_string(&form.worked_grid).or_else(|| {
-            allow_lookup_grid(&form.callsign)
+            (form.worked_sites.trim().is_empty() && allow_lookup_grid(&form.callsign))
                 .then_some(lookup_grid)
                 .flatten()
         }),
@@ -209,6 +209,7 @@ pub(crate) fn build_new_qso(form: &LogForm, lookup: LookupEnrichment) -> anyhow:
         cw_decode_transcript: opt_string(&form.cw_decode_transcript),
         ..Default::default()
     };
+    crate::portable::apply_sites(&mut qso, form)?;
 
     ContactFields::from(&qso)
         .validate(None)
@@ -619,6 +620,9 @@ fn build_updated_qso(
     let previous = base.as_ref().map(ContactFields::from);
     let mut qso = base.unwrap_or_default();
     qso.local_id = local_id.to_string();
+    if changed!(worked_sites) || changed!(local_sites) {
+        crate::portable::apply_sites(&mut qso, form)?;
+    }
     if changed!(callsign) {
         qso.worked_callsign = form.callsign.to_uppercase();
     }
@@ -804,7 +808,15 @@ fn build_updated_qso(
         || changed!(snapshot_latitude)
         || changed!(snapshot_longitude)
     {
-        qso.station_snapshot = station_snapshot_from_form(form)?;
+        let mut snapshot = station_snapshot_from_form(form)?;
+        if let (Some(edited), Some(stored)) = (snapshot.as_mut(), qso.station_snapshot.as_ref()) {
+            edited
+                .activity_location
+                .clone_from(&stored.activity_location);
+            edited.altitude_meters = stored.altitude_meters;
+            edited.gridsquare_ext.clone_from(&stored.gridsquare_ext);
+        }
+        qso.station_snapshot = snapshot;
     }
     qso.extra_fields = extra_fields_from_form(form, Some(&qso.extra_fields))?;
     if changed!(cw_decode_rx_wpm) {

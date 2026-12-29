@@ -29,6 +29,8 @@ pub(super) fn render(app: &App, frame: &mut Frame, area: Rect) {
     };
     let block = Block::bordered()
         .title(title)
+        .title_top(Line::from(app.portable.label()).right_aligned())
+        .title_bottom(app.portable.site_hint(app))
         .title_style(super::TITLE)
         .border_style(Style::default().fg(Color::Magenta));
 
@@ -175,11 +177,25 @@ fn render_core_tab(frame: &mut Frame, area: Rect, form: &LogForm) {
                 key: 'E',
                 label: "End",
             },
+            FieldSpec {
+                field: Field::WorkedSites,
+                key: 'G',
+                label: "Worked Ctrl+G",
+            },
+            FieldSpec {
+                field: Field::LocalSites,
+                key: ' ',
+                label: "Local sites",
+            },
         ],
     );
+    render_signal_fields(frame, cols[1], form);
+}
+
+fn render_signal_fields(frame: &mut Frame, area: Rect, form: &LogForm) {
     render_group(
         frame,
-        cols[1],
+        area,
         " Band / signal ",
         form,
         &[
@@ -695,6 +711,8 @@ fn field_text(form: &LogForm, field: Field) -> &str {
         Field::RstRcvd => &form.rst_rcvd,
         Field::Comment => &form.comment,
         Field::Notes => &form.notes,
+        Field::WorkedSites => &form.worked_sites,
+        Field::LocalSites => &form.local_sites,
         Field::FrequencyMhz => &form.frequency_mhz,
         Field::Date => &form.date,
         Field::Time => &form.time,

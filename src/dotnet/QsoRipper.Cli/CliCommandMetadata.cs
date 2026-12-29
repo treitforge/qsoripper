@@ -37,6 +37,10 @@ internal static class CliCommandMetadata
 
     public static bool IsQsoValueOption(string? command, string option)
     {
+        if (command == "activation")
+        {
+            return option is "--notes" or "--operation-id" or "--format" or "--output" or "--from" or "--limit" or "--offset";
+        }
         if (command is not ("log" or "update"))
         {
             return false;
@@ -51,7 +55,8 @@ internal static class CliCommandMetadata
             "--comment" or "--notes" or "--name" or "--time-off" or "--tx-power" or "--submode" or
             "--contest-id" or "--serial-sent" or "--serial-rcvd" or "--exchange-sent" or "--exchange-rcvd" or
             "--prop-mode" or "--sat-name" or "--sat-mode" or "--iota" or "--arrl-section" or "--state" or
-            "--worked-county" or "--skcc" or "--cq-zone" or "--worked-site" => true,
+            "--worked-county" or "--skcc" or "--cq-zone" or "--worked-site" or
+            "--pota-ref" or "--sota-ref" or "--my-pota-ref" or "--my-sota-ref" => true,
             _ => false,
         };
     }

@@ -132,12 +132,16 @@ impl ActivationService for CatalogService {
         &self,
         _: Request<GetActiveActivationRequest>,
     ) -> Result<Response<GetActiveActivationResponse>, Status> {
-        let session = self
+        let (session, qso_count) = self
             .runtime
             .active_activation()
             .await
-            .map_err(crate::map_storage_error)?;
-        Ok(Response::new(GetActiveActivationResponse { session }))
+            .map_err(crate::map_storage_error)?
+            .unzip();
+        Ok(Response::new(GetActiveActivationResponse {
+            session,
+            qso_count,
+        }))
     }
 
     async fn get_activation(
@@ -149,8 +153,15 @@ impl ActivationService for CatalogService {
             .activation(&request.into_inner().session_id)
             .await
             .map_err(status)?;
+        let count = log
+            .activations()
+            .map_err(crate::map_storage_error)?
+            .qso_count(&session.session_id)
+            .await
+            .map_err(crate::map_storage_error)?;
         Ok(Response::new(GetActivationResponse {
             session: Some(session),
+            qso_count: Some(count),
         }))
     }
 

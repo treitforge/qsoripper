@@ -43,6 +43,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Shared\Portable\*.cs"
+             Link="Shared\Portable\%(Filename)%(Extension)" />
     <Compile Include="..\Shared\Validation\*.cs"
              Link="Shared\Validation\%(Filename)%(Extension)" />
   </ItemGroup>

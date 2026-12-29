@@ -4,6 +4,7 @@ using Grpc.Net.Client;
 using QsoRipper.Cli;
 using QsoRipper.Cli.Commands;
 using QsoRipper.EngineSelection;
+using QsoRipper.Shared.Portable;
 
 // The Win32 fallback reads redirected CLI output as UTF-8.
 if (OperatingSystem.IsWindows() && Console.IsOutputRedirected)
@@ -60,6 +61,8 @@ try
             "lookup" => await LookupCommand.RunAsync(channel, arguments.Callsign!, arguments.SkipCache, arguments.JsonOutput),
             "stream-lookup" => await StreamLookupCommand.RunAsync(channel, arguments.Callsign!, arguments.SkipCache, cancellationSource.Token),
             "cache-check" => await CacheCheckCommand.RunAsync(channel, arguments.Callsign!, arguments.JsonOutput),
+            "activation" => await ActivationCommand.RunAsync(new ActivityClient(channel.CreateCallInvoker()),
+                arguments.RemainingArgs, arguments.JsonOutput, cancellationSource.Token),
             "log" => await LogQsoCommand.RunAsync(channel, arguments.Callsign!, arguments.RemainingArgs),
             "pending-list" => ProtectedCreateCommand.List(),
             "pending-get" => await ProtectedCreateCommand.GetAsync(arguments.Callsign!),

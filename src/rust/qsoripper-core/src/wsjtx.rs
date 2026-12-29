@@ -753,6 +753,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn potacat_portable_replay_keeps_one_contact_and_all_supplied_references() {
+        let engine = LogbookEngine::new(Arc::new(TestStorage::new()));
+        let packet = wsjtx_frame(
+            WSJTX_LOGGED_ADIF_MESSAGE_TYPE,
+            include_str!("../../../../tests/fixtures/potacat_portable.adi"),
+        );
+        let first = super::ingest_wsjtx_logged_adif_datagram(&engine, &packet, None, true)
+            .await
+            .expect("import");
+        let replay = super::ingest_wsjtx_logged_adif_datagram(&engine, &packet, None, true)
+            .await
+            .expect("replay");
+        assert_eq!(first.records_imported, 1);
+        assert_eq!(replay.records_skipped, 1);
+        let rows = engine
+            .list_qsos(&QsoListQuery::default())
+            .await
+            .expect("contacts");
+        assert_eq!(rows, first.affected_qsos);
+        assert_eq!(rows.len(), 1);
+        let qso = rows.first().expect("one physical contact");
+        assert_eq!(qso.my_pota_refs, ["US-0001", "US-0002"]);
+        assert_eq!(qso.pota_refs, ["US-0015", "US-10000"]);
+        assert_eq!(qso.my_sota_ref.as_deref(), Some("W7O/CC-001"));
+        assert_eq!(qso.sota_ref.as_deref(), Some("W7W/KG-001"));
+        let extra = |name: &str| qso.extra_fields.get(name).map(String::as_str);
+        assert_eq!(extra("MY_SIG"), Some("WWFF"));
+        assert_eq!(extra("MY_SIG_INFO"), Some("KFF-0001"));
+        assert_eq!(extra("SIG"), Some("WWFF"));
+        assert_eq!(extra("SIG_INFO"), Some("KFF-0015"));
+        assert!(qso.activation_session_id.is_none());
+    }
+
+    #[tokio::test]
     async fn producer_resend_preserves_operator_notes_and_rejects_uuid_collision() {
         let engine = LogbookEngine::new(Arc::new(TestStorage::new()));
         let packet = |call: &str, comment: &str| {

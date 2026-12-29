@@ -8,6 +8,15 @@ public sealed partial class MemoryStorage : IActivationStore
     private readonly Dictionary<string, string> _activeSessions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _sessionStarts = new(StringComparer.Ordinal);
 
+    public ValueTask<ulong> CountActivationQsosAsync(string sessionId)
+    {
+        lock (_lock)
+        {
+            return ValueTask.FromResult((ulong)_qsos.Values.Count(q =>
+                q.DeletedAt is null && q.HasActivationSessionId && q.ActivationSessionId == sessionId));
+        }
+    }
+
     public ValueTask<ActivationSession?> GetActiveActivationAsync(string contextId)
     {
         lock (_lock)

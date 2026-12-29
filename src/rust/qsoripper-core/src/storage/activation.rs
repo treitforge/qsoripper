@@ -6,6 +6,9 @@ use crate::proto::qsoripper::domain::ActivationSession;
 /// The caller decides lifecycle rules. The store enforces uniqueness and revision checks.
 #[tonic::async_trait]
 pub trait ActivationStore: Send + Sync {
+    /// Count only contacts that an activation export would include.
+    async fn qso_count(&self, id: &str) -> Result<u64, StorageError>;
+
     /// Find an active session for the current station and operator.
     async fn active(&self, context: &str) -> Result<Option<ActivationSession>, StorageError>;
 

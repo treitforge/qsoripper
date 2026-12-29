@@ -13,6 +13,7 @@ using QsoRipper.Domain;
 using QsoRipper.Gui.Services;
 using QsoRipper.Services;
 using QsoRipper.Shared.Formatting;
+using QsoRipper.Shared.Portable;
 using QsoRipper.Shared.Validation;
 
 namespace QsoRipper.Gui.ViewModels;
@@ -50,10 +51,10 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     // A poll can change every radio field while the operator is still on the same draft.
     internal readonly record struct DraftSnapshot(
         ulong Generation, ulong RadioInputRevision, string Comment, string Notes, string Contest,
-        string Exchange, bool TimerRunning, DateTimeOffset StartTime);
+        string Exchange, string WorkedSites, bool TimerRunning, DateTimeOffset StartTime);
 
     internal DraftSnapshot CaptureDraft() => new(
-        _draftGeneration, _radioInputRevision, Comment, Notes, ContestId, ExchangeSent, _timerRunning, _qsoStartTime);
+        _draftGeneration, _radioInputRevision, Comment, Notes, ContestId, ExchangeSent, WorkedSites, _timerRunning, _qsoStartTime);
 
     // ── Observable properties ────────────────────────────────────────────
 
@@ -77,6 +78,18 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
 
     [ObservableProperty]
     private string _comment = string.Empty;
+
+    [ObservableProperty]
+    private string _workedSites = string.Empty;
+
+    public SiteHint WorkedSiteHint { get; } = new();
+    public WorkedSpotCheck Spot { get; }
+
+    partial void OnWorkedSitesChanged(string value)
+    {
+        WorkedSiteHint.Update(value, _engine);
+        LookupGrid = string.IsNullOrWhiteSpace(value) ? _lastLookupRecord?.GridSquare ?? "" : "";
+    }
 
     [ObservableProperty]
     private string _notes = string.Empty;
@@ -118,6 +131,16 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     internal QsoLoggerViewModel(IEngineClient engine, CwQsoWpmAggregator? cwWpmAggregator, PendingQsoOperations? pendingOperations = null)
     {
         _engine = engine;
+        Spot = new WorkedSpotCheck(() => engine.Activities,
+            () => new(Callsign, FrequencyMhz, SelectedMode.Label, WorkedSites),
+            site => WorkedSites = site);
+        PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(Callsign) or nameof(FrequencyMhz) or nameof(SelectedModeIndex) or nameof(WorkedSites))
+            {
+                Spot.Reset();
+            }
+        };
         PendingOperations = pendingOperations ?? new PendingQsoOperations(engine);
         PendingOperations.Resolved += (operation, response) =>
         {
@@ -450,6 +473,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     [RelayCommand]
     private async Task LogQsoAsync()
     {
+        Spot.Reset();
         if (GetCreateBlockReason(Callsign) is { } reason)
         {
             LogStatusText = reason;
@@ -541,6 +565,12 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         if (!string.IsNullOrWhiteSpace(ExchangeSent))
         {
             qso.ExchangeSent = ExchangeSent.Trim();
+        }
+
+        if (!PortableEntry.TryApply(qso, WorkedSites, false, out var siteError))
+        {
+            LogStatusText = siteError!;
+            return;
         }
 
         if (ContactValidation.GetError(qso) is { } error)
@@ -862,6 +892,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         _lookupCts?.Cancel();
         Callsign = string.Empty;
         Comment = string.Empty;
+        WorkedSites = string.Empty;
         Notes = string.Empty;
         ContestId = string.Empty;
         ExchangeSent = string.Empty;
@@ -1003,7 +1034,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
         {
             _lastLookupRecord = record;
             LookupName = BuildName(record.FirstName, record.LastName);
-            LookupGrid = record.GridSquare ?? string.Empty;
+            LookupGrid = string.IsNullOrWhiteSpace(WorkedSites) ? record.GridSquare ?? string.Empty : string.Empty;
             LookupCountry = record.Country ?? string.Empty;
             LookupStatusText = string.Empty;
         }
@@ -1050,7 +1081,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
                 {
                     _lastLookupRecord = record;
                     LookupName = BuildName(record.FirstName, record.LastName);
-                    LookupGrid = record.GridSquare ?? string.Empty;
+                    LookupGrid = string.IsNullOrWhiteSpace(WorkedSites) ? record.GridSquare ?? string.Empty : string.Empty;
                     LookupCountry = record.Country ?? string.Empty;
                     LookupStatusText = string.Empty;
                 }
@@ -1063,7 +1094,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
             else
             {
                 ClearLookupFields();
-                LookupStatusText = result.State == LookupState.NotFound ? "Not found" : "Lookup error";
+                LookupStatusText = result.State == LookupState.NotFound ? "Not found" : LookupValidation.FailureText(result);
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or Grpc.Core.RpcException or InvalidOperationException)

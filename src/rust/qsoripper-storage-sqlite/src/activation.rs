@@ -35,6 +35,19 @@ fn revision(value: u64) -> Result<Value, StorageError> {
 
 #[tonic::async_trait]
 impl ActivationStore for SqliteStorage {
+    async fn qso_count(&self, id: &str) -> Result<u64, StorageError> {
+        let connection = self.connection()?;
+        let count = query_optional::<i64>(
+            &connection,
+            "SELECT COUNT(*) FROM qsos WHERE activation_session_id = ? AND deleted_at_ms IS NULL",
+            &[Value::from(id)],
+            0,
+        )
+        .map_err(map_sqlite_error)?
+        .unwrap_or(0);
+        u64::try_from(count).map_err(|_| StorageError::backend("Invalid activation count."))
+    }
+
     async fn active(&self, context: &str) -> Result<Option<ActivationSession>, StorageError> {
         self.read_activation(
             "SELECT record FROM activation_sessions WHERE context_id=? AND status=1",

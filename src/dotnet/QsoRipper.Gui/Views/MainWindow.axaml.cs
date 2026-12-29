@@ -163,10 +163,47 @@ internal sealed partial class MainWindow : Window
         focus?.Focus();
     }
 
+    private void OnCheckPotaSpot(object? sender, RoutedEventArgs e) => CheckSpot(false);
+    private void OnCheckSotaSpot(object? sender, RoutedEventArgs e) => CheckSpot(true);
+
+    private void CheckSpot(bool summit)
+    {
+        if (_viewModel is null)
+        {
+            return;
+        }
+        var spot = _viewModel.IsFullQsoCardOpen
+            ? (_viewModel.FullQsoCard is { IsEditingExisting: false, IsSaving: false } card ? card.Spot : null)
+            : (IsAnyOverlayOpen(includeInspector: false) ? null : _viewModel.Logger.Spot);
+        var command = summit ? spot?.CheckSotaCommand : spot?.CheckCommand;
+        if (command?.CanExecute(null) == true)
+        {
+            command.Execute(null);
+        }
+    }
+
     private void OnPreviewKeyDown(object? sender, KeyEventArgs e)
     {
         if (_viewModel is null || _viewModel.IsWizardOpen)
         {
+            return;
+        }
+
+        if (e.KeyModifiers == (KeyModifiers.Control | KeyModifiers.Shift) && e.Key is Key.P or Key.T)
+        {
+            e.Handled = true;
+            CheckSpot(e.Key == Key.T);
+            return;
+        }
+
+        if (e.KeyModifiers == KeyModifiers.Control && e.Key is Key.P or Key.G &&
+            (!IsAnyOverlayOpen(includeInspector: false) || _viewModel.IsFullQsoCardOpen))
+        {
+            e.Handled = true;
+            if (e.Key == Key.P)
+            { OpenActivations(this, EventArgs.Empty); }
+            else
+            { FocusWorkedSites(); }
             return;
         }
 
@@ -294,14 +331,14 @@ internal sealed partial class MainWindow : Window
         }
     }
 
-    private bool IsAnyOverlayOpen()
+    private bool IsAnyOverlayOpen(bool includeInspector = true)
     {
         return _viewModel is not null
             && (_viewModel.UploadReview is not null
                 || _viewModel.IsFullQsoCardOpen
                 || _viewModel.IsHelpOpen
                 || _viewModel.IsCallsignCardOpen
-                || _viewModel.IsInspectorOpen
+                || (includeInspector && _viewModel.IsInspectorOpen)
                 || _viewModel.IsSortChooserOpen
                 || _viewModel.IsColumnChooserOpen);
     }
@@ -365,6 +402,7 @@ internal sealed partial class MainWindow : Window
             _viewModel.GridFocusRequested -= OnGridFocusRequested;
             _viewModel.SettingsRequested -= OnSettingsRequested;
             _viewModel.LoggerFocusRequested -= OnLoggerFocusRequested;
+            _viewModel.ActivationsRequested -= OpenActivations;
             _viewModel.ColumnLayoutResetRequested -= OnColumnLayoutResetRequested;
             UnsubscribeColumnOptions(_viewModel.RecentQsos);
             _viewModel = null;
@@ -806,6 +844,7 @@ internal sealed partial class MainWindow : Window
             _viewModel.GridFocusRequested -= OnGridFocusRequested;
             _viewModel.SettingsRequested -= OnSettingsRequested;
             _viewModel.LoggerFocusRequested -= OnLoggerFocusRequested;
+            _viewModel.ActivationsRequested -= OpenActivations;
             _viewModel.ColumnLayoutResetRequested -= OnColumnLayoutResetRequested;
             UnsubscribeColumnOptions(_viewModel.RecentQsos);
         }
@@ -821,6 +860,7 @@ internal sealed partial class MainWindow : Window
             _viewModel.GridFocusRequested += OnGridFocusRequested;
             _viewModel.SettingsRequested += OnSettingsRequested;
             _viewModel.LoggerFocusRequested += OnLoggerFocusRequested;
+            _viewModel.ActivationsRequested += OpenActivations;
             _viewModel.ColumnLayoutResetRequested += OnColumnLayoutResetRequested;
             SubscribeColumnOptions(_viewModel.RecentQsos);
             ApplyDefaultColumnVisibility();

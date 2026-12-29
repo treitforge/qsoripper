@@ -6,7 +6,7 @@ mod extra_fields;
 mod footer;
 mod header;
 mod help;
-mod log_form;
+pub(crate) mod log_form;
 mod lookup_panel;
 mod recent_qsos;
 
@@ -21,9 +21,10 @@ use ratatui::{
 use crate::app::{App, View};
 
 // Use the terminal's text and background pair for both light and dark themes.
-const EMPHASIS: Style = Style::new().add_modifier(Modifier::BOLD);
+pub(crate) const EMPHASIS: Style = Style::new().add_modifier(Modifier::BOLD);
 const TITLE: Style = EMPHASIS.fg(Color::Reset);
-const SELECTION: Style = Style::new().add_modifier(Modifier::REVERSED.union(Modifier::BOLD));
+pub(crate) const SELECTION: Style =
+    Style::new().add_modifier(Modifier::REVERSED.union(Modifier::BOLD));
 
 pub(crate) const MIN_TERMINAL_WIDTH: u16 = 80;
 pub(crate) const MIN_TERMINAL_HEIGHT: u16 = 24;
@@ -66,6 +67,11 @@ pub(crate) fn render_ui(app: &App, frame: &mut Frame) {
 
     if app.trash.open {
         app.trash.render(frame, area);
+        return;
+    }
+
+    if app.portable.is_open() {
+        app.portable.render(app, frame, area);
         return;
     }
 

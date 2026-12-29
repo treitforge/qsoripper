@@ -5,6 +5,7 @@ namespace QsoRipper.Engine.Storage;
 /// <summary>Atomic session writes and indexed retrieval for one logbook.</summary>
 public interface IActivationStore
 {
+    ValueTask<ulong> CountActivationQsosAsync(string sessionId);
     ValueTask<ActivationSession?> GetActiveActivationAsync(string contextId);
     ValueTask<ActivationSession?> GetActivationAsync(string sessionId);
     ValueTask<ActivationSession?> GetActivationByOperationAsync(string operationId);

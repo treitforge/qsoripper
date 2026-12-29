@@ -14,6 +14,15 @@ pub(super) struct Sessions {
 
 #[tonic::async_trait]
 impl ActivationStore for MemoryStorage {
+    async fn qso_count(&self, id: &str) -> Result<u64, StorageError> {
+        let state = self.state.read().await;
+        Ok(state
+            .qsos
+            .values()
+            .filter(|q| q.deleted_at.is_none() && q.activation_session_id.as_deref() == Some(id))
+            .count() as u64)
+    }
+
     async fn active(&self, context: &str) -> Result<Option<ActivationSession>, StorageError> {
         let state = self.state.read().await;
         let sessions = &state.activations;

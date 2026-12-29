@@ -178,6 +178,18 @@ async fn activation_retries_and_new_contacts_keep_the_original_site() -> TestRes
     assert_eq!(saved.station_snapshot, visit.station_snapshot);
     assert_eq!(saved.my_pota_refs, visit.references);
     assert_eq!(saved.pota_refs, ["US-0015"]);
+    let active = engine
+        .get_active_activation(Request::new(GetActiveActivationRequest {}))
+        .await?
+        .into_inner();
+    assert_eq!(active.qso_count, Some(1));
+    let details = engine
+        .get_activation(Request::new(GetActivationRequest {
+            session_id: visit.session_id,
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(details.qso_count, Some(1));
     Ok(())
 }
 

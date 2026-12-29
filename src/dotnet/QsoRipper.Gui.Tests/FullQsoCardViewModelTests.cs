@@ -603,6 +603,21 @@ public sealed class FullQsoCardViewModelTests
     }
 
     [Fact]
+    public async Task DisabledQrzIsSeparateFromWorkedSite()
+    {
+        var engine = new RecordingEngineClient();
+        engine.LookupResponsesByCallsign["IW9FFI"] = new LookupResponse
+        {
+            Result = new LookupResult { State = LookupState.Error, ErrorMessage = "QRZ XML lookup is disabled (no credentials configured)." },
+        };
+        var card = FullQsoCardViewModel.ForNew(engine, new QsoLoggerViewModel(engine) { Callsign = "IW9FFI" });
+        card.WorkedSites = "IT-1128";
+        await card.LookupWorkedCallsignCommand.ExecuteAsync(null);
+        Assert.Equal("QRZ callsign lookup is disabled.", card.LookupStatusText);
+        Assert.Equal("IT-1128", card.WorkedSites);
+    }
+
+    [Fact]
     public async Task LookupFailureDoesNotExposeProviderDetails()
     {
         var engine = new RecordingEngineClient();

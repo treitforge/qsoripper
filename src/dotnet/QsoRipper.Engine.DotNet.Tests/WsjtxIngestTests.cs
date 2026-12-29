@@ -232,6 +232,31 @@ public sealed class WsjtxIngestTests : IDisposable
     }
 
     [Fact]
+    public async Task PotacatPortableReplayKeepsOneContactAndAllSuppliedReferences()
+    {
+        var state = CreateStateWithProfile();
+        using var supervisor = new WsjtxIngestSupervisor(state);
+        var adif = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "potacat_portable.adi"));
+        var packet = BuildLoggedAdifDatagram("POTACAT", adif);
+        await supervisor.ProcessDatagramAsync(packet, syncToQrz: false, CancellationToken.None);
+        await supervisor.ProcessDatagramAsync(packet, syncToQrz: false, CancellationToken.None);
+
+        var status = supervisor.SnapshotStatus();
+        Assert.Equal(1u, status.RecordsImported);
+        Assert.Equal(1u, status.DuplicatesSkipped);
+        var qso = Assert.Single(state.ListQsos(new ListQsosRequest()));
+        Assert.Equal(["US-0001", "US-0002"], qso.MyPotaRefs.ToArray());
+        Assert.Equal(["US-0015", "US-10000"], qso.PotaRefs.ToArray());
+        Assert.Equal("W7O/CC-001", qso.MySotaRef);
+        Assert.Equal("W7W/KG-001", qso.SotaRef);
+        Assert.Equal("WWFF", qso.ExtraFields["MY_SIG"]);
+        Assert.Equal("KFF-0001", qso.ExtraFields["MY_SIG_INFO"]);
+        Assert.Equal("WWFF", qso.ExtraFields["SIG"]);
+        Assert.Equal("KFF-0015", qso.ExtraFields["SIG_INFO"]);
+        Assert.False(qso.HasActivationSessionId);
+    }
+
+    [Fact]
     public async Task PotacatResendPreservesOperatorNotesAndReportsUuidCollision()
     {
         var state = CreateStateWithProfile();

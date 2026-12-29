@@ -87,6 +87,35 @@ The lookup panel shows the result.
 The list can show a missing operator name until the next refresh.
 The result does not change the saved QSO or its edit fields.
 
+## POTA and SOTA
+
+Press **Ctrl+P** to open visits from the logger or QSO card.
+Press **Ctrl+G** in the logger or card for worked references.
+The following shortcuts apply only in the visits window.
+
+| Action | Desktop app | TUI |
+| --- | --- | --- |
+| Change program | Program list | F2 |
+| Enter local references | Ctrl+L | Ctrl+L |
+| Search the local catalog | Ctrl+F, then Enter | Ctrl+F, then Enter |
+| Add the selected local site | Enter | Enter |
+| Add the selected worked site | Ctrl+G | Ctrl+G |
+| Update the catalog | Update catalog | F4 |
+| Refresh visits | F5 | F5 |
+| Start a visit | Ctrl+Enter | F6 |
+| Stop the active visit | Stop visit | F7 |
+| Focus visit history | Tab to Visits | F3 |
+| Change the history page | Newer or Older | Page Up or Page Down |
+| Resume the selected visit | Resume | F8 |
+| Export ADIF to a new file | Export ADIF | Ctrl+E |
+| Assign the open contact | Assign to visit | F9 |
+| Detach the open contact | Detach | F10 |
+| Confirm the change | Confirm | Y |
+| Cancel the change | Esc | Esc or N |
+| Return to the logger | Esc | Esc |
+
+See [portable logging](integrations/activity-catalog.md#use-the-desktop-app-or-terminal) for the full procedure.
+
 ## Grid / QSO List
 
 | Action | GUI | TUI | Win32 | Notes |

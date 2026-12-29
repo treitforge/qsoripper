@@ -37,6 +37,18 @@ public sealed partial class SqliteStorage : IActivationStore
 
     private enum SessionKey { ActiveContext, Id, Operation }
 
+    public ValueTask<ulong> CountActivationQsosAsync(string sessionId)
+    {
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM qsos WHERE activation_session_id = $id AND deleted_at_ms IS NULL";
+            cmd.Parameters.AddWithValue("$id", sessionId);
+            return ValueTask.FromResult(checked((ulong)(long)cmd.ExecuteScalar()!));
+        }
+    }
+
     public ValueTask<ActivationSession?> GetActiveActivationAsync(string contextId) =>
         ReadActivation(SessionKey.ActiveContext, contextId);
 

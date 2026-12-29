@@ -8,4 +8,6 @@ import "domain/activation_session.proto";
 
 message GetActiveActivationResponse {
   qsoripper.domain.ActivationSession session = 1;
+  // Live linked contacts outside Trash. Absent when no session is active.
+  optional uint64 qso_count = 2;
 }

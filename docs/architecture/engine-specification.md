@@ -669,6 +669,19 @@ Use `potacat:` and the lowercase, hyphenated UUID for the index.
 Keep the original ADIF value in `extra_fields` for export.
 Unregistered fields and invalid UUIDs remain ordinary ADIF fields.
 
+For POTACAT, send one WSJT-X type 12 record per physical contact.
+Use the same `APP_POTACAT_UUID` for each transmission of that contact.
+Put all local parks in `MY_POTA_REF` and all worked parks in `POTA_REF`.
+Separate the parks with commas.
+Use `MY_SOTA_REF` and `SOTA_REF` for the local and worked summits.
+Keep other program fields, including WWFF data, in `extra_fields`.
+See the [complete example](../../tests/fixtures/potacat_portable.adi) and [POTACAT output limits](../integrations/activity-catalog.md#check-a-contact-from-potacat).
+
+The producer UUID identifies a contact only.
+The engine has no automatic mapping from an external visit to an activation session.
+Use `SetQsoActivation` for an explicit assignment after import.
+Do not combine contacts with different producer UUIDs by callsign and time.
+
 Both engines compute `APP_QSORIPPER_IMPORT_FINGERPRINT` from the normalized source QSO.
 Ignore any supplied fingerprint and omit it from ADIF export.
 The v1 format uses U+001F between fields.
@@ -1837,6 +1850,10 @@ A different operator or profile can have a separate active session.
 A profile change does not close the previous session.
 Return to the original context to use that session again.
 `GetActiveActivation` returns an absent `session` when no session applies.
+Both `GetActiveActivation` and `GetActivation` return `qso_count` when a session exists.
+Count linked contacts outside Trash at the time of the query.
+The count is independent of the session revision.
+Clients must treat an absent count as unknown.
 
 Save a copy of the first site's catalog record at the start.
 Keep its display name, region or association, grid, coordinates, elevation, and source data when available.
@@ -1929,7 +1946,67 @@ An empty session remains available.
 Use the standard ADIF serializer and `include_header` for export.
 Do not upload the result or change sync status.
 
+#### Operator commands
+
+The [activation CLI](../integrations/activity-catalog.md#use-the-cli) supports both programs.
+Use the session ID from the engine for inspection, assignment, resume, and export.
+Use the current revision for stop and resume.
+An explicit stop ID must never stop a different visit.
+Keep the operation ID for retries of an uncertain start.
+Preserve one QSO when the operator enters several parks.
+The desktop and terminal clients can preview a reference with a local catalog lookup.
+This preview does not set the worked grid.
+Do not use a callsign lookup to supply a home grid for a portable contact.
+Keep a grid that the operator entered.
+Show the active program, references, elapsed time, and contact count.
+Use the effective station profile for the map origin.
+Require an explicit stop before the operator changes the active visit.
+Require confirmation before the operator changes a saved contact's session assignment.
+Keep unrelated edits and the station snapshot when the assignment changes.
+Finish the export stream before publishing a new file.
+Do not overwrite an existing file.
+
 ---
+
+### 3.15 PotaSpotService
+
+The [service contract](../../proto/services/pota_spot_service.proto) defines one unary RPC, `MatchPotaSpot`.
+Set `QSORIPPER_POTA_SPOTS_ENABLED=1` on the engine to permit requests.
+Otherwise, return `FAILED_PRECONDITION` without network access.
+Require a callsign, a positive frequency in Hz, and a mode.
+Return `INVALID_ARGUMENT` for missing input.
+
+On request, read the public POTA activator feed with a four-second timeout and a 4 MiB limit.
+Do not send the query or station data to POTA.
+Return `UNAVAILABLE` if the feed fails.
+Do not change the radio, logbook, or visit.
+
+Compare the complete callsign and mode without regard to case.
+Convert the spot frequency from kHz to Hz for an exact comparison.
+Treat a timestamp without an offset as UTC.
+Ignore future spots, invalid spots, and spots that are 15 minutes old or older.
+Ignore a spot if its remaining lifetime is zero or negative.
+Return distinct valid park references in ordinal order, including additional parks.
+An empty list indicates no match.
+Clients must not choose between multiple parks automatically.
+
+### 3.16 SotaSpotService
+
+The [service contract](../../proto/services/sota_spot_service.proto) defines one unary RPC, `MatchSotaSpot`.
+Set `QSORIPPER_SOTA_SPOTS_ENABLED=1` to permit requests.
+Apply the input, privacy, timeout, size, error, and age rules from section 3.15.
+Read the latest 100 spots from SOTAwatch on request.
+Compare the complete activator callsign, including portable suffixes, and the mode without regard to case.
+Convert MHz to Hz for an exact comparison.
+Ignore spots at or before a QRT report for the same activator and summit.
+Return distinct valid summit references in ordinal order.
+Clients must not select a summit automatically if multiple summits match.
+
+For offline checks, set `QSORIPPER_POTA_SPOTS_FILE` or `QSORIPPER_SOTA_SPOTS_FILE` to a local JSON file in the corresponding feed format.
+Each service requires its own enable flag.
+Read the file on each request.
+Return `UNAVAILABLE` if the file cannot be read or parsed.
+Never fall back to the network when a file is specified.
 
 ## 4. Storage Contract
 

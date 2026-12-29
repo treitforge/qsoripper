@@ -13,6 +13,8 @@ namespace QsoRipper.Gui.Inspection;
 
 internal sealed class UxFixtureEngineClient : IEngineClient
 {
+    public Shared.Portable.IActivityClient? Activities { get; init; }
+
     private readonly object _gate = new();
     private readonly List<QsoRecord> _recentQsos;
     private readonly List<QsoRecord> _deletedQsos = [];

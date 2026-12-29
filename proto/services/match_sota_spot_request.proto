@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+message MatchSotaSpotRequest {
+  string callsign = 1;
+  uint64 frequency_hz = 2;
+  string mode = 3;
+}

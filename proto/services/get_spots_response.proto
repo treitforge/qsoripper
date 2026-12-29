@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "services/spot_snapshot.proto";
+
+message GetSpotsResponse {
+  SpotSnapshot snapshot = 1;
+}

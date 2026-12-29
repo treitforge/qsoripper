@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/spot_feed_health.proto";
+
+message GetSpotFeedStatusResponse {
+  repeated qsoripper.domain.SpotFeedHealth feeds = 1;
+}

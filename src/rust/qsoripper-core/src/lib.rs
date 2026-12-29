@@ -27,6 +27,8 @@ pub mod qrz_logbook;
 pub mod rig_control;
 /// Space weather providers, caching, and normalization.
 pub mod space_weather;
+/// Live spot providers, bounded snapshots and source health.
+pub mod spotting;
 /// Storage ports, errors, and query types for engine-owned persistence.
 pub mod storage;
 /// UTC timestamp conversion and display helpers.

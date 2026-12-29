@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "services/get_dx_spots_request.proto";
+import "services/get_dx_spots_response.proto";
+import "services/get_pota_spots_request.proto";
+import "services/get_pota_spots_response.proto";
+import "services/get_sota_spots_request.proto";
+import "services/get_sota_spots_response.proto";
+import "services/get_spots_request.proto";
+import "services/get_spots_response.proto";
+import "services/stream_spots_request.proto";
+import "services/stream_spots_response.proto";
+import "services/get_spot_feed_status_request.proto";
+import "services/get_spot_feed_status_response.proto";
+
+service SpottingService {
+  rpc GetDxSpots(GetDxSpotsRequest) returns (GetDxSpotsResponse);
+  rpc GetPotaSpots(GetPotaSpotsRequest) returns (GetPotaSpotsResponse);
+  rpc GetSotaSpots(GetSotaSpotsRequest) returns (GetSotaSpotsResponse);
+  rpc GetSpots(GetSpotsRequest) returns (GetSpotsResponse);
+  rpc StreamSpots(StreamSpotsRequest) returns (stream StreamSpotsResponse);
+  rpc GetSpotFeedStatus(GetSpotFeedStatusRequest) returns (GetSpotFeedStatusResponse);
+}

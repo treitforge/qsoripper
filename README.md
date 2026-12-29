@@ -65,6 +65,7 @@ Proto files under `proto/` are the **single source of truth** for all shared typ
 | **StationProfileService** | Persisted station profile CRUD, active profile selection, bounded session overrides |
 | **ActivityCatalogService** | Offline park and summit lookup, nearby sites, refresh, and temporary location |
 | **ActivationService** | POTA and SOTA visits, contact assignment, and ADIF export by session |
+| **SpottingService** | [Live POTA, SOTA, and DX spots](docs/integrations/spotting.md), filters, and source status |
 | **LookupService** | Callsign lookups -- unary, streaming, cached, plus optional batch/DXCC surfaces |
 | **LogbookService** | QSO CRUD, QRZ logbook sync, ADIF import/export |
 | **DeveloperControlService** | Developer-only runtime config inspection and mutation |

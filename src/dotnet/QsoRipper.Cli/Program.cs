@@ -57,6 +57,7 @@ try
                 arguments.EngineProfile,
                 arguments.JsonOutput),
             "space-weather" => await SpaceWeatherCommand.RunAsync(channel, arguments.Refresh, arguments.JsonOutput),
+            "spots" => await SpotsCommand.RunAsync(channel, arguments.RemainingArgs, arguments.JsonOutput, cancellationSource.Token),
             "contests" => await ContestCalendarCommand.RunAsync(channel, arguments.RemainingArgs, arguments.Refresh, arguments.JsonOutput),
             "lookup" => await LookupCommand.RunAsync(channel, arguments.Callsign!, arguments.SkipCache, arguments.JsonOutput),
             "stream-lookup" => await StreamLookupCommand.RunAsync(channel, arguments.Callsign!, arguments.SkipCache, cancellationSource.Token),

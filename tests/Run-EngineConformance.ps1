@@ -138,6 +138,11 @@ function Assert-ActivationCommands {
     if ($visit.stationSnapshot.activityLocation.grid -cne 'FN54VH' -or (Invoke-VisitCommand $start).sessionId -cne $id) {
         throw 'The start retry or snapshot did not match the original visit.'
     }
+    $nearby = Invoke-Cli -Arguments @('spots', 'pota', '--call', 'K7HNT/P', '--band', '20m', '--json')
+    Assert-CommandSucceeded -Result $nearby -Description "$EngineProfile spots during a visit"
+    if (($nearby.StdOut | ConvertFrom-Json).spots[0].distanceKm -gt 0.01) {
+        throw 'Spot distance did not use the active visit.'
+    }
     $conflict = Invoke-Cli -Arguments @('--engine', $EngineProfile, 'activation', 'start', 'sota', 'W7O/CC-001')
     if ($conflict.ExitCode -ne 2) { throw 'A second activation must fail without replacing the first.' }
     $logged = Invoke-Cli -Arguments @('--engine', $EngineProfile, 'log', 'W1P2P/P', '20m', 'CW', '--pota-ref', 'US-0015,US-10000',
@@ -267,7 +272,7 @@ function Assert-ProtectedMergeConformance {
     param(
         [string]$ConfigPath,
         [string]$Storage,
-        [ValidateSet('merge', 'once', 'reconciliation', 'activity', 'activation')][string]$TestKind = 'merge',
+        [ValidateSet('merge', 'once', 'reconciliation', 'activity', 'activation', 'spots')][string]$TestKind = 'merge',
         [string]$Phase = '',
         [string]$StatePath = ''
     )
@@ -283,6 +288,7 @@ function Assert-ProtectedMergeConformance {
         'reconciliation' { 'FullyQualifiedName~IsolatedReconciliationConformanceTests' }
         'activity' { 'FullyQualifiedName~IsolatedActivityConformanceTests.OfflineSitesAndStationHistorySurviveEngineSwitch' }
         'activation' { 'FullyQualifiedName~IsolatedActivityConformanceTests.ActivationSessionsSurviveEngineSwitch' }
+        'spots' { 'FullyQualifiedName~IsolatedActivityConformanceTests.LiveSpotsReplaceFailedFeeds' }
         default { 'FullyQualifiedName~IsolatedMergeConformanceTests' }
     }
     foreach ($argument in @('vstest', $guiTestDll, "--TestCaseFilter:$testFilter")) {
@@ -472,6 +478,24 @@ function Normalize-AdifRecord($Record) {
     }
 }
 
+function Write-SpotFixtures {
+    $time = [DateTime]::UtcNow.AddMinutes(-2).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    $pota = @(
+        @{ activator='K7HNT/P'; spotTime=$time; frequency='14062.5'; comments='CQ CW'; spotter='W1TST'; reference='US-0015'; otherReferences='US-10000'; latitude=44.31; longitude=-68.2034 }
+        @{ activator='K7HNT/P'; spotTime=$time; frequency='7060'; mode='SSB'; reference='US-0015' }
+        @{ activator='W1UNK'; spotTime=$time; frequency='14250'; reference='US-0002' }
+    )
+    $sota = @(
+        @{ activatorCallsign='W7SUM/P'; summitCode='W7O/CC-001'; summitName='Mount Hood'; frequency='14.0625'; mode='CW'; timeStamp=$time }
+        @{ activatorCallsign='K7HNT/P'; summitCode='W7O/CC-002'; frequency='14.0625'; mode='CW'; timeStamp=$time }
+    )
+    $dx = @{ ok=$true; spots=@(@{callsign='JA1TST'; source='cluster'; frequency_mhz=21.0225; spotted_utc=$time; comment='CW'}) }
+    foreach ($entry in (@{POTA=$pota; SOTA=$sota; DX_WEB=$dx}).GetEnumerator()) {
+        $file = Join-Path $engineRuntimeDirectory "$($entry.Key).json"
+        ConvertTo-Json -InputObject $entry.Value -Depth 6 -Compress | Set-Content -LiteralPath $file -Encoding utf8NoBOM
+    }
+}
+
 function Start-TestEngine {
     param(
         [string]$EngineProfile,
@@ -491,8 +515,10 @@ function Start-TestEngine {
     }
 
     $sourceDirectory = if ($OfflineCatalog) { Join-Path $runDirectory 'offline' } else { Join-Path $PSScriptRoot 'fixtures' }
+    Write-SpotFixtures
     $parameters = @{
         Engine = $EngineProfile
+        IsolatedSpotDirectory = $engineRuntimeDirectory
         PotaCatalogFile = Join-Path $sourceDirectory 'activity_pota.csv'
         SotaCatalogFile = Join-Path $sourceDirectory 'activity_sota.csv'
         ConfigPath = $ConfigPath
@@ -796,6 +822,14 @@ function Invoke-ConformanceScenario {
     Write-Step "Checking offline activity locations against $EngineProfile ($Storage)"
     Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'activity'
     Assert-WorkedActivityLocation -EngineProfile $EngineProfile
+    Write-Step "Checking spot filters, streaming and recovery against $EngineProfile ($Storage)"
+    Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'spots'
+    $spots = Invoke-Cli -Arguments @('spots', 'pota', '--call', 'K7*', '--band', '20m', '--json')
+    Assert-CommandSucceeded -Result $spots -Description "$EngineProfile spots pota"
+    $parkRows = ($spots.StdOut | ConvertFrom-Json).spots
+    if ($parkRows.Count -ne 1 -or $parkRows[0].frequencyHz -ne 14062500 -or $parkRows[0].references.Count -ne 2) {
+        throw 'The CLI did not retain the exact frequency and both worked parks.'
+    }
     Write-Step "Checking activation sessions against $EngineProfile ($Storage)"
     Assert-ProtectedMergeConformance -ConfigPath $ConfigPath -Storage $Storage -TestKind 'activation'
     Write-Step "Checking CLI activation logging and export against $EngineProfile ($Storage)"

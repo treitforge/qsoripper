@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/band.proto";
+import "domain/spot_source.proto";
+
+message SpotFilter {
+  repeated qsoripper.domain.SpotSource sources = 1;
+  qsoripper.domain.Band band = 2;
+  string mode = 3;
+  // Case insensitive. Use * for any sequence and ? for a single character.
+  string callsign_pattern = 4;
+  // Zero selects the one-hour retention window.
+  uint32 max_age_seconds = 5;
+  // Zero selects the default page size.
+  uint32 limit = 6;
+}

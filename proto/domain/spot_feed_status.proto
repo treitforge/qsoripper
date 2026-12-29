@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+package qsoripper.domain;
+
+option csharp_namespace = "QsoRipper.Domain";
+
+enum SpotFeedStatus {
+  SPOT_FEED_STATUS_UNSPECIFIED = 0;
+  SPOT_FEED_STATUS_DISABLED = 1;
+  SPOT_FEED_STATUS_CONNECTING = 2;
+  SPOT_FEED_STATUS_CONNECTED = 3;
+  SPOT_FEED_STATUS_DISCONNECTED = 4;
+  SPOT_FEED_STATUS_ERROR = 5;
+}

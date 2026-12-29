@@ -21,7 +21,8 @@ param(
     [string]$RuntimeDirectory = (Join-Path $PSScriptRoot 'artifacts' 'run'),
     [switch]$Isolated,
     [string]$PotaCatalogFile,
-    [string]$SotaCatalogFile
+    [string]$SotaCatalogFile,
+    [string]$IsolatedSpotDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -793,7 +794,7 @@ $filePath = Resolve-TemplateValue -Template $profile.LaunchFilePath -Tokens $tok
 $argumentList = Resolve-TemplateList -Templates $profile.LaunchArguments -Tokens $tokens
 $environmentOverrides = @{}
 if ($Isolated) {
-    foreach ($variable in @(Get-ChildItem Env: | Where-Object { $_.Name -match '^(QSORIPPER_|QRZ_|LOTW_|TQSL_)' })) {
+    foreach ($variable in @(Get-ChildItem Env: | Where-Object { $_.Name -match '^(QSORIPPER_|SPOTTING_|QRZ_|LOTW_|TQSL_)' })) {
         $environmentOverrides[$variable.Name] = $null
     }
 }
@@ -806,6 +807,14 @@ foreach ($entry in $profile.EnvironmentTemplates.GetEnumerator()) {
 if ($Isolated) {
     # Keep isolated engines separate from the user's platform credential store.
     $environmentOverrides['QSORIPPER_DISABLE_SYSTEM_SECRET_STORE'] = '1'
+    if ($IsolatedSpotDirectory) {
+        foreach ($source in 'POTA', 'SOTA', 'DX_WEB') {
+            $file = [IO.Path]::GetFullPath((Join-Path $IsolatedSpotDirectory "$source.json"))
+            $environmentOverrides["QSORIPPER_SPOTTING_${source}_ENABLED"] = '1'
+            $environmentOverrides["QSORIPPER_SPOTTING_${source}_FILE"] = $file
+            $environmentOverrides["QSORIPPER_SPOTTING_${source}_POLL_INTERVAL_SECONDS"] = '1'
+        }
+    }
 }
 if (-not [string]::IsNullOrWhiteSpace($PotaCatalogFile)) {
     $environmentOverrides['QSORIPPER_POTA_CATALOG_FILE'] = [IO.Path]::GetFullPath($PotaCatalogFile)

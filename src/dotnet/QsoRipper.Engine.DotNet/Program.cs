@@ -16,6 +16,9 @@ var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.ConfigureKestrel(kestrel => ConfigureListenEndpoint(kestrel, options.ListenAddress));
 builder.Services.AddGrpc();
 builder.Services.AddSingleton(_ => new ActivityCatalog(options.ConfigPath));
+builder.Services.AddSingleton<SpotMonitor>();
+builder.Services.AddHostedService(provider =>
+    new SpotProviders(provider.GetRequiredService<SpotMonitor>(), Environment.GetEnvironmentVariable));
 builder.Services.AddSingleton(_ =>
     new ManagedCwController(ManagedCwKeyerConfig.FromSources(
         persistedSetup.Config.CwKeying,
@@ -61,6 +64,7 @@ app.MapGrpcService<ManagedSpaceWeatherGrpcService>();
 app.MapGrpcService<ManagedGreatCircleGrpcService>();
 app.MapGrpcService<ManagedActivityCatalogGrpcService>();
 app.MapGrpcService<ManagedPotaSpotService>();
+app.MapGrpcService<ManagedSpottingService>();
 app.MapGrpcService<ManagedSotaSpotService>();
 app.MapGrpcService<ManagedActivationGrpcService>();
 app.MapGrpcService<ManagedCwGrpcService>();

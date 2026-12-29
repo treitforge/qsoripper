@@ -8,6 +8,7 @@
 mod cache;
 mod provider;
 mod search;
+pub(crate) use search::station_origin;
 mod sessions;
 #[cfg(test)]
 mod tests;

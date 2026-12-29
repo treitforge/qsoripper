@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package qsoripper.domain;
+
+option csharp_namespace = "QsoRipper.Domain";
+
+enum SpotSource {
+  SPOT_SOURCE_UNSPECIFIED = 0;
+  SPOT_SOURCE_DX_CLUSTER = 1;
+  SPOT_SOURCE_DX_WEB = 2;
+  SPOT_SOURCE_POTA = 3;
+  SPOT_SOURCE_SOTA = 4;
+}

@@ -2008,6 +2008,59 @@ Read the file on each request.
 Return `UNAVAILABLE` if the file cannot be read or parsed.
 Never fall back to the network when a file is specified.
 
+### 3.17 SpottingService
+
+The [service contract](../../proto/services/spotting_service.proto) applies to both engines.
+See [spot settings](../integrations/spotting.md) for the sources, defaults, and operator controls.
+The engine owns one monitor per process.
+It starts each enabled provider independently.
+All sources are disabled by default.
+No logbook operation waits for an external feed.
+
+`GetSpots` returns a snapshot.
+`GetDxSpots`, `GetPotaSpots`, and `GetSotaSpots` restrict the same query to the specified sources.
+`GetSpotFeedStatus` returns the state and last success time of each source.
+A failure must not disclose an endpoint, a file path, or the provider response.
+`StreamSpots` sends a full snapshot immediately, after changes, and at least every 15 seconds for a responsive reader.
+Slow readers can skip intermediate snapshots.
+Replace the previous snapshot after each message.
+Close the subscription when the caller cancels it.
+
+Combine all filter fields with AND.
+Combine selected sources with OR.
+Compare the band and mode exactly.
+Ignore case in the mode and callsign.
+Match the complete callsign, including portable suffixes.
+The pattern supports `*` for zero or more characters and `?` for one character.
+Accept at most 32 ASCII pattern characters, 16 mode characters, and four source values.
+Zero selects a maximum age of 3,600 seconds and a limit of 200 rows.
+Return `INVALID_ARGUMENT` for invalid filters, conflicting sources, limits above 1,000, or ages above 3,600 seconds.
+
+Keep the newest 512 observations per source in memory.
+Replace an HTTP batch on success, including an empty batch.
+Retain the last good batch on failure.
+Mark reports stale when their source loses its connection or their age reaches 900 seconds.
+Exclude future reports and reports at or beyond the specified maximum age.
+Sort by descending UTC time, then source, callsign, frequency, and ordered references.
+Apply filters before duplicate removal.
+For the same callsign, exact Hz and ordered references, omit observations less than 120 whole seconds older than the last retained observation.
+This rule combines duplicate DX reports from TCP and HTTP.
+It preserves separate bands, parks, and summits.
+Two reports do not establish that the station made a contact.
+
+Use the time and frequency units in sections 3.15 and 3.16.
+Honor invalid and expired park records and summit QRT reports.
+Keep the primary park first, then the other distinct parks in source order.
+Retain the site name, grid, position, spotter, and comment when supplied.
+Limit display text to 128, 32, and 256 characters for names, spotters, and comments respectively.
+Remove control characters.
+If the mode is missing, use one unambiguous token from the bounded vocabulary in the [operator guide](../integrations/spotting.md).
+Set `mode_inferred` for this case.
+Otherwise, leave the missing mode empty.
+Use the effective station position, including the active visit, and the target position for distance and initial bearing.
+Use a valid grid center when coordinates are unavailable.
+Omit results if the positions are unknown.
+
 ## 4. Storage Contract
 
 ### 4.1 Backend Selection
@@ -2991,6 +3044,7 @@ Both engines currently report the following capabilities:
 | `station-profiles` | Station profile management |
 | `activity-catalog` | Offline POTA and SOTA catalogs and local site selection |
 | `activation-sessions` | Activation lifecycle, contact membership, and ADIF export |
+| `spotting` | Spot snapshots, live feeds, and source status |
 | `runtime-config` | Runtime configuration updates |
 | `rig-control` | rigctld integration |
 | `space-weather` | NOAA space weather data |

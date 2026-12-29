@@ -344,6 +344,7 @@ internal sealed partial class ManagedEngineState
                 "station-profiles",
                 "activity-catalog",
                 "activation-sessions",
+                "spotting",
                 "runtime-config",
                 "rig-control",
                 "contest-calendar",

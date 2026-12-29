@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package qsoripper.domain;
+
+option csharp_namespace = "QsoRipper.Domain";
+
+import "domain/spot_source.proto";
+import "domain/spot_feed_status.proto";
+import "google/protobuf/timestamp.proto";
+
+message SpotFeedHealth {
+  SpotSource source = 1;
+  SpotFeedStatus status = 2;
+  google.protobuf.Timestamp last_success = 3;
+  string detail = 4;
+}

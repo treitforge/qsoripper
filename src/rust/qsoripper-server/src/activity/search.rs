@@ -117,7 +117,7 @@ impl Index {
     }
 }
 
-pub(super) fn station_origin(station: &StationProfile) -> Option<GeoPoint> {
+pub(crate) fn station_origin(station: &StationProfile) -> Option<GeoPoint> {
     if let (Some(latitude), Some(longitude)) = (station.latitude, station.longitude) {
         return Some(GeoPoint {
             latitude,

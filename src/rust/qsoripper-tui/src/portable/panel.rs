@@ -1,9 +1,32 @@
 use qsoripper_core::proto::qsoripper::{
-    domain::{ActivationSession, ActivityLocation, ActivityProgram},
+    domain::{ActivationSession, ActivityCatalogStatus, ActivityLocation, ActivityProgram},
     services::SetQsoActivationRequest,
 };
 
 use super::rpc::{Job, Remote, Reply, PAGE};
+
+pub(super) fn catalog_text(status: &ActivityCatalogStatus) -> String {
+    if status.refreshing {
+        return "Updating catalog. Exact references work offline.".into();
+    }
+    if status.location_count == 0 {
+        return if status.last_error.is_some() {
+            "Update failed. Enter a reference offline.".into()
+        } else {
+            "No local sites. Exact references work offline.".into()
+        };
+    }
+    format!(
+        "{} sites  {}{}",
+        status.location_count,
+        if status.stale { "Stale" } else { "Cached" },
+        if status.last_error.is_some() {
+            "  Last update failed"
+        } else {
+            ""
+        }
+    )
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Focus {
@@ -137,17 +160,7 @@ impl Panel {
             }
             Reply::Catalog(result) if self.catalog_id == id => {
                 self.status = match result {
-                    Ok(s) if s.location_count != 0 => format!(
-                        "{} sites  {}{}",
-                        s.location_count,
-                        if s.stale { "Stale" } else { "Cached" },
-                        if s.last_error.is_some() {
-                            "  Last update failed"
-                        } else {
-                            ""
-                        }
-                    ),
-                    Ok(_) => "No local sites. Exact references work offline.".into(),
+                    Ok(status) => catalog_text(&status),
                     Err(_) => "Catalog unavailable. Exact references still work.".into(),
                 };
                 if self.refreshing && !self.query.is_empty() && self.focus == Focus::Matches {

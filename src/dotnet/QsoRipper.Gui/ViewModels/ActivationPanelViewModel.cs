@@ -143,6 +143,19 @@ internal sealed partial class ActivationPanelViewModel(IActivityClient client, Q
     [RelayCommand]
     private Task RefreshCatalogAsync() => LoadCatalogAsync(true);
 
+    internal static string CatalogText(ActivityCatalogStatus status)
+    {
+        if (status.Refreshing)
+        { return "Updating catalog. Exact references work offline."; }
+        if (status.LocationCount == 0)
+        {
+            return status.HasLastError ? "Update failed. Enter a reference offline."
+                : "No local data. Enter a reference offline.";
+        }
+        return $"{status.LocationCount:N0} sites   {(status.Stale ? "Stale" : "Cached")}" +
+            (status.HasLastError ? "   Last update failed" : "");
+    }
+
     private async Task LoadCatalogAsync(bool refresh)
     {
         var version = ++_catalogVersion;
@@ -153,9 +166,7 @@ internal sealed partial class ActivationPanelViewModel(IActivityClient client, Q
             var status = await client.CatalogAsync(Program, refresh, Token);
             if (_catalogVersion != version)
             { return; }
-            Catalog = status.LocationCount == 0 ? "No local data. Enter a reference offline."
-                : $"{status.LocationCount:N0} sites   {(status.Stale ? "Stale" : "Cached")}" +
-                    (status.HasLastError ? "   Last refresh failed" : "");
+            Catalog = CatalogText(status);
             if (refresh)
             { ReferenceHint.UpdateVisit(References, client, Program); }
             if (refresh && !Busy && !string.IsNullOrWhiteSpace(Query))

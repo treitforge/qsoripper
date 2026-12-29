@@ -198,6 +198,9 @@ qsoripper activation search sota "Marys Peak"
 ```
 
 Only a refresh can contact a catalog provider.
+If the refresh fails, the CLI returns exit code 1 and keeps the last good catalog.
+Use `catalog status` to check the available sites and the result of the last refresh.
+If the catalog is updating, check the status again after the update.
 Exact references also work without a catalog.
 The first park supplies the station location.
 If the site has no coordinates or grid, the engine leaves the location unknown.

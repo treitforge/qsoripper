@@ -119,6 +119,21 @@ public sealed class ActivationCommandTests
     }
 
     [Fact]
+    public async Task CatalogRefreshReportsFailureEvenWhenTheCacheIsUsable()
+    {
+        var transport = new VisitCalls();
+        var client = new ActivityClient(transport);
+        transport.Catalog.LastError = "Source unavailable.";
+        foreach (bool json in new[] { false, true })
+        {
+            Assert.Equal(1, await ActivationCommand.RunAsync(client, ["catalog", "refresh", "pota"], json, CancellationToken.None));
+            Assert.Equal(0, await ActivationCommand.RunAsync(client, ["catalog", "status", "pota"], json, CancellationToken.None));
+        }
+        transport.Catalog.LocationCount = 0;
+        Assert.Equal(1, await ActivationCommand.RunAsync(client, ["catalog", "refresh", "pota"], false, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task OperatorCommandsUseExactSessionRevisionAndExpectedLink()
     {
         var transport = new VisitCalls();
@@ -174,11 +189,11 @@ public sealed class ActivationCommandTests
         };
 
         internal SetQsoActivationRequest? Link { get; private set; }
+        internal ActivityCatalogStatus Catalog { get; } = new() { Program = ActivityProgram.Pota, LocationCount = 2 };
 
         public override AsyncUnaryCall<TResponse> AsyncUnaryCall<TRequest, TResponse>(Method<TRequest, TResponse> method,
             string? host, CallOptions options, TRequest request)
         {
-            var catalog = new ActivityCatalogStatus { Program = ActivityProgram.Pota, LocationCount = 2 };
             if (request is SetQsoActivationRequest assign)
             { Link = assign; }
             object result = request switch
@@ -192,8 +207,8 @@ public sealed class ActivationCommandTests
                 ResumeActivationRequest { SessionId: Visit, ExpectedRevision: 4 } => new ResumeActivationResponse { Session = _session },
                 SetQsoActivationRequest link => new SetQsoActivationResponse { Qso = new() { LocalId = link.LocalId, ActivationSessionId = link.SessionId } },
                 SearchActivitiesRequest => new SearchActivitiesResponse { Locations = { _session.StationSnapshot.ActivityLocation } },
-                GetActivityCatalogStatusRequest => new GetActivityCatalogStatusResponse { Status = catalog },
-                RefreshActivityCatalogRequest => new RefreshActivityCatalogResponse { Status = catalog },
+                GetActivityCatalogStatusRequest => new GetActivityCatalogStatusResponse { Status = Catalog },
+                RefreshActivityCatalogRequest => new RefreshActivityCatalogResponse { Status = Catalog },
                 _ => throw new InvalidOperationException(method.Name),
             };
             if (request is SetQsoActivationRequest { HasSessionId: false })

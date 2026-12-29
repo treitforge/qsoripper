@@ -85,16 +85,19 @@ internal static class ActivationCommand
                     { Console.WriteLine($"Exported activation {id} to {file}."); }
                     break;
                 case ["catalog", "status" or "refresh", var program]:
-                    var status = await client.CatalogAsync(ProgramOf(program), args[1] == "refresh", ct);
+                    bool refresh = args[1] == "refresh";
+                    var status = await client.CatalogAsync(ProgramOf(program), refresh, ct);
+                    bool failed = status.HasLastError && !status.Refreshing;
                     if (json)
                     { JsonOutput.Print(status); }
                     else
                     {
-                        Console.WriteLine($"{Name(status.Program)}  {status.LocationCount} sites  {(status.Stale ? "stale" : "current")}  {Time(status.LastSuccess)}");
-                        if (status.HasLastError)
+                        var state = status.Refreshing ? "updating" : status.LocationCount == 0 ? "empty" : status.Stale ? "stale" : "current";
+                        Console.WriteLine($"{Name(status.Program)}  {status.LocationCount} sites  {state}  {Time(status.LastSuccess)}");
+                        if (failed)
                         { Console.Error.WriteLine("The last refresh failed. Local references still work."); }
                     }
-                    break;
+                    return refresh && failed ? 1 : 0;
                 case ["search", var program, .. var terms] when terms.Length > 0:
                     var result = await client.SearchAsync(ProgramOf(program), string.Join(' ', terms), ct);
                     if (json)

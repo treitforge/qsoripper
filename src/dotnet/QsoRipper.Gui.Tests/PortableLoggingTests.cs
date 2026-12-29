@@ -18,6 +18,22 @@ public sealed class PortableLoggingTests
     private static UxFixtureEngineClient Fixture() => new(new()) { Activities = new UxActivityClient() };
 
     [Fact]
+    public void FailedCatalogUpdatesStayVisibleWithOrWithoutCachedSites()
+    {
+        var status = new ActivityCatalogStatus { LastError = "Source unavailable." };
+        Assert.Contains("failed", ActivationPanelViewModel.CatalogText(status), StringComparison.Ordinal);
+        Assert.Contains("offline", ActivationPanelViewModel.CatalogText(status), StringComparison.Ordinal);
+        status.LocationCount = 45;
+        status.Stale = true;
+        var text = ActivationPanelViewModel.CatalogText(status);
+        Assert.Contains("45", text, StringComparison.Ordinal);
+        Assert.Contains("Stale", text, StringComparison.Ordinal);
+        Assert.Contains("failed", text, StringComparison.Ordinal);
+        status.Refreshing = true;
+        Assert.Contains("Updating", ActivationPanelViewModel.CatalogText(status), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task OverlappingVisitChecksKeepTheLatestLocationOnTheOpenCard()
     {
         static GetActiveStationContextResponse Station(string grid) => new()

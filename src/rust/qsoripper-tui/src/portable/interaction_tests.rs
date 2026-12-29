@@ -13,7 +13,10 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use qsoripper_core::proto::qsoripper::{
-    domain::{ActivationSession, ActivationStatus, ActivityLocation, ActivityProgram, QsoRecord},
+    domain::{
+        ActivationSession, ActivationStatus, ActivityCatalogStatus, ActivityLocation,
+        ActivityProgram, QsoRecord,
+    },
     services::GetActiveActivationResponse,
 };
 use tokio::sync::mpsc::{self, UnboundedSender};
@@ -155,6 +158,25 @@ fn lookup_never_fills_a_portable_home_grid_or_clears_an_operator_grid() {
     super::protect_worked_grid(&mut app);
     assert_eq!(app.form.worked_grid, "CN87");
     assert!(!app.lookup_owned_fields.contains(&Field::WorkedGrid));
+}
+
+#[test]
+fn failed_catalog_updates_stay_visible_with_or_without_cached_sites() {
+    let mut status = ActivityCatalogStatus {
+        last_error: Some("Source unavailable.".into()),
+        ..Default::default()
+    };
+    let empty = super::panel::catalog_text(&status);
+    assert!(empty.contains("failed"));
+    assert!(empty.contains("offline"));
+    status.location_count = 45;
+    status.stale = true;
+    let cached = super::panel::catalog_text(&status);
+    assert!(cached.contains("45 sites"));
+    assert!(cached.contains("Stale"));
+    assert!(cached.contains("failed"));
+    status.refreshing = true;
+    assert!(super::panel::catalog_text(&status).contains("Updating"));
 }
 
 #[tokio::test]

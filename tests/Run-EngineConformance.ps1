@@ -890,6 +890,11 @@ function Assert-SharedSetupRoundTrip {
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'reconciliation' -Phase 'replay' -StatePath $operationState
     Write-Step "Checking offline catalogs and portable contacts with $SecondEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activity' -Phase 'replay' -StatePath $operationState
+    $update = Invoke-Cli -Arguments @('--engine', $SecondEngineProfile, 'activation', 'catalog', 'refresh', 'pota', '--json')
+    $cache = $update.StdOut | ConvertFrom-Json
+    if ($update.ExitCode -ne 1 -or -not $cache.lastError -or $cache.locationCount -ne 5) {
+        throw 'A failed catalog refresh must report the error and keep the last usable park list.'
+    }
 
     Write-Step "Starting a durable activation with $SecondEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activation' -Phase 'seed' -StatePath $operationState

@@ -814,6 +814,10 @@ if ($Isolated) {
             $environmentOverrides["QSORIPPER_SPOTTING_${source}_FILE"] = $file
             $environmentOverrides["QSORIPPER_SPOTTING_${source}_POLL_INTERVAL_SECONDS"] = '1'
         }
+        foreach ($source in 'POTA', 'SOTA') {
+            $environmentOverrides["QSORIPPER_${source}_SPOTS_ENABLED"] = '1'
+            $environmentOverrides["QSORIPPER_${source}_SPOTS_FILE"] = [IO.Path]::GetFullPath((Join-Path $IsolatedSpotDirectory "$source-check.json"))
+        }
     }
 }
 if (-not [string]::IsNullOrWhiteSpace($PotaCatalogFile)) {

@@ -274,7 +274,7 @@ function Assert-ProtectedMergeConformance {
     param(
         [string]$ConfigPath,
         [string]$Storage,
-        [ValidateSet('merge', 'once', 'reconciliation', 'activity', 'activation', 'spots')][string]$TestKind = 'merge',
+        [ValidateSet('merge', 'once', 'reconciliation', 'activity', 'activation', 'spots', 'hunter')][string]$TestKind = 'merge',
         [string]$Phase = '',
         [string]$StatePath = ''
     )
@@ -291,6 +291,7 @@ function Assert-ProtectedMergeConformance {
         'activity' { 'FullyQualifiedName~IsolatedActivityConformanceTests.OfflineSitesAndStationHistorySurviveEngineSwitch' }
         'activation' { 'FullyQualifiedName~IsolatedActivityConformanceTests.ActivationSessionsSurviveEngineSwitch' }
         'spots' { 'FullyQualifiedName~IsolatedActivityConformanceTests.LiveSpotsReplaceFailedFeeds' }
+        'hunter' { 'FullyQualifiedName~IsolatedActivityConformanceTests.HunterAndChaserUseLocalFeedsWithoutAnActivation' }
         default { 'FullyQualifiedName~IsolatedMergeConformanceTests' }
     }
     foreach ($argument in @('vstest', $guiTestDll, "--TestCaseFilter:$testFilter")) {
@@ -303,6 +304,9 @@ function Assert-ProtectedMergeConformance {
     $startInfo.Environment['QSORIPPER_MERGE_TEST_ROOT'] = $runDirectory
     $startInfo.Environment['QSORIPPER_MERGE_TEST_CONFIG'] = $ConfigPath
     $startInfo.Environment['QSORIPPER_MERGE_TEST_STORAGE'] = $Storage
+    if ($TestKind -eq 'hunter') {
+        $startInfo.Environment['QSORIPPER_TEST_OFFLINE_SPOTS'] = '1'
+    }
     if (-not [string]::IsNullOrEmpty($Phase)) {
         $startInfo.Environment['QSORIPPER_ONCE_TEST_PHASE'] = $Phase
         $startInfo.Environment['QSORIPPER_ONCE_TEST_STATE'] = $StatePath
@@ -481,6 +485,7 @@ function Normalize-AdifRecord($Record) {
 }
 
 function Write-SpotFixtures {
+    param([switch]$OfflineChecks)
     $time = [DateTime]::UtcNow.AddMinutes(-2).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
     $pota = @(
         @{ activator='K7HNT/P'; spotTime=$time; frequency='14062.5'; comments='CQ CW'; spotter='W1TST'; reference='US-0015'; otherReferences='US-10000'; latitude=44.31; longitude=-68.2034 }
@@ -495,6 +500,16 @@ function Write-SpotFixtures {
     foreach ($entry in (@{POTA=$pota; SOTA=$sota; DX_WEB=$dx}).GetEnumerator()) {
         $file = Join-Path $engineRuntimeDirectory "$($entry.Key).json"
         ConvertTo-Json -InputObject $entry.Value -Depth 6 -Compress | Set-Content -LiteralPath $file -Encoding utf8NoBOM
+    }
+    # The on-demand checks have a separate source. A failure must leave the live feeds and saved contacts intact.
+    $checks = @{
+        POTA = @{ activator='IW9FFI'; spotTime=$time; frequency='14250.0'; mode='SSB'; reference='IT-1128' }
+        SOTA = @{ activatorCallsign='K1TST/P'; timeStamp=$time; frequency='14.250'; mode='SSB'; summitCode='W7O/CC-002' }
+    }
+    foreach ($entry in $checks.GetEnumerator()) {
+        $file = Join-Path $engineRuntimeDirectory "$($entry.Key)-check.json"
+        $json = if ($OfflineChecks) { '{' } else { ConvertTo-Json -InputObject @($entry.Value) -Compress }
+        Set-Content -LiteralPath $file -Value $json -Encoding utf8NoBOM
     }
 }
 
@@ -517,7 +532,7 @@ function Start-TestEngine {
     }
 
     $sourceDirectory = if ($OfflineCatalog) { Join-Path $runDirectory 'offline' } else { Join-Path $PSScriptRoot 'fixtures' }
-    Write-SpotFixtures
+    Write-SpotFixtures -OfflineChecks:$OfflineCatalog
     $parameters = @{
         Engine = $EngineProfile
         IsolatedSpotDirectory = $engineRuntimeDirectory
@@ -885,6 +900,8 @@ function Assert-SharedSetupRoundTrip {
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'reconciliation' -Phase 'seed' -StatePath $operationState
     Write-Step "Saving activity catalogs and portable contacts with $FirstEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activity' -Phase 'seed' -StatePath $operationState
+    Write-Step "Checking on-demand POTA and SOTA logging with $FirstEngineProfile"
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'hunter' -Phase 'seed' -StatePath $operationState
     Stop-TestEngine
 
     Write-Step "Verifying shared setup on $SecondEngineProfile"
@@ -926,6 +943,8 @@ function Assert-SharedSetupRoundTrip {
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'reconciliation' -Phase 'replay' -StatePath $operationState
     Write-Step "Checking offline catalogs and portable contacts with $SecondEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activity' -Phase 'replay' -StatePath $operationState
+    Write-Step "Checking offline POTA and SOTA corrections with $SecondEngineProfile"
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'hunter' -Phase 'replay' -StatePath $operationState
     $update = Invoke-Cli -Arguments @('--engine', $SecondEngineProfile, 'activation', 'catalog', 'refresh', 'pota', '--json')
     $cache = $update.StdOut | ConvertFrom-Json
     if ($update.ExitCode -ne 1 -or -not $cache.lastError -or $cache.locationCount -ne 5) {

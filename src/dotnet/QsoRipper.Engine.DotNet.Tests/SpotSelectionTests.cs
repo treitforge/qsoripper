@@ -27,6 +27,18 @@ public sealed class SpotSelectionTests
         References = { "US-0001", "US-0002" },
     };
 
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("off", false)]
+    [InlineData("0", false)]
+    [InlineData("false", false)]
+    [InlineData("2", false)]
+    [InlineData("1", true)]
+    [InlineData("TrUe", true)]
+    public void RigControlRequiresExplicitPermission(string? value, bool expected) =>
+        Assert.Equal(expected, ManagedEngineHostOptions.IsExplicitlyEnabled(value));
+
     [Fact]
     public void OnlyCurrentMatchingReportsAndVisitsQualify()
     {

@@ -139,15 +139,7 @@ static RigControlMonitor? CreateRigControlMonitor()
 {
     var enabled = Environment.GetEnvironmentVariable("QSORIPPER_RIGCTLD_ENABLED")?.Trim();
 
-    // Disabled explicitly: "false" or "0".
-    if (string.Equals(enabled, "false", StringComparison.OrdinalIgnoreCase) || enabled == "0")
-    {
-        return null;
-    }
-
-    // Not set at all: disabled by default in the .NET engine (mirrors Rust: enabled by default
-    // only when the env var is absent, but .NET engine defaults to disabled for safety).
-    if (string.IsNullOrWhiteSpace(enabled))
+    if (!ManagedEngineHostOptions.IsExplicitlyEnabled(enabled))
     {
         return null;
     }
@@ -219,6 +211,9 @@ internal sealed record ManagedEngineHostOptions(string ListenAddress, string Con
     public const string DefaultListenAddress = "127.0.0.1:50052";
     public const string ConfigPathEnvironmentVariable = "QSORIPPER_CONFIG_PATH";
     public const string ListenAddressEnvironmentVariable = "QSORIPPER_SERVER_ADDR";
+
+    internal static bool IsExplicitlyEnabled(string? value) =>
+        value == "1" || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
 
     public static ManagedEngineHostOptions Parse(string[] args)
     {

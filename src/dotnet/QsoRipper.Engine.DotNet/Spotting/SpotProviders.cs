@@ -9,8 +9,7 @@ namespace QsoRipper.Engine.DotNet;
 internal sealed class SpotProviders(SpotMonitor monitor, Func<string, string?> read) : BackgroundService
 {
     private string? Setting(string key) => read($"QSORIPPER_SPOTTING_{key}") ?? read($"SPOTTING_{key}");
-    private bool Enabled(string name) => Setting($"{name}_ENABLED") is { } value &&
-        (value == "1" || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase));
+    private bool Enabled(string name) => ManagedEngineHostOptions.IsExplicitlyEnabled(Setting($"{name}_ENABLED"));
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
         Task.WhenAll(

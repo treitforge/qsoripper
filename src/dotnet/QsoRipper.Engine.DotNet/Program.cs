@@ -16,7 +16,10 @@ var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.ConfigureKestrel(kestrel => ConfigureListenEndpoint(kestrel, options.ListenAddress));
 builder.Services.AddGrpc();
 builder.Services.AddSingleton(_ => new ActivityCatalog(options.ConfigPath));
-builder.Services.AddSingleton<SpotMonitor>();
+builder.Services.AddSingleton(new SpotMonitor
+{
+    TuningEnabled = Environment.GetEnvironmentVariable("QSORIPPER_SPOTTING_TUNE_ENABLED") == "1",
+});
 builder.Services.AddHostedService(provider =>
     new SpotProviders(provider.GetRequiredService<SpotMonitor>(), Environment.GetEnvironmentVariable));
 builder.Services.AddSingleton(_ =>

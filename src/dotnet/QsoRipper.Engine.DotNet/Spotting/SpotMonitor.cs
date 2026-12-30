@@ -1,14 +1,19 @@
 using System.IO.Enumeration;
-using Timestamp = Google.Protobuf.WellKnownTypes.Timestamp;
 using Grpc.Core;
 using QsoRipper.Domain;
 using QsoRipper.Services;
+using Timestamp = Google.Protobuf.WellKnownTypes.Timestamp;
 
 namespace QsoRipper.Engine.DotNet;
 
 internal sealed class SpotMonitor
 {
     private readonly Lock _gate = new();
+    private int _tuning;
+
+    internal bool TuningEnabled { get; init; }
+    internal bool TryBeginTune() => Interlocked.Exchange(ref _tuning, 1) == 0;
+    internal void EndTune() => Interlocked.Exchange(ref _tuning, 0);
     private readonly Dictionary<SpotSource, SpotFeedHealth> _feeds = Enum.GetValues<SpotSource>()
         .Where(s => s != SpotSource.Unspecified)
         .ToDictionary(s => s, s => new SpotFeedHealth { Source = s, Status = SpotFeedStatus.Disabled });

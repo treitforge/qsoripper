@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/spot.proto";
+
+message GetSpotContextRequest {
+  qsoripper.domain.Spot spot = 1;
+}

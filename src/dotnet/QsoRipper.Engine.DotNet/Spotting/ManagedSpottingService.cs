@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using Grpc.Core;
 using QsoRipper.Domain;
+using QsoRipper.Engine.RigControl;
 using QsoRipper.Services;
 
 namespace QsoRipper.Engine.DotNet;
@@ -8,6 +9,50 @@ namespace QsoRipper.Engine.DotNet;
 [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Activated by ASP.NET Core gRPC.")]
 internal sealed class ManagedSpottingService(SpotMonitor monitor, ManagedEngineState state) : SpottingService.SpottingServiceBase
 {
+    public override Task<GetSpotContextResponse> GetSpotContext(GetSpotContextRequest request, ServerCallContext context)
+    {
+        var selected = SpotSelection.Validate(request.Spot);
+        var (history, session, configured) = state.SpotHistory(selected.Callsign);
+        return Task.FromResult(SpotSelection.Context(monitor, selected, history, session,
+            monitor.TuningEnabled && configured, DateTimeOffset.UtcNow));
+    }
+
+    public override async Task<TuneSpotResponse> TuneSpot(TuneSpotRequest request, ServerCallContext context)
+    {
+        var selected = SpotSelection.Validate(request.Spot);
+        if (!monitor.TuningEnabled)
+        {
+            throw new RpcException(new Status(StatusCode.FailedPrecondition, "Spot tuning disabled."));
+        }
+        if (!monitor.TryBeginTune())
+        {
+            throw new RpcException(new Status(StatusCode.Aborted, "Another tune is in progress."));
+        }
+        try
+        {
+            var rig = state.TuneMonitor() ?? throw new RpcException(new Status(StatusCode.FailedPrecondition, "Rig control is disabled."));
+            var target = SpotSelection.Context(monitor, selected, [], null, true, DateTimeOffset.UtcNow);
+            if (!target.Current || selected.Band == Band.Unspecified)
+            {
+                throw new RpcException(new Status(StatusCode.FailedPrecondition, "The spot expired, changed, or is outside a supported band."));
+            }
+            await rig.TuneAsync(selected.FrequencyHz, target.RadioMode, context.CancellationToken);
+            return new TuneSpotResponse { FrequencyHz = selected.FrequencyHz, RadioMode = target.RadioMode };
+        }
+        catch (RigControlException error) when (error.Kind == RigControlErrorKind.Disabled)
+        {
+            throw new RpcException(new Status(StatusCode.FailedPrecondition, "Rig control is disabled."));
+        }
+        catch (RigControlException)
+        {
+            throw new RpcException(new Status(StatusCode.Unavailable, "Tune failed. Check transmit, split, frequency and mode."));
+        }
+        finally
+        {
+            monitor.EndTune();
+        }
+    }
+
     private SpotSnapshot Snapshot(SpotFilter query)
     {
         var profile = state.GetActiveStationContext().EffectiveActiveProfile;

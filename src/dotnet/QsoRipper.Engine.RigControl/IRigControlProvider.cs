@@ -18,4 +18,8 @@ public interface IRigControlProvider
     /// Thrown when the rig cannot be reached, the response is invalid, or the provider is disabled.
     /// </exception>
     RigSnapshot GetSnapshot();
+
+    /// <summary>Set the receive frequency and optional mode once.</summary>
+    Task TuneAsync(ulong frequencyHz, string mode, CancellationToken cancellationToken) =>
+        throw new RigControlException("Tuning unavailable.", RigControlErrorKind.Disabled);
 }

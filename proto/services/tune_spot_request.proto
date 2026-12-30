@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/spot.proto";
+
+message TuneSpotRequest {
+  // The engine must verify the observation against its own live feed before tuning.
+  qsoripper.domain.Spot spot = 1;
+}

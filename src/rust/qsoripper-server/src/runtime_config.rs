@@ -115,6 +115,7 @@ struct RuntimeBindings {
     contest_calendar_monitor: Arc<ContestCalendarMonitor>,
     space_weather_monitor: Arc<SpaceWeatherMonitor>,
     rig_control_monitor: Arc<RigControlMonitor>,
+    rig_writes_configured: bool,
     lookup_provider_summary: String,
     active_station_profile: Option<StationProfile>,
     activity_location: Option<Arc<ActivityLocation>>,
@@ -290,6 +291,25 @@ impl RuntimeConfigManager {
         let log = LogbookEngine::new(bindings.storage.clone());
         let count = log.activations()?.qso_count(&visit.session_id).await?;
         Ok(Some((visit, count)))
+    }
+
+    pub(crate) async fn spot_history_source(
+        &self,
+    ) -> Result<(LogbookEngine, Option<String>, bool), StorageError> {
+        let bindings = self.bindings.read().await;
+        let visit = bindings.activation().await?;
+        Ok((
+            LogbookEngine::new(Arc::clone(&bindings.storage)),
+            visit.map(|session| session.session_id),
+            bindings.rig_writes_configured,
+        ))
+    }
+
+    pub(crate) async fn spot_radio(&self) -> Option<Arc<RigControlMonitor>> {
+        let bindings = self.bindings.read().await;
+        bindings
+            .rig_writes_configured
+            .then(|| Arc::clone(&bindings.rig_control_monitor))
     }
 
     pub(crate) async fn start_activation(
@@ -1385,6 +1405,10 @@ fn build_runtime_bindings(
         contest_calendar_monitor,
         space_weather_monitor,
         rig_control_monitor,
+        // Default polling does not grant permission to write to a radio.
+        rig_writes_configured: values
+            .get(RIGCTLD_ENABLED_ENV_VAR)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         lookup_provider_summary,
         active_station_profile,
         activity_location,
@@ -1795,6 +1819,24 @@ mod tests {
             ))
             .display()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn spot_radio_requires_explicit_rig_control() {
+        for (value, enabled) in [
+            (None, false),
+            (Some("false"), false),
+            (Some("true"), true),
+            (Some("1"), true),
+        ] {
+            let mut settings = BTreeMap::new();
+            if let Some(flag) = value {
+                settings.insert(super::RIGCTLD_ENABLED_ENV_VAR.to_owned(), flag.to_owned());
+            }
+            let manager = RuntimeConfigManager::new(settings).unwrap();
+            assert_eq!(manager.spot_radio().await.is_some(), enabled);
+            assert_eq!(manager.spot_history_source().await.unwrap().2, enabled);
+        }
     }
 
     #[tokio::test]

@@ -16,6 +16,10 @@ import "services/stream_spots_request.proto";
 import "services/stream_spots_response.proto";
 import "services/get_spot_feed_status_request.proto";
 import "services/get_spot_feed_status_response.proto";
+import "services/get_spot_context_request.proto";
+import "services/get_spot_context_response.proto";
+import "services/tune_spot_request.proto";
+import "services/tune_spot_response.proto";
 
 service SpottingService {
   rpc GetDxSpots(GetDxSpotsRequest) returns (GetDxSpotsResponse);
@@ -24,4 +28,6 @@ service SpottingService {
   rpc GetSpots(GetSpotsRequest) returns (GetSpotsResponse);
   rpc StreamSpots(StreamSpotsRequest) returns (stream StreamSpotsResponse);
   rpc GetSpotFeedStatus(GetSpotFeedStatusRequest) returns (GetSpotFeedStatusResponse);
+  rpc GetSpotContext(GetSpotContextRequest) returns (GetSpotContextResponse);
+  rpc TuneSpot(TuneSpotRequest) returns (TuneSpotResponse);
 }

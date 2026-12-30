@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/spot.proto";
+
+message GetSpotContextResponse {
+  bool current = 1;
+  bool tuning_enabled = 2;
+  string radio_mode = 3;
+  bool worked_before = 4;
+  bool worked_this_visit = 5;
+  bool possible_duplicate = 6;
+  // Only offer this other program after an explicit operator selection.
+  qsoripper.domain.Spot companion = 7;
+  string activation_session_id = 8;
+}

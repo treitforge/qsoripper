@@ -15,6 +15,44 @@ use tokio::{
 
 const NOW: OffsetDateTime = datetime!(2026-12-29 00:01 UTC);
 
+#[tokio::test]
+async fn configured_cluster_reconnects_without_a_network_request_for_disabled_feeds(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let server = TcpListener::bind("127.0.0.1:0").await?;
+    let port = server.local_addr()?.port();
+    let monitor = SpotMonitor::from_value_provider(|key| match key {
+        "SPOTTING_DX_CLUSTER_ENABLED" | "SPOTTING_POTA_ENABLED" => Some("1".into()),
+        "SPOTTING_DX_CLUSTER_ADDRESS" => Some("127.0.0.1".into()),
+        "SPOTTING_DX_CLUSTER_PORT" => Some(port.to_string()),
+        "SPOTTING_DX_CLUSTER_CALLSIGN" => Some("k7tst".into()),
+        "QSORIPPER_SPOTTING_POTA_ENABLED" => Some("0".into()),
+        _ => None,
+    });
+    assert!(monitor
+        .feeds()
+        .iter()
+        .filter(|feed| feed.source() != SpotSource::DxCluster)
+        .all(|feed| feed.status() == SpotFeedStatus::Disabled));
+    for _ in 0..2 {
+        let (mut socket, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), server.accept()).await??;
+        let mut login = [0_u8; 7];
+        socket.read_exact(&mut login).await?;
+        assert_eq!(&login, b"K7TST\r\n");
+    }
+    let invalid = SpotMonitor::from_value_provider(|key| match key {
+        "SPOTTING_DX_CLUSTER_ENABLED" => Some("1".into()),
+        "SPOTTING_DX_CLUSTER_ADDRESS" => Some("127.0.0.1".into()),
+        "SPOTTING_DX_CLUSTER_PORT" => Some(port.to_string()),
+        "SPOTTING_DX_CLUSTER_CALLSIGN" => Some("K7TST\nOTHER".into()),
+        _ => None,
+    });
+    assert!(invalid.feeds().iter().any(
+        |feed| feed.source() == SpotSource::DxCluster && feed.status() == SpotFeedStatus::Error
+    ));
+    Ok(())
+}
+
 #[test]
 fn portable_fields_ambiguity_and_qrt() -> Result<(), &'static str> {
     let data=br#"[{"activator":"k7tst/p","frequency":"14062.5","reference":"us-0001","otherReferences":"US-0002,US-0001,abc","spotTime":"2026-12-29T00:00:00","comments":"\u001bCW now","spotter":"K7ABC","parkName":"West","grid6":"CN87AA"},
@@ -168,5 +206,68 @@ async fn cluster_session_negotiates_without_posting() -> Result<(), Box<dyn std:
         snapshot.spots.first().map(|s| s.frequency_hz),
         Some(14_250_200)
     );
+    Ok(())
+}
+
+#[test]
+fn selection_requires_current_identity_and_offers_only_one_other_program(
+) -> Result<(), &'static str> {
+    use super::{spot_context, validate_selection};
+    use crate::proto::qsoripper::domain::{Mode, QsoRecord};
+    use crate::utc::to_timestamp;
+    let (monitor, p) = SpotMonitor::example();
+    let mut item = cluster("DX de W1ABC: 14062.5 K7HNT/P CQ CW 0000Z", NOW).ok_or("cluster")?;
+    assert!(validate_selection(Some(&item)).is_err());
+    item.source = SpotSource::Pota.into();
+    item.references = vec!["US-0001".into(), "US-0002".into()];
+    validate_selection(Some(&item))?;
+    let mut other = item.clone();
+    other.source = SpotSource::Sota.into();
+    other.mode_inferred = false;
+    other.references = vec!["W7O/CC-001".into()];
+    p.publish(SpotSource::Pota, vec![item.clone()]);
+    p.publish(SpotSource::Sota, vec![other.clone()]);
+    let qso = QsoRecord {
+        worked_callsign: "k7hnt/p".into(),
+        band: item.band,
+        mode: Mode::Cw.into(),
+        activation_session_id: Some("here".into()),
+        pota_refs: vec!["US-0001".into()],
+        utc_timestamp: Some(to_timestamp(NOW)),
+        ..Default::default()
+    };
+    let history = [qso];
+    let context = |s: &crate::proto::qsoripper::domain::Spot, session| {
+        spot_context(&monitor, s, &history, session, true, NOW)
+    };
+    let info = context(&item, Some("here"));
+    assert!(
+        info.worked_before && info.worked_this_visit && info.possible_duplicate && info.current
+    );
+    assert_eq!(info.radio_mode, "");
+    assert!(info.companion.is_some());
+    assert_eq!(context(&other, None).radio_mode, "CW");
+    assert!(context(&item, None).possible_duplicate);
+    assert!(!context(&item, Some("elsewhere")).possible_duplicate);
+    let mut extra = other.clone();
+    extra.references = vec!["W7O/CC-009".into()];
+    p.publish(SpotSource::Sota, vec![other, extra]);
+    assert!(context(&item, None).companion.is_none());
+    let mut changed = item.clone();
+    changed.frequency_hz += 1;
+    assert!(!context(&changed, None).current);
+    assert!(
+        !spot_context(
+            &monitor,
+            &item,
+            &[],
+            None,
+            true,
+            NOW + time::Duration::minutes(15)
+        )
+        .current
+    );
+    p.status(SpotSource::Pota, SpotFeedStatus::Error, "offline");
+    assert!(!context(&item, None).current);
     Ok(())
 }

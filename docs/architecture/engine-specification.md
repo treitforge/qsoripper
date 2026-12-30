@@ -947,6 +947,7 @@ Returns the most recent normalized logging snapshot from the rig.
 
 - With rig tracking on, a new QSO uses the latest complete, supported rig snapshot.
 - The client updates transmit frequency, band, and mode together. Callsign entry does not stop tracking.
+- A contact prepared from a spot keeps its operating fields until the operator saves or clears the draft.
 - An incomplete or unsupported snapshot does not change these three values.
 - If the rig disconnects, the draft keeps its current values.
 - With rig tracking off, the operator can set these values manually.
@@ -984,7 +985,9 @@ Direct contention causes VFO changes, frequency drift, and PTT conflicts.
 The supported topology uses one independently installed CatHub daemon.
 CatHub owns the radio serial port.
 It supplies a separate native-protocol endpoint to each client.
-The engine points `RigctldProvider` at a read-only Hamlib NET endpoint.
+For polling, point `RigctldProvider` at a read-only Hamlib NET endpoint.
+Optional spot tuning requires an endpoint that accepts frequency and mode changes.
+See section 3.17 for the two enable conditions.
 `QSORIPPER_RIGCTLD_HOST` and `QSORIPPER_RIGCTLD_PORT` identify this endpoint.
 CatHub can also serve HDSDR, N1MM, ARCP-590, WSJT-X, and Log4OM.
 
@@ -2067,6 +2070,59 @@ Use the effective station position, including the active visit, and the target p
 Use a valid grid center when coordinates are unavailable.
 Omit results if the positions are unknown.
 
+#### Spot selection
+
+`GetSpotContext` accepts a POTA or SOTA report from a snapshot.
+Return `INVALID_ARGUMENT` for a malformed selection.
+Match the source, complete callsign, frequency in Hz, timestamp, ordered references, mode, and mode origin.
+Derive the band from the frequency.
+Use the engine clock and feed health to check freshness.
+Ignore the age, stale flag, and position from the client.
+Set `current` only for a matching report from a connected feed with an age below 900 seconds.
+An older report can still supply fields for manual entry.
+
+For a current report, look for one current report from the other program.
+Match the callsign, frequency, and nonempty mode exactly.
+The two ages must differ by less than 120 whole seconds.
+Return `companion` only for one match.
+The operator must select this second report before the client adds its references.
+One contact can have both worked programs and both local programs.
+
+Use active QSO records for the complete callsign to set `worked_before`.
+Return the active session ID if available.
+Set `worked_this_visit` for a contact in this session.
+During a visit, set `possible_duplicate` for a contact on the same band and mode in the active session.
+Without a visit, require the same UTC day, band, mode, and at least one shared worked reference.
+An unknown mode cannot establish a duplicate.
+The client must keep the references editable and preserve manual corrections.
+Only an explicit save can create a QSO.
+The normal save rules supply the local references and session link.
+
+#### Radio control from a spot
+
+Enable `TuneSpot` only when the engine has explicit rig control and `QSORIPPER_SPOTTING_TUNE_ENABLED` equals `1`.
+Report this permission in `tuning_enabled`.
+Require an explicit tune command.
+Check the report again before a write.
+Reject disabled tuning, changed reports, stale reports, and unknown bands with `FAILED_PRECONDITION`.
+Reject a concurrent tune with `ABORTED`.
+Return `UNAVAILABLE` if the radio rejects a command or a required reply fails.
+
+Use the configured rigctld provider.
+Require receive (`t` returns `0`) and simplex (`s` returns `0` and the VFO).
+Send `F` with the frequency in whole Hz.
+Require `RPRT 0` before a mode command.
+For a supported reported mode, send `M` with the mode and passband `0`.
+Require `RPRT 0` for this command.
+Accept CW, CWR, LSB, USB, FM, AM, and RTTY.
+For SSB below 10 MHz, use LSB except on 60 m.
+For other SSB reports, use USB.
+For missing, inferred, or unsupported modes, leave `radio_mode` empty and omit the mode command.
+Never send a PTT command to change transmit state.
+Never retry a write after a lost reply.
+Discard the old sample after a tune attempt.
+A failed tune does not prevent manual logging.
+
 ## 4. Storage Contract
 
 ### 4.1 Backend Selection
@@ -2464,6 +2520,7 @@ The engine can store the same keys under `[cw_keying]` in the shared `config.tom
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `QSORIPPER_RIGCTLD_ENABLED` | Bool | `false` | Enable rigctld integration |
+| `QSORIPPER_SPOTTING_TUNE_ENABLED` | String | Off | Set to `1` to permit explicit tuning from a current portable spot |
 | `QSORIPPER_RIGCTLD_HOST` | String | `localhost` | rigctld TCP host |
 | `QSORIPPER_RIGCTLD_PORT` | Integer | `4532` | rigctld TCP port |
 | `QSORIPPER_RIGCTLD_READ_TIMEOUT_MS` | Integer | `2000` | Per-command read timeout |
@@ -3050,7 +3107,7 @@ Both engines currently report the following capabilities:
 | `station-profiles` | Station profile management |
 | `activity-catalog` | Offline POTA and SOTA catalogs and local site selection |
 | `activation-sessions` | Activation lifecycle, contact membership, and ADIF export |
-| `spotting` | Spot snapshots, live feeds, and source status |
+| `spotting` | Spot snapshots, live feeds, source status, QSO history, and optional radio tuning |
 | `runtime-config` | Runtime configuration updates |
 | `rig-control` | rigctld integration |
 | `space-weather` | NOAA space weather data |

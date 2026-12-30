@@ -359,6 +359,16 @@ pub(crate) struct ReportOwnership {
     pub(crate) received: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SpotReview {
+    callsign: String,
+    frequency: String,
+    sites: String,
+    band: usize,
+    mode: usize,
+    text: String,
+}
+
 /// State of the QSO entry form (basic + advanced fields).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LogForm {
@@ -378,6 +388,8 @@ pub(crate) struct LogForm {
     pub(crate) mode_idx: usize,
     /// Frequency in MHz as a display string.
     pub(crate) frequency_mhz: String,
+    /// Keep the prepared operating fields under operator control until save or clear.
+    pub(crate) spot_review: Option<SpotReview>,
     /// Rig-derived receive frequency in Hz for split logging.
     pub(crate) rig_frequency_rx_hz: Option<u64>,
     /// Rig-derived receive band in ADIF form for split logging.
@@ -528,6 +540,26 @@ impl Default for LogForm {
 }
 
 impl LogForm {
+    pub(crate) fn prepare_review(&mut self, text: String) {
+        self.spot_review = Some(SpotReview {
+            callsign: self.callsign.clone(),
+            frequency: self.frequency_mhz.clone(),
+            sites: self.worked_sites.clone(),
+            band: self.band_idx,
+            mode: self.mode_idx,
+            text,
+        });
+    }
+
+    pub(crate) fn review_text(&self) -> Option<&str> {
+        let review = self.spot_review.as_ref()?;
+        (self.callsign == review.callsign
+            && self.frequency_mhz == review.frequency
+            && self.worked_sites == review.sites
+            && self.band_idx == review.band
+            && self.mode_idx == review.mode)
+            .then_some(&review.text)
+    }
     /// Compare the entered values without treating focus changes as edits.
     pub(crate) fn has_same_values(&self, other: &Self) -> bool {
         let mut current = self.clone();
@@ -550,6 +582,7 @@ impl LogForm {
             band_idx: DEFAULT_BAND_IDX,
             mode_idx: 0,
             frequency_mhz: String::new(),
+            spot_review: None,
             rig_frequency_rx_hz: None,
             rig_band_rx: None,
             date: utc::format_date(now),

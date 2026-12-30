@@ -75,6 +75,69 @@ The engine also marks reports stale after 15 minutes.
 Reports expire after one hour at the latest.
 You can continue to log manually if a source fails.
 
+## Prepare one contact
+
+1. Open a new contact in the desktop app or TUI.
+2. Press **Ctrl+O** to open the POTA and SOTA list.
+3. Select a report with the arrow keys.
+4. Check the UTC time, callsign, frequency, mode, and site.
+5. If the matching park or summit applies, press **Space** to include it.
+6. To tune a configured radio, press **F6**.
+7. Press **Enter** in the list to fill the form.
+8. Check the form against the contact you made.
+9. Press **Ctrl+G** to correct the worked references if necessary.
+10. Use the normal save command to log the contact.
+
+The desktop app also has a **Spots** button and a **Tools** menu item.
+The list stays in place while you select a report.
+Press **F5** for a new snapshot.
+If the selected report changed, select a report again.
+Press **Esc** to return to the form.
+Finish or clear a previous contact before you prepare another one.
+Preparation and tuning never save a QSO.
+
+A station can operate from a park and a summit at the same time.
+The engine looks for one report from the other program within 120 seconds.
+Both reports must be current and have the same callsign, frequency, and known mode.
+Check the proposed site before you include it.
+You can always enter both programs in **Worked site**, for example `US-0015,US-10000,W7O/CC-002`.
+The active visit supplies your own references and its session ID when you save.
+See [portable logging](activity-catalog.md#use-the-desktop-app-or-terminal) to start a visit.
+
+An estimated mode has a question mark.
+An unknown or unsupported mode leaves the current mode in the form.
+Check the mode and reports before you save.
+The form keeps your changes when new rig data arrives.
+Automatic rig updates resume after you save or clear the contact.
+
+The history check uses the complete callsign, including the portable suffix.
+During a visit, a previous contact on the same band and mode in that visit indicates a possible duplicate.
+Outside a visit, the check uses the same UTC date, band, mode, and worked site.
+You can log the contact after either warning.
+
+## Enable radio tuning
+
+Tuning is off by default.
+Use an engine that only trusted clients can access.
+Configure rig control on the engine with the intended host and port.
+Use a rigctld endpoint that permits frequency and mode changes.
+A read-only CatHub endpoint can continue to supply rig data with tuning off.
+To permit tuning, set these variables before you start the engine.
+
+```powershell
+$env:QSORIPPER_RIGCTLD_ENABLED = '1'
+$env:QSORIPPER_SPOTTING_TUNE_ENABLED = '1'
+```
+
+Only **Tune radio** or **F6** in the spots window requests a change.
+The engine checks that the radio reports receive and simplex operation.
+It rejects a stale, changed, or unsupported frequency.
+It sends no transmit command.
+For an estimated, unknown, or unsupported mode, the engine changes only the frequency.
+If a tune fails, check the radio before you continue.
+The radio can change frequency before a reply or a mode command fails.
+You can still prepare the form or log manually.
+
 ## Test without a network connection
 
 Set the source enable flag and replace `_ENABLED` with `_FILE` for the JSON path.

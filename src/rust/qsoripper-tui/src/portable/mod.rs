@@ -11,6 +11,7 @@ mod panel;
 mod refs;
 mod render;
 mod rpc;
+mod spots;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -39,6 +40,7 @@ use rpc::{Job, Reply};
 #[derive(Default)]
 pub(crate) struct Portable {
     panel: Option<Panel>,
+    spots: Option<spots::Spots>,
     state: GetActiveActivationResponse,
     check: u64,
     error: Option<&'static str>,
@@ -86,7 +88,7 @@ impl Hint {
 
 impl Portable {
     pub(crate) fn is_open(&self) -> bool {
-        self.panel.is_some()
+        self.panel.is_some() || self.spots.is_some()
     }
 
     pub(crate) fn check(&mut self, remote: Remote<'_>, force: bool) {
@@ -134,6 +136,11 @@ impl Portable {
         let Message { id, reply } = message;
         let state = &mut app.portable;
         match reply {
+            Reply::Spots(_) | Reply::Context(_) | Reply::Tuned(_) => {
+                if let Some(spots) = &mut state.spots {
+                    spots.receive(id, reply, remote);
+                }
+            }
             Reply::Active(result) if id == state.check => {
                 state.error = result.as_ref().err().copied();
                 state.state = result.unwrap_or_default();

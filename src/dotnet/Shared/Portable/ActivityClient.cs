@@ -7,6 +7,15 @@ namespace QsoRipper.Shared.Portable;
 
 internal interface ISpotClient
 {
+    Task<SpotSnapshot> GetSpotsAsync(CancellationToken ct) =>
+        Task.FromException<SpotSnapshot>(new RpcException(new Status(StatusCode.Unimplemented, "")));
+
+    Task<GetSpotContextResponse> GetSpotContextAsync(Spot spot, CancellationToken ct) =>
+        Task.FromException<GetSpotContextResponse>(new RpcException(new Status(StatusCode.Unimplemented, "")));
+
+    Task<TuneSpotResponse> TuneSpotAsync(Spot spot, CancellationToken ct) =>
+        Task.FromException<TuneSpotResponse>(new RpcException(new Status(StatusCode.Unimplemented, "")));
+
     Task<MatchSotaSpotResponse> MatchSummitAsync(MatchSotaSpotRequest query, CancellationToken ct) =>
         Task.FromException<MatchSotaSpotResponse>(new RpcException(new Status(StatusCode.Unimplemented, "")));
 
@@ -35,6 +44,19 @@ internal sealed class ActivityClient(CallInvoker invoker) : IActivityClient
     private readonly ActivityCatalogService.ActivityCatalogServiceClient _sites = new(invoker);
     private readonly PotaSpotService.PotaSpotServiceClient _spots = new(invoker);
     private readonly SotaSpotService.SotaSpotServiceClient _summits = new(invoker);
+    private readonly SpottingService.SpottingServiceClient _live = new(invoker);
+
+    public async Task<SpotSnapshot> GetSpotsAsync(CancellationToken ct) =>
+        (await _live.GetSpotsAsync(new GetSpotsRequest
+        {
+            Filter = new SpotFilter { Sources = { SpotSource.Pota, SpotSource.Sota }, Limit = 1000 },
+        }, deadline: Deadline, cancellationToken: ct)).Snapshot;
+
+    public Task<GetSpotContextResponse> GetSpotContextAsync(Spot spot, CancellationToken ct) =>
+        _live.GetSpotContextAsync(new() { Spot = spot }, deadline: Deadline, cancellationToken: ct).ResponseAsync;
+
+    public Task<TuneSpotResponse> TuneSpotAsync(Spot spot, CancellationToken ct) =>
+        _live.TuneSpotAsync(new() { Spot = spot }, deadline: Deadline, cancellationToken: ct).ResponseAsync;
 
     public Task<MatchSotaSpotResponse> MatchSummitAsync(MatchSotaSpotRequest query, CancellationToken ct) =>
         _summits.MatchSotaSpotAsync(query, deadline: Deadline, cancellationToken: ct).ResponseAsync;

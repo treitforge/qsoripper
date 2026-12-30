@@ -246,6 +246,57 @@ public sealed class PortableLoggingTests
         });
     }
 
+    [Fact]
+    public void LiveSpotsKeyboardPreparesBothProgramsAndRestoresFocus()
+    {
+        Dispatcher.UIThread.Invoke(() =>
+        {
+            if (Application.Current is null)
+            {
+                AppBuilder.Configure<App>().UseHeadless(new AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting();
+            }
+            using var main = new MainWindowViewModel(Fixture());
+            var window = new MainWindow { IsInspectionMode = true, DataContext = main, Width = 1024, Height = 640 };
+            window.Show();
+            window.Activate();
+            try
+            {
+                Dispatcher.UIThread.RunJobs();
+                var call = window.FindControl<TextBox>("LoggerCallsignBox")!;
+                call.Focus();
+                Key(window, PhysicalKey.O);
+                var spots = Assert.IsType<LiveSpotWindow>(Assert.Single(window.OwnedWindows));
+                spots.Activate();
+                var panel = Assert.IsType<LiveSpotPanelViewModel>(spots.DataContext);
+                Key(spots, PhysicalKey.F5, RawInputModifiers.None);
+                Assert.True(spots.FindControl<ListBox>("SpotList")!.IsKeyboardFocusWithin);
+                Assert.True(panel.CanTune, panel.Notice);
+                Key(spots, PhysicalKey.F6, RawInputModifiers.None);
+                Assert.Contains("Tuned", panel.Notice, StringComparison.Ordinal);
+                Assert.Empty(main.Logger.Callsign);
+                Key(spots, PhysicalKey.Space, RawInputModifiers.None);
+                Assert.True(panel.IncludeCompanion);
+                Key(spots, PhysicalKey.Enter, RawInputModifiers.None);
+                Assert.Empty(window.OwnedWindows);
+                Assert.Equal("K7HNT/P", main.Logger.Callsign);
+                Assert.Equal("US-0015,US-10000,W7O/CC-002", main.Logger.WorkedSites);
+                Assert.True(call.IsFocused);
+                Assert.Empty(main.Logger.PendingOperations.Pending);
+                Key(window, PhysicalKey.O);
+                spots = Assert.IsType<LiveSpotWindow>(Assert.Single(window.OwnedWindows));
+                spots.Activate();
+                Key(spots, PhysicalKey.Escape, RawInputModifiers.None);
+                Assert.True(call.IsFocused);
+                Assert.Equal("K7HNT/P", main.Logger.Callsign);
+                main.Logger.ClearCommand.Execute(null);
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+    }
+
     private static void Key(Window window, PhysicalKey key, RawInputModifiers modifiers = RawInputModifiers.Control)
     {
         window.KeyPressQwerty(key, modifiers);

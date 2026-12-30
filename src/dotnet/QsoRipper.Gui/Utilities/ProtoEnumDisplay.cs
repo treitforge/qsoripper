@@ -8,6 +8,10 @@ namespace QsoRipper.Gui.Utilities;
 
 internal static class ProtoEnumDisplay
 {
+    public static string ForSpotSource(SpotSource source) => FormatEnumValue(source, "SPOT_SOURCE");
+
+    public static string ForSpotStatus(SpotFeedStatus status) => FormatEnumValue(status, "SPOT_FEED_STATUS").ToLowerInvariant();
+
     public static string ForBand(Band band) =>
         band == Band.Unspecified ? "-" : FormatEnumValue(band, "BAND");
 

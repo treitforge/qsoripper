@@ -196,12 +196,14 @@ internal sealed partial class MainWindow : Window
             return;
         }
 
-        if (e.KeyModifiers == KeyModifiers.Control && e.Key is Key.P or Key.G &&
+        if (e.KeyModifiers == KeyModifiers.Control && e.Key is Key.P or Key.G or Key.O &&
             (!IsAnyOverlayOpen(includeInspector: false) || _viewModel.IsFullQsoCardOpen))
         {
             e.Handled = true;
             if (e.Key == Key.P)
             { OpenActivations(this, EventArgs.Empty); }
+            else if (e.Key == Key.O)
+            { OnLiveSpotsClick(this, e); }
             else
             { FocusWorkedSites(); }
             return;

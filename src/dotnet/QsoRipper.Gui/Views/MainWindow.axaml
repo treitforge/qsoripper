@@ -166,6 +166,7 @@
                   Command="{Binding RecentQsos.RefreshCommand}" />
         <MenuItem Header="_Trash..." InputGesture="Ctrl+T" Click="OpenTrash" />
         <MenuItem Header="_POTA / SOTA..." InputGesture="Ctrl+P" Click="OnActivationClick" />
+        <MenuItem Header="_Live spots..." InputGesture="Ctrl+O" Click="OnLiveSpotsClick" />
         <MenuItem Header="Check POTA spot" InputGesture="Ctrl+Shift+P" Click="OnCheckPotaSpot" />
         <MenuItem Header="Check SOTA spot" InputGesture="Ctrl+Shift+T" Click="OnCheckSotaSpot" />
         <MenuItem Header="Zoom _In" InputGesture="Ctrl++"
@@ -294,6 +295,9 @@
                     FontSize="11.5" MaxWidth="340" MinHeight="28">
               <TextBlock Text="{Binding ActivationLabel}" TextTrimming="CharacterEllipsis" />
             </Button>
+            <Button x:Name="LiveSpotsButton" AutomationProperties.AutomationId="LiveSpotsButton"
+                    Click="OnLiveSpotsClick" ToolTip.Tip="Browse POTA and SOTA spots. Prepare a QSO or tune the radio."
+                    FontSize="11.5" MinHeight="28" Content="Spots   Ctrl+O" />
             <Button x:Name="TrashButton"
                     AutomationProperties.AutomationId="TrashButton"
                     Content="{Binding RecentQsos.Trash.CountLabel}"

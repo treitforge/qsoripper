@@ -24,6 +24,9 @@ internal sealed partial class MainWindowViewModel
     internal ActivationPanelViewModel? OpenActivationPanel() =>
         _engine.Activities is { } client ? new(client, Logger, FullQsoCard) : null;
 
+    internal LiveSpotPanelViewModel? OpenLiveSpots() =>
+        _engine.Activities is { } client ? new(client, Logger, FullQsoCard) : null;
+
     private void UpdateVisitClock()
     {
         var now = DateTime.UtcNow;

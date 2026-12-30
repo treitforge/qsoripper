@@ -5,14 +5,18 @@ use std::{future::Future, io::Write, path::Path, time::Duration};
 use qsoripper_core::proto::qsoripper::{
     domain::{
         ActivationSession, ActivityCatalogStatus, ActivityLocation, ActivityProgram, QsoRecord,
+        Spot, SpotSource,
     },
     services::{
         activation_service_client::ActivationServiceClient,
-        activity_catalog_service_client::ActivityCatalogServiceClient, ExportActivationAdifRequest,
+        activity_catalog_service_client::ActivityCatalogServiceClient,
+        spotting_service_client::SpottingServiceClient, ExportActivationAdifRequest,
         GetActivationRequest, GetActiveActivationRequest, GetActiveActivationResponse,
-        GetActivityCatalogStatusRequest, ListActivationsRequest, LookupActivityRequest,
+        GetActivityCatalogStatusRequest, GetSpotContextRequest, GetSpotContextResponse,
+        GetSpotsRequest, ListActivationsRequest, LookupActivityRequest,
         RefreshActivityCatalogRequest, ResumeActivationRequest, SearchActivitiesRequest,
-        SetQsoActivationRequest, StartActivationRequest, StopActivationRequest,
+        SetQsoActivationRequest, SpotFilter, SpotSnapshot, StartActivationRequest,
+        StopActivationRequest, TuneSpotRequest, TuneSpotResponse,
     },
 };
 use tokio::sync::mpsc::UnboundedSender;
@@ -25,6 +29,9 @@ type Outcome<T> = Result<T, &'static str>;
 type Visits = ActivationServiceClient<Channel>;
 
 pub(super) enum Job {
+    Spots,
+    Context(Box<Spot>),
+    Tune(Box<Spot>),
     Active,
     Page(u32),
     Details(String),
@@ -39,6 +46,9 @@ pub(super) enum Job {
 }
 
 pub(super) enum Reply {
+    Spots(Outcome<SpotSnapshot>),
+    Context(Outcome<GetSpotContextResponse>),
+    Tuned(Outcome<TuneSpotResponse>),
     Active(Outcome<GetActiveActivationResponse>),
     Page(u32, Outcome<Vec<ActivationSession>>),
     Details(Outcome<Option<u64>>),
@@ -131,12 +141,43 @@ async fn catalog(
     status.ok_or("Catalog unavailable. Exact references still work.")
 }
 
+async fn read_spots(mut spots: SpottingServiceClient<Channel>) -> Reply {
+    let missing = "No result from the engine. Press F5 to check.";
+    let filter = SpotFilter {
+        sources: vec![SpotSource::Pota.into(), SpotSource::Sota.into()],
+        limit: 1000,
+        ..Default::default()
+    };
+    Reply::Spots(
+        call(
+            5,
+            spots.get_spots(GetSpotsRequest {
+                filter: Some(filter),
+            }),
+        )
+        .await
+        .and_then(|r| r.snapshot.ok_or(missing)),
+    )
+}
+
 impl Job {
     async fn run(self, channel: Channel) -> Reply {
         let mut visits = Visits::new(channel.clone());
+        let mut spots = SpottingServiceClient::new(channel.clone());
         let mut sites = ActivityCatalogServiceClient::new(channel);
         let missing = "No result from the engine. Press F5 to check.";
         match self {
+            Self::Spots => read_spots(spots).await,
+            Self::Context(spot) => Reply::Context(
+                call(
+                    5,
+                    spots.get_spot_context(GetSpotContextRequest { spot: Some(*spot) }),
+                )
+                .await,
+            ),
+            Self::Tune(spot) => {
+                Reply::Tuned(call(5, spots.tune_spot(TuneSpotRequest { spot: Some(*spot) })).await)
+            }
             Self::Active => Reply::Active(
                 call(
                     5,

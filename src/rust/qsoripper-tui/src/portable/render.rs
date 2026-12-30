@@ -85,7 +85,7 @@ impl Portable {
                 if self.error.is_some() {
                     " Ctrl+P POTA/SOTA unknown "
                 } else {
-                    " Ctrl+P POTA/SOTA "
+                    " Ctrl+P POTA/SOTA  Ctrl+O spots "
                 }
                 .into()
             },
@@ -94,6 +94,11 @@ impl Portable {
     }
 
     pub(crate) fn site_hint(&self, app: &App) -> String {
+        if let Some(review) = app.form.review_text() {
+            if !matches!(app.form.focused, Field::WorkedSites | Field::LocalSites) {
+                return format!(" {review} ");
+            }
+        }
         let local = app.form.focused == Field::LocalSites;
         let text = if local {
             &app.form.local_sites
@@ -136,6 +141,10 @@ impl Portable {
     }
 
     pub(crate) fn render(&self, app: &App, frame: &mut Frame, area: Rect) {
+        if let Some(spots) = &self.spots {
+            spots.render(frame, area);
+            return;
+        }
         let Some(panel) = &self.panel else { return };
         let program = if panel.summit { "SOTA" } else { "POTA" };
         let block = Block::bordered()

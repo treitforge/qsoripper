@@ -898,10 +898,11 @@ function Assert-SharedSetupRoundTrip {
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'once' -Phase 'seed' -StatePath $operationState
     Write-Step "Seeding upload reconciliation and portable grid with $FirstEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'reconciliation' -Phase 'seed' -StatePath $operationState
-    Write-Step "Saving activity catalogs and portable contacts with $FirstEngineProfile"
-    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activity' -Phase 'seed' -StatePath $operationState
     Write-Step "Checking on-demand POTA and SOTA logging with $FirstEngineProfile"
     Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'hunter' -Phase 'seed' -StatePath $operationState
+    # Leave the summit selected until restart to check that only the saved contact retains it.
+    Write-Step "Saving activity catalogs and portable contacts with $FirstEngineProfile"
+    Assert-ProtectedMergeConformance -ConfigPath $configPath -Storage 'sqlite' -TestKind 'activity' -Phase 'seed' -StatePath $operationState
     Stop-TestEngine
 
     Write-Step "Verifying shared setup on $SecondEngineProfile"

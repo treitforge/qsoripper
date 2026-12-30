@@ -125,7 +125,19 @@ internal static class SpotParser
     internal static List<Spot> ReadFeed(SpotSource source, byte[] bytes, DateTimeOffset now)
     {
         using var json = JsonDocument.Parse(bytes);
-        var root = json.RootElement;
+        try
+        {
+            return ReadRows(source, json.RootElement, now);
+        }
+        catch (InvalidOperationException error)
+        {
+            // JsonDocument defers some Unicode checks until the first read of a string.
+            throw new JsonException("Invalid text in spot feed.", error);
+        }
+    }
+
+    private static List<Spot> ReadRows(SpotSource source, JsonElement root, DateTimeOffset now)
+    {
         bool web = source == SpotSource.DxWeb;
         bool park = source == SpotSource.Pota;
         if (web)

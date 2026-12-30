@@ -16,17 +16,6 @@ const MAX_BYTES: usize = 4_194_304;
 const UNAVAILABLE: &str = "Spot feed unavailable";
 const BAD_DATA: &str = "Invalid spot feed";
 
-fn setting(name: &str) -> Option<String> {
-    std::env::var(format!("QSORIPPER_SPOTTING_{name}"))
-        .ok()
-        .or_else(|| std::env::var(format!("SPOTTING_{name}")).ok())
-}
-
-fn enabled(prefix: &str) -> bool {
-    setting(&format!("{prefix}_ENABLED"))
-        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-}
-
 enum Provider {
     Poll {
         url: &'static str,
@@ -41,7 +30,14 @@ enum Provider {
 }
 
 impl Provider {
-    fn configured(source: Source) -> Result<Option<Self>, &'static str> {
+    fn configured(
+        source: Source,
+        setting: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, &'static str> {
+        let enabled = |prefix: &str| {
+            setting(&format!("{prefix}_ENABLED"))
+                .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        };
         let (prefix, url) = match source {
             Source::Pota => ("POTA", "https://api.pota.app/spot/activator"),
             Source::Sota => ("SOTA", "https://api2.sota.org.uk/api/spots/100/all/all"),
@@ -125,8 +121,13 @@ impl Provider {
     }
 }
 
-pub(super) fn start(source: Source, publisher: Publisher, jobs: &mut JoinSet<()>) {
-    match Provider::configured(source) {
+pub(super) fn start(
+    source: Source,
+    publisher: Publisher,
+    jobs: &mut JoinSet<()>,
+    setting: &dyn Fn(&str) -> Option<String>,
+) {
+    match Provider::configured(source, setting) {
         Ok(Some(provider)) => {
             publisher.status(source, Status::Connecting, "");
             jobs.spawn(provider.run(source, publisher));

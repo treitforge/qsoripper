@@ -27,6 +27,13 @@ public sealed class SpottingTests
         """;
 
     [Fact]
+    public void InvalidTextInAFeedIsARecoverableParseError()
+    {
+        var malformed = Parks.Replace("West", @"\ud800", StringComparison.Ordinal);
+        Assert.Throws<JsonException>(() => SpotParser.ReadFeed(SpotSource.Pota, Encoding.UTF8.GetBytes(malformed), Now));
+    }
+
+    [Fact]
     public void PortableFieldsModeAndQrt()
     {
         var parks = SpotParser.ReadFeed(SpotSource.Pota, Encoding.UTF8.GetBytes(Parks), Now);

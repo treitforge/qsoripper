@@ -211,12 +211,27 @@ impl SpotMonitor {
     /// Start enabled feeds in the current runtime. Disabled feeds never start a task.
     #[must_use]
     pub fn start() -> Self {
+        Self::from_value_provider(|name| std::env::var(name).ok())
+    }
+
+    /// Read settings once before the tasks start. No provider accesses global settings after startup.
+    #[must_use]
+    pub fn from_value_provider(read: impl Fn(&str) -> Option<String>) -> Self {
+        let setting = |name: &str| {
+            read(&format!("QSORIPPER_SPOTTING_{name}"))
+                .or_else(|| read(&format!("SPOTTING_{name}")))
+        };
         let mut monitor = Self {
             publisher: Publisher::new(),
             jobs: JoinSet::new(),
         };
         for source in SOURCES {
-            provider::start(source, monitor.publisher.clone(), &mut monitor.jobs);
+            provider::start(
+                source,
+                monitor.publisher.clone(),
+                &mut monitor.jobs,
+                &setting,
+            );
         }
         monitor
     }

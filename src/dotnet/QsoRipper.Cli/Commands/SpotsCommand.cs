@@ -18,11 +18,20 @@ internal static class SpotsCommand
         {
             switch (args[i++])
             {
-                case "all": break;
-                case "dx": filter.Sources.Add(SpotSource.DxCluster); filter.Sources.Add(SpotSource.DxWeb); break;
-                case "pota": filter.Sources.Add(SpotSource.Pota); break;
-                case "sota": filter.Sources.Add(SpotSource.Sota); break;
-                default: throw new FormatException("Select all, dx, pota, sota, or status.");
+                case "all":
+                    break;
+                case "dx":
+                    filter.Sources.Add(SpotSource.DxCluster);
+                    filter.Sources.Add(SpotSource.DxWeb);
+                    break;
+                case "pota":
+                    filter.Sources.Add(SpotSource.Pota);
+                    break;
+                case "sota":
+                    filter.Sources.Add(SpotSource.Sota);
+                    break;
+                default:
+                    throw new FormatException("Select all, dx, pota, sota, or status.");
             }
         }
         while (i < args.Length)
@@ -40,12 +49,23 @@ internal static class SpotsCommand
             string value = args[i++];
             switch (option)
             {
-                case "--band": filter.Band = EnumHelpers.ParseBand(value); break;
-                case "--mode": filter.Mode = value.ToUpperInvariant(); break;
-                case "--call": filter.CallsignPattern = value.ToUpperInvariant(); break;
-                case "--max-age": filter.MaxAgeSeconds = Number(value, 3600); break;
-                case "--limit": filter.Limit = Number(value, 1000); break;
-                default: throw new FormatException("Unknown filter. See spots --help.");
+                case "--band":
+                    filter.Band = EnumHelpers.ParseBand(value);
+                    break;
+                case "--mode":
+                    filter.Mode = value.ToUpperInvariant();
+                    break;
+                case "--call":
+                    filter.CallsignPattern = value.ToUpperInvariant();
+                    break;
+                case "--max-age":
+                    filter.MaxAgeSeconds = Number(value, 3600);
+                    break;
+                case "--limit":
+                    filter.Limit = Number(value, 1000);
+                    break;
+                default:
+                    throw new FormatException("Unknown filter. See spots --help.");
             }
         }
         return (filter, follow);

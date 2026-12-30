@@ -72,7 +72,9 @@ public sealed partial class ActivityCatalogTests
     {
         var start = ActivationRules.Normalize(new StartActivationRequest
         {
-            Program = program, OperationId = Guid.NewGuid().ToString("D"), References = { first, second, "US-0002" },
+            Program = program,
+            OperationId = Guid.NewGuid().ToString("D"),
+            References = { first, second, "US-0002" },
         });
         var session = ActivationRules.Create(new StationProfile { StationCallsign = "K7TST" }, start, null);
         Assert.Equal(first, session.StationSnapshot.ActivityLocation.Reference);

@@ -38,6 +38,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     private bool _sentManuallySet;
     private bool _receivedManuallySet;
     private bool _applyingRigSnapshot;
+    private bool _spotDraft;
     private ulong? _rigFrequencyRxHz;
     private Band _rigBandRx;
     private double? _rigTxPowerWatts;
@@ -880,6 +881,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     private void Clear()
     {
         _draftGeneration++;
+        _spotDraft = false;
         _rejectedLogDraft = null;
         // Snapshot the window before we reset state. We only fire the
         // episode boundary if the timer was running (i.e. there was an
@@ -969,7 +971,7 @@ internal sealed partial class QsoLoggerViewModel : ObservableObject
     /// </summary>
     public void ApplyRigSnapshot(RigSnapshot snapshot)
     {
-        if (snapshot.Status != RigConnectionStatus.Connected || snapshot.FrequencyHz == 0)
+        if (_spotDraft || snapshot.Status != RigConnectionStatus.Connected || snapshot.FrequencyHz == 0)
         {
             return;
         }

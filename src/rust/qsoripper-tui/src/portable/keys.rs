@@ -17,6 +17,19 @@ use super::{
 };
 
 pub(crate) fn handle(app: &mut App, key: KeyEvent, remote: Remote<'_>) {
+    if let Some(mut spots) = app.portable.spots.take() {
+        if !spots.handle(app, key, remote) {
+            app.portable.spots = Some(spots);
+        }
+        return;
+    }
+    if app.portable.panel.is_none()
+        && key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('o' | 'O'))
+    {
+        app.portable.spots = Some(super::spots::Spots::open(remote));
+        return;
+    }
     let Some(mut panel) = app.portable.panel.take() else {
         if app.pending_save.is_some() || app.pending_create.is_some() {
             app.set_error("Wait for the current QSO save before changing visits");
@@ -181,7 +194,7 @@ impl Panel {
             Focus::Query => self.search(remote),
             Focus::Matches => {
                 self.refs = if self.summit {
-                    self.site()?.into()
+                    Sites::select_summit(&self.refs, self.site()?)
                 } else {
                     Sites::append(&self.refs, self.site()?)?
                 };

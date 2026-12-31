@@ -62,6 +62,22 @@ public sealed class RigControlMonitor
         }
     }
 
+    /// <summary>Drop stale samples even if an acknowledgment was lost.</summary>
+    public async Task TuneAsync(ulong frequencyHz, string mode, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _provider.TuneAsync(frequencyHz, mode, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _cached = null;
+            }
+        }
+    }
+
     private RigSnapshot RefreshSnapshotCore()
     {
         try

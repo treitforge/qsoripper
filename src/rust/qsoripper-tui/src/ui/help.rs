@@ -110,6 +110,7 @@ fn help_lines() -> Vec<Line<'static>> {
         "POTA / SOTA visits, sites and export",
     ));
     lines.push(binding("Ctrl+G           ", "Worked parks or summit"));
+    lines.push(binding("Ctrl+O           ", "POTA / SOTA spots"));
     lines.push(binding("Ctrl+Q           ", "Quit"));
     lines.push(Line::raw(""));
 

@@ -8,6 +8,59 @@ namespace QsoRipper.Gui.Inspection;
 // The capture process must never contact an engine, a live catalog, or a logbook.
 internal sealed class UxActivityClient : IActivityClient
 {
+    public Task<SpotSnapshot> GetSpotsAsync(CancellationToken ct)
+    {
+        var result = new SpotSnapshot
+        {
+            Feeds =
+            {
+                new SpotFeedHealth { Source = SpotSource.Pota, Status = SpotFeedStatus.Connected },
+                new SpotFeedHealth { Source = SpotSource.Sota, Status = SpotFeedStatus.Connected },
+            },
+        };
+        var start = new DateTime(2026, 6, 5, 18, 24, 0, DateTimeKind.Utc);
+        void Add(SpotSource feed, string call, ulong hz, Band band, string mode, string reference, string name, int age, int km, int bearing)
+        {
+            result.Spots.Add(new Spot
+            {
+                Source = feed,
+                Callsign = call,
+                Band = band,
+                FrequencyHz = hz,
+                Mode = mode,
+                AgeSeconds = (uint)age * 60,
+                SpottedAt = Timestamp.FromDateTime(start.AddMinutes(-age)),
+                References = { reference },
+                SiteName = name,
+                DistanceKm = km,
+                BearingDeg = bearing,
+            });
+        }
+        Add(SpotSource.Pota, "K7HNT/P", 14_062_500, Band._20M, "CW", "US-0015", "Cedar Ridge State Park", 1, 327, 175);
+        result.Spots[0].References.Add("US-10000");
+        result.Spots[0].Comment = "Summit near the west trail. Listening up 1 kHz.";
+        Add(SpotSource.Sota, "K7HNT/P", 14_062_500, Band._20M, "CW", "W7O/CC-002", "Cedar Ridge", 2, 327, 175);
+        Add(SpotSource.Pota, "N5TST", 7_265_000, Band._40M, "SSB", "US-3456", "Lake State Park", 3, 2160, 122);
+        Add(SpotSource.Sota, "W7SUM/P", 14_071_000, Band._20M, "FT8", "W7O/CC-001", "North Peak", 4, 124, 181);
+        Add(SpotSource.Pota, "W1UNK", 14_256_000, Band._20M, "", "US-9034", "Harbor State Park", 6, 4170, 71);
+        Add(SpotSource.Pota, "K6TST/P", 7_056_500, Band._40M, "CW", "US-0455", "Lakeside State Park", 12, 762, 167);
+        result.Spots[5].ModeInferred = true;
+        Add(SpotSource.Sota, "W7TST", 144_200_000, Band._2M, "SSB", "W7W/LC-001", "West Peak", 18, 78, 110);
+        return Task.FromResult(result);
+    }
+
+    public async Task<GetSpotContextResponse> GetSpotContextAsync(Spot spot, CancellationToken ct) => new()
+    {
+        Current = spot.AgeSeconds < 900,
+        TuningEnabled = true,
+        WorkedBefore = spot.Callsign == "K7HNT/P",
+        Companion = (await GetSpotsAsync(ct)).Spots.FirstOrDefault(s => s.Source != spot.Source && s.Callsign == spot.Callsign),
+        RadioMode = spot.ModeInferred || spot.Mode == "FT8" ? "" : spot.Mode,
+    };
+
+    public Task<TuneSpotResponse> TuneSpotAsync(Spot spot, CancellationToken ct) =>
+        Task.FromResult(new TuneSpotResponse { FrequencyHz = spot.FrequencyHz, RadioMode = spot.Mode });
+
     private static readonly ActivityLocation Park = new()
     {
         Program = ActivityProgram.Pota,

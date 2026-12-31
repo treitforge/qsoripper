@@ -27,6 +27,7 @@ public sealed partial class IsolatedActivityConformanceTests
         using var engine = new EngineGrpcService(channel);
         var station = (await engine.GetActiveStationContextAsync()).Context;
         Assert.False(station.HasActivationSessionId);
+        Assert.Null(station.ActivityLocation);
         var logger = new QsoLoggerViewModel(engine, null,
             new PendingQsoOperations(engine, Path.Combine(root, $"spot-pending-{Guid.NewGuid():N}")));
         var log = new LogbookService.LogbookServiceClient(channel);

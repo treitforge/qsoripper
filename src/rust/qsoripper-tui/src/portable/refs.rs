@@ -48,16 +48,24 @@ impl Sites {
 
     pub(super) fn for_visit(self, program: ActivityProgram) -> Result<Vec<String>, &'static str> {
         if program == ActivityProgram::Pota {
-            if self.parks.is_empty() || self.parks.len() > 32 || self.summit.is_some() {
+            if self.parks.is_empty() || self.parks.len() > 32 {
                 return Err("Enter 1 to 32 parks. Put the operating site first.");
             }
-            Ok(self.parks)
+            Ok(self.parks.into_iter().chain(self.summit).collect())
         } else {
             self.summit
-                .filter(|_| self.parks.is_empty())
-                .map(|s| vec![s])
-                .ok_or("For SOTA, enter one summit.")
+                .filter(|_| self.parks.len() <= 32)
+                .map(|s| std::iter::once(s).chain(self.parks).collect())
+                .ok_or("For SOTA, enter one summit and up to 32 parks.")
         }
+    }
+
+    pub(super) fn select_summit(text: &str, site: &str) -> String {
+        let parks = Self::parse(text).unwrap_or_default().parks;
+        std::iter::once(site)
+            .chain(parks.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     pub(super) fn append(text: &str, site: &str) -> Result<String, &'static str> {

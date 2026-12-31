@@ -7,6 +7,11 @@ use crate::proto::qsoripper::domain::RigSnapshot;
 pub trait RigControlProvider: Send + Sync {
     /// Read the current rig state and return a normalized snapshot.
     async fn get_snapshot(&self) -> Result<RigSnapshot, RigControlProviderError>;
+
+    /// Tune a validated receive frequency and optional mode. Read-only providers opt out.
+    async fn tune(&self, _hz: u64, _mode: &str) -> Result<(), RigControlProviderError> {
+        Err(RigControlProviderError::disabled("Tuning unavailable."))
+    }
 }
 
 /// Stable provider error categories.

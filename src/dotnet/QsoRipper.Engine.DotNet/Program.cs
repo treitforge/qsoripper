@@ -16,6 +16,12 @@ var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.ConfigureKestrel(kestrel => ConfigureListenEndpoint(kestrel, options.ListenAddress));
 builder.Services.AddGrpc();
 builder.Services.AddSingleton(_ => new ActivityCatalog(options.ConfigPath));
+builder.Services.AddSingleton(new SpotMonitor
+{
+    TuningEnabled = Environment.GetEnvironmentVariable("QSORIPPER_SPOTTING_TUNE_ENABLED") == "1",
+});
+builder.Services.AddHostedService(provider =>
+    new SpotProviders(provider.GetRequiredService<SpotMonitor>(), Environment.GetEnvironmentVariable));
 builder.Services.AddSingleton(_ =>
     new ManagedCwController(ManagedCwKeyerConfig.FromSources(
         persistedSetup.Config.CwKeying,
@@ -61,6 +67,7 @@ app.MapGrpcService<ManagedSpaceWeatherGrpcService>();
 app.MapGrpcService<ManagedGreatCircleGrpcService>();
 app.MapGrpcService<ManagedActivityCatalogGrpcService>();
 app.MapGrpcService<ManagedPotaSpotService>();
+app.MapGrpcService<ManagedSpottingService>();
 app.MapGrpcService<ManagedSotaSpotService>();
 app.MapGrpcService<ManagedActivationGrpcService>();
 app.MapGrpcService<ManagedCwGrpcService>();
@@ -132,15 +139,7 @@ static RigControlMonitor? CreateRigControlMonitor()
 {
     var enabled = Environment.GetEnvironmentVariable("QSORIPPER_RIGCTLD_ENABLED")?.Trim();
 
-    // Disabled explicitly: "false" or "0".
-    if (string.Equals(enabled, "false", StringComparison.OrdinalIgnoreCase) || enabled == "0")
-    {
-        return null;
-    }
-
-    // Not set at all: disabled by default in the .NET engine (mirrors Rust: enabled by default
-    // only when the env var is absent, but .NET engine defaults to disabled for safety).
-    if (string.IsNullOrWhiteSpace(enabled))
+    if (!ManagedEngineHostOptions.IsExplicitlyEnabled(enabled))
     {
         return null;
     }
@@ -212,6 +211,9 @@ internal sealed record ManagedEngineHostOptions(string ListenAddress, string Con
     public const string DefaultListenAddress = "127.0.0.1:50052";
     public const string ConfigPathEnvironmentVariable = "QSORIPPER_CONFIG_PATH";
     public const string ListenAddressEnvironmentVariable = "QSORIPPER_SERVER_ADDR";
+
+    internal static bool IsExplicitlyEnabled(string? value) =>
+        value == "1" || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
 
     public static ManagedEngineHostOptions Parse(string[] args)
     {

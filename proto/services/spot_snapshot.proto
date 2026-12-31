@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+import "domain/spot.proto";
+import "domain/spot_feed_health.proto";
+import "google/protobuf/timestamp.proto";
+
+// Replace the previous result, including any expired or withdrawn spots.
+message SpotSnapshot {
+  repeated qsoripper.domain.Spot spots = 1;
+  repeated qsoripper.domain.SpotFeedHealth feeds = 2;
+  google.protobuf.Timestamp sampled_at = 3;
+}

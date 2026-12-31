@@ -265,6 +265,106 @@ async fn portable_visit() {
     op.export().await;
     op.press(Esc);
     correct_visit(&mut op, &id).await;
+    prepare_dual_program_contact(&mut op).await;
+}
+
+async fn prepare_dual_program_contact(op: &mut Operator) {
+    use KeyCode::{Down, Enter, Esc, F};
+    op.press(Esc);
+    op.ctrl('p');
+    op.type_text("us-0001,w7o/cc-001");
+    op.press(F(6));
+    op.wait(|a| {
+        a.portable.state.session.is_some()
+            && a.portable.panel.as_ref().is_some_and(|p| p.action == 0)
+    })
+    .await;
+    let visit = op
+        .app
+        .portable
+        .state
+        .session
+        .as_ref()
+        .unwrap()
+        .session_id
+        .clone();
+    op.press(Esc);
+    op.ctrl('o');
+    op.wait(|a| {
+        a.portable
+            .spots
+            .as_ref()
+            .is_some_and(|p| p.selected().is_some())
+    })
+    .await;
+    for _ in 0..5 {
+        if op
+            .app
+            .portable
+            .spots
+            .as_ref()
+            .and_then(super::spots::Spots::selected)
+            .is_some_and(|s| s.references == ["US-0015", "US-10000"])
+        {
+            break;
+        }
+        op.press(Down);
+    }
+    op.wait(|a| {
+        a.portable
+            .spots
+            .as_ref()
+            .is_some_and(|p| p.companion().is_some())
+    })
+    .await;
+    op.press(KeyCode::Char(' '));
+    op.capture(
+        "live-spots",
+        &[
+            "POTA connected",
+            "SOTA connected",
+            "K7HNT/P",
+            "14.062.500",
+            "CW?",
+            "Check inferred mode",
+            "0 km",
+            "[x] Space also include SOTA",
+            "W7O/CC-002",
+            "Enter prepare QSO",
+        ],
+    );
+    op.press(Enter);
+    assert!(!op.app.portable.is_open());
+    assert_eq!(op.app.form.callsign, "K7HNT/P");
+    assert_eq!(op.app.form.frequency_mhz, "14.062.500");
+    assert_eq!(op.app.form.worked_sites, "US-0015,US-10000,W7O/CC-002");
+    assert_eq!(op.app.portable.state.qso_count, Some(0));
+    assert!(op.app.pending_create.is_none() && op.app.pending_save.is_none());
+    op.press(F(10));
+    op.wait(|a| {
+        a.portable.state.qso_count == Some(1)
+            && a.recent_qsos
+                .iter()
+                .any(|r| r.source_record.activation_session_id.as_ref() == Some(&visit))
+    })
+    .await;
+    let saved = &op
+        .app
+        .recent_qsos
+        .iter()
+        .find(|r| r.source_record.activation_session_id.as_ref() == Some(&visit))
+        .unwrap()
+        .source_record;
+    assert_eq!(saved.my_pota_refs, ["US-0001"]);
+    assert_eq!(saved.my_sota_ref.as_deref(), Some("W7O/CC-001"));
+    assert_eq!(saved.pota_refs, ["US-0015", "US-10000"]);
+    assert_eq!(saved.sota_ref.as_deref(), Some("W7O/CC-002"));
+    assert!(op.app.form.spot_review.is_none());
+    assert_eq!(op.app.form.focused, crate::form::Field::Callsign);
+    op.ctrl('p');
+    op.press(F(7));
+    op.wait(stopped).await;
+    op.press(Esc);
 }
 
 async fn correct_visit(op: &mut Operator, id: &str) {

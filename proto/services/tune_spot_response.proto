@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package qsoripper.services;
+
+option csharp_namespace = "QsoRipper.Services";
+
+message TuneSpotResponse {
+  uint64 frequency_hz = 1;
+  // Empty means that the operator must set the radio mode.
+  string radio_mode = 2;
+}

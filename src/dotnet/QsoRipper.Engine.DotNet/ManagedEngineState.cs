@@ -344,6 +344,7 @@ internal sealed partial class ManagedEngineState
                 "station-profiles",
                 "activity-catalog",
                 "activation-sessions",
+                "spotting",
                 "runtime-config",
                 "rig-control",
                 "contest-calendar",
@@ -1835,7 +1836,32 @@ internal sealed partial class ManagedEngineState
         return snapshot;
     }
 
-    private static RigSnapshot BuildConfiguredRigSnapshotNoLock(RigControlSettings settings)
+    internal (IReadOnlyList<QsoRecord> History, string? Visit, bool Radio) SpotHistory(string callsign)
+    {
+        lock (_gate)
+        {
+            var history = Sync(_storage.Logbook.ListQsosAsync(new QsoListQuery { CallsignFilter = callsign }));
+            return (history, ActiveActivationNoLock()?.SessionId, _rigControl?.Enabled ?? (_rigControlMonitor is not null));
+        }
+    }
+
+    internal RigControlMonitor? TuneMonitor()
+    {
+        lock (_gate)
+        {
+            return _rigControl switch
+            {
+                null => _rigControlMonitor,
+                { Enabled: true } => ConfiguredRig(_rigControl),
+                _ => null,
+            };
+        }
+    }
+
+    private static RigSnapshot BuildConfiguredRigSnapshotNoLock(RigControlSettings settings) =>
+        ConfiguredRig(settings).CurrentSnapshot();
+
+    private static RigControlMonitor ConfiguredRig(RigControlSettings settings)
     {
         var host = settings.HasHost && !string.IsNullOrWhiteSpace(settings.Host)
             ? settings.Host
@@ -1849,11 +1875,9 @@ internal sealed partial class ManagedEngineState
         var staleThresholdMs = settings.HasStaleThresholdMs && settings.StaleThresholdMs > 0
             ? (int)settings.StaleThresholdMs
             : RigControlMonitor.DefaultStaleThresholdMs;
-        var monitor = new RigControlMonitor(
+        return new RigControlMonitor(
             new RigctldProvider(host, port, TimeSpan.FromMilliseconds(readTimeoutMs)),
             TimeSpan.FromMilliseconds(staleThresholdMs));
-
-        return monitor.CurrentSnapshot();
     }
 
     private static GetRigStatusResponse BuildRigStatusResponse(RigSnapshot snapshot, RigControlSettings? configuredSettings)

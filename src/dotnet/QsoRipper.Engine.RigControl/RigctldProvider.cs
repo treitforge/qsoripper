@@ -15,7 +15,7 @@ namespace QsoRipper.Engine.RigControl;
 /// Each <see cref="GetSnapshot"/> call opens a TCP connection, issues the required
 /// and supported optional commands on that socket, and closes it.
 /// </remarks>
-public sealed class RigctldProvider : IRigControlProvider
+public sealed partial class RigctldProvider : IRigControlProvider
 {
     /// <summary>Default rigctld host.</summary>
     public const string DefaultHost = "127.0.0.1";

@@ -75,6 +75,24 @@ internal static class SpotFeed
         MaxResponseContentBufferSize = 4_194_304,
     };
 
+    internal static async Task<byte[]> LoadAsync(Uri uri, string? path, CancellationToken ct, HttpClient? client = null)
+    {
+        if (path != null)
+        {
+            await using var file = File.OpenRead(path);
+            if (file.Length > Feed.MaxResponseContentBufferSize)
+            {
+                throw new InvalidDataException();
+            }
+            var bytes = new byte[file.Length];
+            await file.ReadExactlyAsync(bytes, ct);
+            return bytes;
+        }
+        using var response = await (client ?? Feed).GetAsync(uri, ct);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadAsByteArrayAsync(ct);
+    }
+
     internal static async Task<T> ReadAsync<T>(string program, Uri uri, string call, string mode, ulong hz, Func<byte[], T> parse, CancellationToken ct)
     {
         if (Environment.GetEnvironmentVariable($"QSORIPPER_{program}_SPOTS_ENABLED") != "1")
@@ -87,20 +105,8 @@ internal static class SpotFeed
         }
         try
         {
-            if (Environment.GetEnvironmentVariable($"QSORIPPER_{program}_SPOTS_FILE") is { } path)
-            {
-                await using var file = File.OpenRead(path);
-                if (file.Length > Feed.MaxResponseContentBufferSize)
-                {
-                    throw new InvalidDataException();
-                }
-                var bytes = new byte[file.Length];
-                await file.ReadExactlyAsync(bytes, ct);
-                return parse(bytes);
-            }
-            using var response = await Feed.GetAsync(uri, ct);
-            response.EnsureSuccessStatusCode();
-            return parse(await response.Content.ReadAsByteArrayAsync(ct));
+            var path = Environment.GetEnvironmentVariable($"QSORIPPER_{program}_SPOTS_FILE");
+            return parse(await LoadAsync(uri, path, ct));
         }
         catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException or IOException
             or InvalidDataException or UnauthorizedAccessException or ArgumentException or NotSupportedException)

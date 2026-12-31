@@ -11,6 +11,7 @@ internal static class CliHelpText
 
             Logbook:
               activation <command>             Manage POTA and SOTA visits, catalogs, and ADIF export
+              spots [all|pota|sota|dx]         Show current spots and feed status
               log <call> <band> <mode>         Log a QSO (e.g., log W1AW 20m FT8)
               get <local-id>                   Get a QSO by ID
               list [filters]                   List QSOs (--callsign, --band, --mode, --limit)
@@ -62,11 +63,21 @@ internal static class CliHelpText
     {
         return command switch
         {
+            "spots" => """
+                Usage: qsoripper-cli spots [all|pota|sota|dx] [filters] [--follow] [--json]
+                       qsoripper-cli spots status [--json]
+
+                Use --band 20m, --mode CW, --call JA*, --max-age 900, or --limit 100.
+                Age is in seconds (1 to 3600). The limit is 1 to 1000 rows.
+                Each update replaces the previous snapshot. Ctrl+C stops follow mode.
+                A mode with ? is inferred. A single ? means no mode is available.
+                Enable live sources on the engine. See docs/integrations/spotting.md.
+                """,
             "activation" => """
                 Usage: qsoripper-cli activation <command> [--json]
 
-                start pota <park> [parks...]    Start a visit. Put the operating site first.
-                start sota <summit>             Start a summit visit.
+                start pota <park> [refs...]     Start at the first park. You can add one summit.
+                start sota <summit> [parks...]  Start at the summit. You can add up to 32 parks.
                 status                          Show the active visit and QSO count.
                 stop [session-id]               Stop a visit without exporting or uploading.
                 resume <session-id>             Resume a stopped visit in its station profile.

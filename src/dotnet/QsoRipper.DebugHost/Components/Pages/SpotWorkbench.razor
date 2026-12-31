@@ -1,0 +1,211 @@
+@page "/spots"
+@using Grpc.Core
+@using QsoRipper.Services
+@using System.Globalization
+@implements IAsyncDisposable
+@inject GrpcClientFactory Clients
+@inject ProtoJsonService ProtoJson
+
+<PageTitle>Live Spots</PageTitle>
+<div class="d-flex flex-wrap gap-2 align-items-center justify-content-between mb-3">
+    <h1 class="mb-0">Live Spots</h1>
+    <div role="group" class="btn-group" aria-label="Spot source">
+        @foreach (var group in Groups)
+        {
+            <button type="button" class="btn @(selected == group ? "btn-primary" : "btn-outline-primary")"
+                    aria-pressed="@(selected == group ? "true" : "false")" @onclick="() => SelectGroup(group)">@group</button>
+        }
+    </div>
+</div>
+@if (error.Length != 0)
+{
+    <p class="alert alert-warning" role="status">@error</p>
+}
+@if (current is not null)
+{
+    <div class="d-flex flex-wrap gap-2 mb-2">
+        @foreach (var feed in current.Feeds)
+        {
+            <span class="feed @HealthClass(feed.Status)" title="@feed.Detail">
+                <strong>@ProtoEnumDisplay.ForSpotSource(feed.Source)</strong>
+                @ProtoEnumDisplay.ForFeedStatus(feed.Status)
+            </span>
+        }
+    </div>
+    @foreach (var feed in current.Feeds.Where(f => f.Detail.Length != 0))
+    {
+        <div class="small">@ProtoEnumDisplay.ForSpotSource(feed.Source) · @feed.Detail</div>
+    }
+    <div class="d-flex flex-wrap gap-2 align-items-center justify-content-between my-3">
+        <span class="text-muted">Updated @Utc(current.SampledAt) UTC · @current.Spots.Count @(current.Spots.Count == 1 ? "spot" : "spots")</span>
+        <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="() => Inspect(current)">Inspect snapshot</button>
+    </div>
+    @if (current.Spots.Count == 0)
+    {
+        <p role="status">No matching spots. Check the source settings on the engine.</p>
+    }
+    else
+    {
+        <div class="table-responsive">
+            <table class="table table-sm table-hover align-middle" aria-label="Current spots">
+                <thead>
+                    <tr><th>Call</th><th>Source</th><th class="text-end">kHz</th><th>Mode</th><th>Site or report</th><th>Age</th></tr>
+                </thead>
+                <tbody>
+                    @foreach (var spot in current.Spots)
+                    {
+                        <tr class="@(spot.Stale ? "table-warning" : "")">
+                            <td><button type="button" class="btn btn-link p-0 fw-bold" title="Inspect spot" @onclick="() => Inspect(spot)">@spot.Callsign</button></td>
+                            <td>
+                                @if (spot.Source == SpotSource.DxWeb)
+                                {
+                                    <a href="@($"https://www.spottedham.com/?q={Uri.EscapeDataString(spot.Callsign)}")" rel="noreferrer" target="_blank">SpottedHam</a>
+                                }
+                                else
+                                {
+                                    @ProtoEnumDisplay.ForSpotSource(spot.Source)
+                                }
+                            </td>
+                            <td class="text-end">@((spot.FrequencyHz / 1000m).ToString("0.###", CultureInfo.InvariantCulture))</td>
+                            <td>@(spot.Mode.Length == 0 ? "Unknown" : spot.Mode)
+                                @if (spot.ModeInferred)
+                                {
+                                    <small class="d-block">Inferred</small>
+                                }
+                            </td>
+                            <td class="description">
+                                <strong>@string.Join(", ", spot.References)</strong> @spot.SiteName
+                                <div class="small">@spot.Spotter @spot.Comment</div>
+                            </td>
+                            <td>@(spot.AgeSeconds)s @if (spot.Stale) { <strong>Stale</strong> }</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+}
+else if (error.Length == 0)
+{
+    <p role="status">Connecting to the engine...</p>
+}
+@if (payload is not null)
+{
+    <div class="d-flex justify-content-between align-items-center my-2">
+        <strong>@messageType · @payload.ByteCount bytes</strong>
+        <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="() => payload = null">Close inspector</button>
+    </div>
+    <PayloadCard Title="Protobuf JSON" Payload="@payload.Json" />
+    <details class="mt-2"><summary>Wire bytes (Base64)</summary><pre class="payload-view">@payload.Base64</pre></details>
+}
+
+@code {
+    private static readonly string[] Groups = ["All", "POTA", "SOTA", "DX"];
+    private readonly CancellationTokenSource lifetime = new();
+    private CancellationTokenSource? activeStream;
+    private Task? receive;
+    private string selected = "All";
+    private string error = "";
+    private string messageType = "";
+    private SpotSnapshot? current;
+    private ProtoPayloadView? payload;
+
+    private static string Utc(Timestamp time) => time.ToDateTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+
+    private static string HealthClass(SpotFeedStatus status) => status switch
+    {
+        SpotFeedStatus.Connected => "healthy",
+        SpotFeedStatus.Error or SpotFeedStatus.Disconnected => "unavailable",
+        _ => "",
+    };
+
+    private void Inspect(IMessage message)
+    {
+        messageType = message.Descriptor.FullName;
+        payload = ProtoJson.Describe(message);
+    }
+
+    protected override void OnAfterRender(bool firstRender)
+    {
+        if (firstRender)
+        {
+            receive = ReceiveAsync(lifetime.Token);
+        }
+    }
+
+    private void SelectGroup(string group)
+    {
+        if (selected != group)
+        {
+            selected = group;
+            payload = null;
+            current = null;
+            error = "";
+            activeStream?.Cancel();
+        }
+    }
+
+    private async Task ReceiveAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            activeStream = attempt;
+            var filter = new SpotFilter();
+            switch (selected)
+            {
+                case "POTA": filter.Sources.Add(SpotSource.Pota); break;
+                case "SOTA": filter.Sources.Add(SpotSource.Sota); break;
+                case "DX": filter.Sources.Add(SpotSource.DxWeb); filter.Sources.Add(SpotSource.DxCluster); break;
+            }
+            try
+            {
+                var client = new SpottingService.SpottingServiceClient(Clients.GetOrCreateChannel());
+                using var stream = client.StreamSpots(new StreamSpotsRequest { Filter = filter }, cancellationToken: attempt.Token);
+                await foreach (var frame in stream.ResponseStream.ReadAllAsync(attempt.Token))
+                {
+                    if (attempt.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    current = frame.Snapshot;
+                    error = "";
+                    StateHasChanged();
+                }
+            }
+            catch (Exception ex) when (ex is RpcException or InvalidOperationException or OperationCanceledException or IOException)
+            {
+                if (ex is RpcException { StatusCode: StatusCode.Unimplemented })
+                {
+                    error = "This engine does not support live spots.";
+                }
+            }
+            if (!attempt.IsCancellationRequested)
+            {
+                current = null;
+                if (error.Length == 0)
+                {
+                    error = "Spot stream unavailable. Retrying in five seconds.";
+                }
+                StateHasChanged();
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), attempt.Token);
+                }
+                catch (OperationCanceledException) when (attempt.IsCancellationRequested)
+                {
+                }
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await lifetime.CancelAsync();
+        if (receive is not null)
+        {
+            await receive;
+        }
+        lifetime.Dispose();
+    }
+}

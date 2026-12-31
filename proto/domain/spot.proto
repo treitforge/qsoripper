@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package qsoripper.domain;
+
+option csharp_namespace = "QsoRipper.Domain";
+
+import "domain/band.proto";
+import "domain/geo_point.proto";
+import "domain/spot_source.proto";
+import "google/protobuf/timestamp.proto";
+
+// One observation. Provider mode tokens can be absent or more specific than ADIF modes.
+message Spot {
+  SpotSource source = 1;
+  string callsign = 2;
+  uint64 frequency_hz = 3;
+  Band band = 4;
+  string mode = 5;
+  bool mode_inferred = 6;
+  google.protobuf.Timestamp spotted_at = 7;
+  string spotter = 8;
+  string comment = 9;
+  repeated string references = 10;
+  string site_name = 11;
+  string grid = 12;
+  GeoPoint position = 13;
+  optional double distance_km = 14;
+  optional double bearing_deg = 15;
+  uint32 age_seconds = 16;
+  bool stale = 17;
+}

@@ -50,7 +50,7 @@ public sealed partial class ActivityCatalogTests
             r => r.Notes = "a\0b",
             r => r.References.Clear(),
             r => r.References.AddRange(Enumerable.Repeat("US-9999", 30)),
-            r => r.References.Add("W7O/CC-001"),
+            r => r.References.AddRange(["W7O/CC-001", "W7O/CC-002"]),
             r => r.References.Add("ÚS-0001"),
         })
         {
@@ -63,6 +63,32 @@ public sealed partial class ActivityCatalogTests
         await Status(StatusCode.InvalidArgument, () => service.SetQsoActivation(new(), _context));
         await Status(StatusCode.NotFound, () => service.GetActivation(new() { SessionId = Guid.NewGuid().ToString("D") }, _context));
         Assert.Empty((await service.ListActivations(new(), _context)).Sessions);
+    }
+
+    [Theory]
+    [InlineData(ActivityProgram.Pota, "US-0001", "W7O/CC-001")]
+    [InlineData(ActivityProgram.Sota, "W7O/CC-001", "US-0001")]
+    public void JointVisitKeepsBothProgramsOnOneContact(ActivityProgram program, string first, string second)
+    {
+        var start = ActivationRules.Normalize(new StartActivationRequest
+        {
+            Program = program,
+            OperationId = Guid.NewGuid().ToString("D"),
+            References = { first, second, "US-0002" },
+        });
+        var session = ActivationRules.Create(new StationProfile { StationCallsign = "K7TST" }, start, null);
+        Assert.Equal(first, session.StationSnapshot.ActivityLocation.Reference);
+        var contact = new QsoRecord { PotaRefs = { "US-0015" }, SotaRef = "W7O/CC-002" };
+        ActivationRules.Link(contact, session, false);
+        Assert.Equal(["US-0001", "US-0002"], contact.MyPotaRefs.ToArray());
+        Assert.Equal("W7O/CC-001", contact.MySotaRef);
+        Assert.Equal(session.SessionId, contact.ActivationSessionId);
+        Assert.Equal("US-0015", Assert.Single(contact.PotaRefs));
+        Assert.Equal("W7O/CC-002", contact.SotaRef);
+        contact.MySotaRef = "W7O/CC-009";
+        Assert.Throws<InvalidOperationException>(() => ActivationRules.Link(contact, session, false));
+        ActivationRules.Link(contact, session, true);
+        Assert.Equal("W7O/CC-001", contact.MySotaRef);
     }
 
     [Fact]

@@ -28,7 +28,7 @@ internal static class UxCaptureRunner
     public static MainWindow CreateWindow(IClassicDesktopStyleApplicationLifetime desktop, UxCaptureOptions options)
     {
         var fixture = UxCaptureFixture.Load(options.FixturePath);
-        var portable = options.Scenario is "portable" or "portable-edit" or "portable-visits" or "portable-assign" or "portable-reopen";
+        var portable = options.Scenario is "portable" or "portable-edit" or "portable-visits" or "portable-assign" or "portable-reopen" or "live-spots";
         var engine = new UxFixtureEngineClient(fixture) { Activities = portable ? new UxActivityClient() : null };
         var viewModel = new MainWindowViewModel(engine);
         var window = new MainWindow
@@ -177,6 +177,17 @@ internal static class UxCaptureRunner
         UxCaptureOptions options, MainWindowViewModel viewModel, UxFixtureEngineClient engine, MainWindow window)
     {
         await viewModel.RefreshActivationAsync();
+        if (options.Scenario == "live-spots")
+        {
+            window.RaiseEvent(new KeyEventArgs
+            {
+                RoutedEvent = InputElement.KeyDownEvent,
+                Key = Key.O,
+                KeyModifiers = KeyModifiers.Control,
+            });
+            await WaitForRenderAsync();
+            return null;
+        }
         if (options.Scenario == "portable-reopen")
         {
             viewModel.IsInspectorOpen = true;
@@ -293,6 +304,10 @@ internal static class UxCaptureRunner
 
     private static Visual ResolveTarget(MainWindow window, string targetName)
     {
+        if (string.Equals(targetName, "LiveSpotWindow", StringComparison.OrdinalIgnoreCase))
+        {
+            return window.OwnedWindows.OfType<LiveSpotWindow>().Single();
+        }
         if (string.Equals(targetName, "ActivationWindow", StringComparison.OrdinalIgnoreCase))
         {
             return window.OwnedWindows.OfType<ActivationWindow>().Single();

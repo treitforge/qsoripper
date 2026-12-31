@@ -6,6 +6,7 @@ mod qrz_secret_store;
 mod repair;
 mod runtime_config;
 mod setup;
+mod spotting;
 mod station_profile_support;
 mod sync;
 mod sync_scheduler;
@@ -190,6 +191,7 @@ where
         .add_service(ActivityCatalogServiceServer::new(catalog_service.clone()))
         .add_service(PotaSpotServiceServer::new(pota_spots::Spots))
         .add_service(SotaSpotServiceServer::new(pota_spots::Spots))
+        .add_service(spotting::service(runtime_config.clone()))
         .add_service(ActivationServiceServer::new(catalog_service))
         .add_service(CwServiceServer::new(cw_service))
         .add_service(DeveloperControlServiceServer::new(
@@ -1669,6 +1671,7 @@ const RUST_ENGINE_CAPABILITIES: &[&str] = &[
     "station-profiles",
     "activity-catalog",
     "activation-sessions",
+    "spotting",
     "runtime-config",
     "rig-control",
     "contest-calendar",

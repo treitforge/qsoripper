@@ -229,7 +229,7 @@ internal static class ActivationCommand
     private static string Name(ActivityProgram program) => program == ActivityProgram.Pota ? "POTA" : "SOTA";
 
     private static string Heading(ActivationSession session) =>
-        $"{(session.Status == ActivationStatus.Active ? "Active" : "Stopped")} {Name(session.Program)} {string.Join(',', session.References)}";
+        $"{(session.Status == ActivationStatus.Active ? "Active" : "Stopped")} {PortableEntry.ProgramLabel(session)} {string.Join(',', session.References)}";
 
     private static string Time(Google.Protobuf.WellKnownTypes.Timestamp? value) =>
         value?.ToDateTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture) ?? "-";

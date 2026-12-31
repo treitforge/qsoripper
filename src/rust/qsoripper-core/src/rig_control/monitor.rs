@@ -41,18 +41,38 @@ impl RigControlMonitor {
 
     /// Return the current snapshot, refreshing when stale or missing.
     pub async fn current_snapshot(&self) -> RigSnapshot {
-        if let Some(cached) = self.state.read().await.clone() {
+        if let Some(cached) = self.state.read().await.as_ref() {
             if cached.fetched_monotonic.elapsed() < self.stale_threshold {
                 return cached.snapshot.clone();
             }
         }
 
-        self.refresh_snapshot().await
+        self.sample(false).await
+    }
+
+    /// Send once. A lost response can mean the frequency changed, so discard the old sample.
+    /// # Errors
+    /// Returns the provider error when the operation is disabled or fails.
+    pub async fn tune(&self, hz: u64, mode: &str) -> Result<(), super::RigControlProviderError> {
+        let mut cache = self.state.write().await;
+        *cache = None;
+        self.provider.tune(hz, mode).await
     }
 
     /// Force a refresh and return the latest available snapshot.
     pub async fn refresh_snapshot(&self) -> RigSnapshot {
-        let cached = self.state.read().await.clone();
+        self.sample(true).await
+    }
+
+    async fn sample(&self, force: bool) -> RigSnapshot {
+        // Keep reads and writes in order. A poll that started before tuning must not restore the old frequency.
+        let mut cache = self.state.write().await;
+        if let Some(recent) = cache
+            .as_ref()
+            .filter(|sample| !force && sample.fetched_monotonic.elapsed() < self.stale_threshold)
+        {
+            return recent.snapshot.clone();
+        }
 
         match self.provider.get_snapshot().await {
             Ok(mut snapshot) => {
@@ -63,11 +83,11 @@ impl RigControlMonitor {
                     snapshot: snapshot.clone(),
                     fetched_monotonic: Instant::now(),
                 };
-                *self.state.write().await = Some(cached_snapshot);
+                *cache = Some(cached_snapshot);
                 snapshot
             }
             Err(error) => {
-                if let Some(cached) = cached {
+                if let Some(cached) = cache.as_ref() {
                     let mut snapshot = cached.snapshot.clone();
                     snapshot.status = RigConnectionStatus::Error as i32;
                     snapshot.error_message = Some(error.to_string());
@@ -111,6 +131,37 @@ mod tests {
     #[derive(Clone)]
     struct FakeProvider {
         result: Result<RigSnapshot, RigControlProviderError>,
+    }
+
+    #[tokio::test]
+    async fn pre_tune_poll_cannot_repopulate_the_cache_after_a_write() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Radio(AtomicU64);
+
+        #[tonic::async_trait]
+        impl RigControlProvider for Radio {
+            async fn get_snapshot(&self) -> Result<RigSnapshot, RigControlProviderError> {
+                let frequency_hz = self.0.load(Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(RigSnapshot {
+                    frequency_hz,
+                    ..RigSnapshot::default()
+                })
+            }
+            async fn tune(&self, hz: u64, _: &str) -> Result<(), RigControlProviderError> {
+                self.0.store(hz, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let monitor = RigControlMonitor::new(
+            Arc::new(Radio(AtomicU64::new(7_060_000))),
+            Duration::from_secs(60),
+        );
+        let (_, result) =
+            tokio::join!(biased; monitor.refresh_snapshot(), monitor.tune(14_250_000, "USB"));
+        result.unwrap();
+        assert_eq!(monitor.current_snapshot().await.frequency_hz, 14_250_000);
     }
 
     #[tonic::async_trait]

@@ -22,6 +22,37 @@ internal sealed partial class MainWindow
 
     private void OnActivationClick(object? sender, RoutedEventArgs e) => OpenActivations(sender, e);
 
+    private async void OnLiveSpotsClick(object? sender, RoutedEventArgs e)
+    {
+        if (_viewModel is not { } main || main.IsWizardOpen || main.IsEngineSwitching ||
+            OwnedWindows.OfType<LiveSpotWindow>().Any(w => w.IsVisible) ||
+            (IsAnyOverlayOpen(includeInspector: false) && !main.IsFullQsoCardOpen))
+        {
+            return;
+        }
+        var focus = FocusManager?.GetFocusedElement();
+        using var model = main.OpenLiveSpots();
+        if (model is null)
+        {
+            main.Logger.LogStatusText = "This engine does not support live spots.";
+            return;
+        }
+        var window = new LiveSpotWindow { DataContext = model };
+        await window.ShowDialog(this);
+        if (!model.Prepared)
+        {
+            focus?.Focus();
+        }
+        else if (main.IsFullQsoCardOpen)
+        {
+            FocusFullQsoCard();
+        }
+        else
+        {
+            main.Logger.FocusLogger();
+        }
+    }
+
     private async void OpenActivations(object? sender, EventArgs e)
     {
         if (_viewModel is not { } main || main.IsWizardOpen || main.IsEngineSwitching || OwnedWindows.OfType<ActivationWindow>().Any(w => w.IsVisible) ||

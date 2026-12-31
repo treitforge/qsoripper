@@ -1,3 +1,4 @@
+use qsoripper_core::spotting::{frequency, read_feed, stamp};
 use qsoripper_core::{
     domain::activity::{valid_pota, valid_sota},
     proto::qsoripper::services::{
@@ -6,8 +7,8 @@ use qsoripper_core::{
     },
 };
 use serde_json::Value;
-use std::{collections::BTreeSet, time::Duration};
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use std::collections::BTreeSet;
+use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 
 pub(crate) struct Spots;
@@ -72,78 +73,12 @@ async fn feed(
             "Specify callsign, frequency and mode",
         ));
     }
-    if let Some(path) = std::env::var_os(format!("QSORIPPER_{program}_SPOTS_FILE")) {
-        return tokio::task::spawn_blocking(move || {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            std::fs::File::open(path)?
-                .take(4_194_305)
-                .read_to_end(&mut bytes)?;
-            Ok::<_, std::io::Error>(bytes)
-        })
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())
-        .and_then(|bytes| {
-            if bytes.len() > 4_194_304 {
-                return Err(unavailable());
-            }
-            serde_json::from_slice(&bytes).map_err(|_| unavailable())
-        });
-    }
-    let mut response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| unavailable())?
-        .get(url)
-        .send()
+    let path =
+        std::env::var_os(format!("QSORIPPER_{program}_SPOTS_FILE")).map(std::path::PathBuf::from);
+    let data = read_feed(url, path.as_deref())
         .await
         .map_err(|_| unavailable())?;
-    if !response.status().is_success() {
-        return Err(unavailable());
-    }
-    let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-        if data.len() + chunk.len() > 4_194_304 {
-            return Err(unavailable());
-        }
-        data.extend_from_slice(&chunk);
-    }
     serde_json::from_slice(&data).map_err(|_| unavailable())
-}
-
-fn stamp(value: &str) -> Option<OffsetDateTime> {
-    OffsetDateTime::parse(value, &Rfc3339)
-        .or_else(|_| OffsetDateTime::parse(&format!("{value}Z"), &Rfc3339))
-        .ok()
-}
-
-fn frequency(freq: &Value, places: u32) -> Option<u64> {
-    let number = freq
-        .as_str()
-        .map_or_else(|| freq.to_string(), |s| s.trim().to_owned());
-    let (whole, fraction) = number.split_once('.').unwrap_or((&number, ""));
-    let fraction = fraction.trim_end_matches('0');
-    let digits = u32::try_from(fraction.len()).ok()?;
-    if digits > places
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let sub = if fraction.is_empty() {
-        0
-    } else {
-        fraction.parse::<u64>().ok()?
-    };
-    whole
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(10u64.pow(places))?
-        .checked_add(sub * 10u64.pow(places - digits))
 }
 
 fn summits(rows: &[Value], query: &MatchSotaSpotRequest, now: OffsetDateTime) -> Vec<String> {

@@ -69,6 +69,10 @@ async fn activation_validates_inputs_before_writing() -> TestResult {
             ..start()
         },
         StartActivationRequest {
+            references: vec!["US-0001".into(), "W7O/CC-001".into(), "W7O/CC-002".into()],
+            ..start()
+        },
+        StartActivationRequest {
             references: vec!["ÚS-0001".into()],
             ..start()
         },
@@ -416,5 +420,53 @@ async fn activation_offline_summit_and_historical_membership_do_not_rewrite_loca
         .into_inner();
     assert_eq!(members.next().await.ok_or("membership")??.qso, Some(saved));
     assert!(members.next().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn joint_visit_keeps_both_programs_on_one_contact() -> TestResult {
+    use qsoripper_core::application::activation::link;
+    for (program, first, second) in [
+        (Pota, "US-0001", "W7O/CC-001"),
+        (Sota, "W7O/CC-001", "US-0001"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let engine = service(dir.path(), true)?;
+        let request = StartActivationRequest {
+            program: program.into(),
+            references: vec![first.into(), second.into(), "US-0002".into()],
+            ..start()
+        };
+        let visit = engine
+            .start_activation(Request::new(request))
+            .await?
+            .into_inner()
+            .session
+            .ok_or("missing visit")?;
+        let location = visit
+            .station_snapshot
+            .as_ref()
+            .and_then(|s| s.activity_location.as_ref())
+            .ok_or("location")?;
+        assert_eq!(location.reference, first);
+        let mut contact = qsoripper_core::proto::qsoripper::domain::QsoRecord {
+            pota_refs: vec!["US-0015".into()],
+            sota_ref: Some("W7O/CC-002".into()),
+            ..Default::default()
+        };
+        link(&mut contact, &visit, false)?;
+        assert_eq!(contact.my_pota_refs, ["US-0001", "US-0002"]);
+        assert_eq!(contact.my_sota_ref.as_deref(), Some("W7O/CC-001"));
+        assert_eq!(
+            contact.activation_session_id.as_ref(),
+            Some(&visit.session_id)
+        );
+        assert_eq!(contact.pota_refs, ["US-0015"]);
+        assert_eq!(contact.sota_ref.as_deref(), Some("W7O/CC-002"));
+        contact.my_sota_ref = Some("W7O/CC-009".into());
+        assert!(link(&mut contact, &visit, false).is_err());
+        link(&mut contact, &visit, true)?;
+        assert_eq!(contact.my_sota_ref.as_deref(), Some("W7O/CC-001"));
+    }
     Ok(())
 }

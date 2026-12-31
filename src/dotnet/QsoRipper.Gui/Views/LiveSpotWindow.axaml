@@ -1,0 +1,67 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:QsoRipper.Gui.ViewModels"
+        x:Class="QsoRipper.Gui.Views.LiveSpotWindow"
+        x:DataType="vm:LiveSpotPanelViewModel" x:CompileBindings="True"
+        AutomationProperties.AutomationId="LiveSpotWindow"
+        Title="POTA / SOTA spots" Width="940" Height="570" MinWidth="810" MinHeight="430"
+        WindowStartupLocation="CenterOwner">
+  <Window.Styles>
+    <Style Selector="TextBlock.label">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Opacity" Value="0.8" />
+    </Style>
+    <Style Selector="ListBoxItem">
+      <Setter Property="Padding" Value="10,7" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    </Style>
+  </Window.Styles>
+  <Grid Margin="18,14" RowDefinitions="Auto,Auto,*,Auto,Auto,Auto" RowSpacing="9">
+    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="24">
+      <TextBlock Text="Activator spots" FontSize="19" FontWeight="SemiBold" VerticalAlignment="Center" />
+      <TextBlock Grid.Column="1" Text="{Binding FeedStatus}" VerticalAlignment="Center" />
+      <Button Grid.Column="2" x:Name="RefreshButton" Content="Refresh   F5" Click="Refresh" IsEnabled="{Binding !Busy}" />
+    </Grid>
+    <Grid Grid.Row="1" ColumnDefinitions="59,64,123,108,84,*,124,48" Margin="12,4,16,0">
+      <TextBlock Text="UTC" Classes="label" />
+      <TextBlock Grid.Column="1" Text="Feed" Classes="label" />
+      <TextBlock Grid.Column="2" Text="Callsign" Classes="label" />
+      <TextBlock Grid.Column="3" Text="MHz" Classes="label" />
+      <TextBlock Grid.Column="4" Text="Mode" Classes="label" />
+      <TextBlock Grid.Column="5" Text="Site" Classes="label" />
+      <TextBlock Grid.Column="6" Text="From station" Classes="label" />
+    </Grid>
+    <ListBox Grid.Row="2" x:Name="SpotList" ItemsSource="{Binding Rows}" SelectedItem="{Binding Selected, Mode=TwoWay}"
+             AutomationProperties.Name="POTA and SOTA spots" IsEnabled="{Binding !Busy}"
+             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+      <ListBox.ItemTemplate>
+        <DataTemplate x:DataType="vm:LiveSpotRow">
+          <Grid ColumnDefinitions="59,64,123,108,84,*,124,48">
+            <TextBlock Text="{Binding Time}" />
+            <TextBlock Grid.Column="1" Text="{Binding Program}" />
+            <TextBlock Grid.Column="2" Text="{Binding Report.Callsign}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" />
+            <TextBlock Grid.Column="3" Text="{Binding Frequency}" />
+            <TextBlock Grid.Column="4" Text="{Binding Mode}" TextTrimming="CharacterEllipsis" />
+            <TextBlock Grid.Column="5" Text="{Binding Sites}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Sites}" />
+            <TextBlock Grid.Column="6" Text="{Binding Direction}" />
+            <TextBlock Grid.Column="7" Text="{Binding State}" FontWeight="SemiBold" />
+          </Grid>
+        </DataTemplate>
+      </ListBox.ItemTemplate>
+    </ListBox>
+    <StackPanel Grid.Row="3" Spacing="4">
+      <TextBlock Text="{Binding Selected.Report.SiteName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+      <TextBlock Text="{Binding Selected.Report.Comment}" Classes="label" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Selected.Report.Comment}" />
+      <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" />
+      <CheckBox Content="{Binding PairLabel}" IsVisible="{Binding CanPair}" IsChecked="{Binding IncludeCompanion, Mode=TwoWay}" />
+      <TextBlock Text="{Binding Notice}" TextWrapping="Wrap" FontWeight="SemiBold" />
+    </StackPanel>
+    <Border Grid.Row="4" Height="1" Background="{DynamicResource SystemControlForegroundBaseMediumLowBrush}" />
+    <Grid Grid.Row="5" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="9">
+      <TextBlock Text="Prepare fills the form. Save the QSO in the log." Classes="label" TextWrapping="Wrap" VerticalAlignment="Center" />
+      <Button Grid.Column="1" Content="Close   Esc" Click="ReturnToLog" />
+      <Button Grid.Column="2" Content="Tune radio   F6" x:Name="TuneButton" Click="Tune" IsEnabled="{Binding CanTune}" />
+      <Button Grid.Column="3" Content="Prepare QSO   Enter" Classes="accent" x:Name="PrepareButton" Click="Prepare" IsEnabled="{Binding CanPrepare}" />
+    </Grid>
+  </Grid>
+</Window>

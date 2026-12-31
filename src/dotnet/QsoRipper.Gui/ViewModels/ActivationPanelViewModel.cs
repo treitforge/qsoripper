@@ -54,7 +54,7 @@ internal sealed partial class ActivationPanelViewModel(IActivityClient client, Q
     public bool HasActive => Active is not null;
     public bool EditingContact => card?.IsEditingExisting == true;
     public string ContactLabel => EditingContact ? $"{card!.WorkedCallsign}   {card.ActivationLabel}" : "";
-    public string ReferencePrompt => ProgramIndex == 0 ? "US-0001,US-0002" : "W7O/CC-001";
+    public string ReferencePrompt => ProgramIndex == 0 ? "US-0001,US-0002 (optional summit)" : "W7O/CC-001 (optional parks)";
     public bool HasConfirmation => Confirmation.Length > 0;
     public bool CanResume => !HasActive && SelectedVisit?.Session.Status == ActivationStatus.Closed;
     public bool CanDetach => card?.ActivityContact?.HasActivationSessionId == true;
@@ -68,7 +68,7 @@ internal sealed partial class ActivationPanelViewModel(IActivityClient client, Q
     private CancellationToken Token => _lifetime.Token;
 
     internal static string Heading(ActivationSession session) =>
-        $"{(session.Status == ActivationStatus.Active ? "Active" : "Stopped")}  {(session.Program == ActivityProgram.Pota ? "POTA" : "SOTA")}  {string.Join(',', session.References)}";
+        $"{(session.Status == ActivationStatus.Active ? "Active" : "Stopped")}  {PortableEntry.ProgramLabel(session)}  {string.Join(',', session.References)}";
 
     internal static string Summary(ActivationSession visit, ulong? count, DateTime now, bool compact = false)
     {
@@ -77,7 +77,7 @@ internal sealed partial class ActivationPanelViewModel(IActivityClient client, Q
         { elapsed = TimeSpan.Zero; }
         var total = count?.ToString(CultureInfo.InvariantCulture) ?? "?";
         var heading = compact && visit.References.Count > 2
-            ? $"Active  POTA  {visit.References[0]} +{visit.References.Count - 1}" : Heading(visit);
+            ? $"Active  {PortableEntry.ProgramLabel(visit)}  {visit.References[0]} +{visit.References.Count - 1}" : Heading(visit);
         return $"{heading}   {(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}   {total} {(count == 1 ? "QSO" : "QSOs")}";
     }
 
@@ -274,8 +274,16 @@ internal sealed partial class ActivationPanelViewModel(IActivityClient client, Q
     {
         if (SelectedSite is not { } selected)
         { return; }
-        References = Program == ActivityProgram.Sota || string.IsNullOrWhiteSpace(References) ? selected.Reference
-            : string.Join(',', References.Split(',', StringSplitOptions.TrimEntries).Append(selected.Reference).Distinct(StringComparer.OrdinalIgnoreCase));
+        if (Program == ActivityProgram.Sota)
+        {
+            References = PortableEntry.TryParse(References, out var parks, out _, out _)
+                ? string.Join(',', parks.Prepend(selected.Reference)) : selected.Reference;
+        }
+        else
+        {
+            References = string.IsNullOrWhiteSpace(References) ? selected.Reference
+                : string.Join(',', References.Split(',', StringSplitOptions.TrimEntries).Append(selected.Reference).Distinct(StringComparer.OrdinalIgnoreCase));
+        }
     }
 
     [RelayCommand]
@@ -347,7 +355,7 @@ internal sealed partial class ActivationPanelViewModel(IActivityClient client, Q
         {
             request.SessionId = target.Session.SessionId;
             request.ReplaceLocalReferences = true;
-            Confirmation = $"Assign {contact.WorkedCallsign} to {string.Join(',', target.Session.References)}? Replace local references for this program. The original station snapshot stays unchanged.";
+            Confirmation = $"Assign {contact.WorkedCallsign} to {string.Join(',', target.Session.References)}? Replace local references for the listed programs. The original station snapshot stays unchanged.";
         }
         else
         { Confirmation = $"Detach {contact.WorkedCallsign}? Keep its local references."; }

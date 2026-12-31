@@ -947,6 +947,7 @@ Returns the most recent normalized logging snapshot from the rig.
 
 - With rig tracking on, a new QSO uses the latest complete, supported rig snapshot.
 - The client updates transmit frequency, band, and mode together. Callsign entry does not stop tracking.
+- A contact prepared from a spot keeps its operating fields until the operator saves or clears the draft.
 - An incomplete or unsupported snapshot does not change these three values.
 - If the rig disconnects, the draft keeps its current values.
 - With rig tracking off, the operator can set these values manually.
@@ -984,7 +985,9 @@ Direct contention causes VFO changes, frequency drift, and PTT conflicts.
 The supported topology uses one independently installed CatHub daemon.
 CatHub owns the radio serial port.
 It supplies a separate native-protocol endpoint to each client.
-The engine points `RigctldProvider` at a read-only Hamlib NET endpoint.
+For polling, point `RigctldProvider` at a read-only Hamlib NET endpoint.
+Optional spot tuning requires an endpoint that accepts frequency and mode changes.
+See section 3.17 for the two enable conditions.
 `QSORIPPER_RIGCTLD_HOST` and `QSORIPPER_RIGCTLD_PORT` identify this endpoint.
 CatHub can also serve HDSDR, N1MM, ARCP-590, WSJT-X, and Log4OM.
 
@@ -1876,7 +1879,11 @@ Return `FAILED_PRECONDITION` if these conditions are absent.
 Use nonzero UUIDs with hyphens for session and operation IDs.
 Return `INVALID_ARGUMENT` for invalid input and `NOT_FOUND` for an unknown session or contact.
 
-For `StartActivation`, supply a new `operation_id`, one program, and 1 to 32 park references or one summit reference.
+For `StartActivation`, supply a new `operation_id`, a primary program, and at least one local reference.
+Include up to 32 parks and one summit.
+The first reference must match the primary program.
+Only this reference supplies the operating location.
+Keep one session ID when both programs apply to the visit.
 Use the reference rules in section 3.2.
 Use at most 64 ASCII bytes per input reference.
 Remove duplicate parks after normalization and keep the first occurrence.
@@ -1904,7 +1911,9 @@ Ignore a client-supplied session ID on create.
 For `LogQso` and the first successful `LogQsoOnce`, read the active session for the current context.
 Copy its ID, station snapshot, and local references to the new QSO in the same write.
 Use `my_pota_refs` for POTA and `my_sota_ref` for SOTA.
-Keep the other program and the worked references independent.
+Apply both fields for a combined visit.
+Keep local references for programs outside the visit.
+Keep the worked references independent.
 Never read the catalog on the save path.
 Replays keep the original link, even when a different session is active.
 
@@ -1923,7 +1932,7 @@ Return `ABORTED` if the expected link differs or a concurrent change prevents th
 
 Accept an active or closed target session with the same station callsign.
 Use its local references.
-Require `replace_local_references` to replace conflicting local references for its program.
+Require `replace_local_references` to replace conflicting local references for any program in the visit.
 Return `FAILED_PRECONDITION` for a station mismatch, a reference conflict, or a contact in trash.
 Keep the original station snapshot and worked fields.
 Detach keeps the recorded local references.
@@ -2007,6 +2016,112 @@ Each service requires its own enable flag.
 Read the file on each request.
 Return `UNAVAILABLE` if the file cannot be read or parsed.
 Never fall back to the network when a file is specified.
+
+### 3.17 SpottingService
+
+The [service contract](../../proto/services/spotting_service.proto) applies to both engines.
+See [spot settings](../integrations/spotting.md) for the sources, defaults, and operator controls.
+The engine owns one monitor per process.
+It starts each enabled provider independently.
+All sources are disabled by default.
+No logbook operation waits for an external feed.
+
+`GetSpots` returns a snapshot.
+`GetDxSpots`, `GetPotaSpots`, and `GetSotaSpots` restrict the same query to the specified sources.
+`GetSpotFeedStatus` returns the state and last success time of each source.
+A failure must not disclose an endpoint, a file path, or the provider response.
+`StreamSpots` sends a full snapshot immediately, after changes, and at least every 15 seconds for a responsive reader.
+Slow readers can skip intermediate snapshots.
+Replace the previous snapshot after each message.
+Close the subscription when the caller cancels it.
+
+Combine all filter fields with AND.
+Combine selected sources with OR.
+Compare the band and mode exactly.
+Ignore case in the mode and callsign.
+Match the complete callsign, including portable suffixes.
+The pattern supports `*` for zero or more characters and `?` for one character.
+Accept at most 32 ASCII pattern characters, 16 mode characters, and four source values.
+Zero selects a maximum age of 3,600 seconds and a limit of 200 rows.
+Return `INVALID_ARGUMENT` for invalid filters, conflicting sources, limits above 1,000, or ages above 3,600 seconds.
+
+Keep the newest 512 observations per source in memory.
+Replace an HTTP batch on success, including an empty batch.
+Retain the last good batch on failure.
+Mark reports stale when their source loses its connection or their age reaches 900 seconds.
+Exclude future reports and reports at or beyond the specified maximum age.
+Sort by descending UTC time, then source, callsign, frequency, and ordered references.
+Apply filters before duplicate removal.
+For the same callsign, exact Hz and ordered references, omit observations less than 120 whole seconds older than the last retained observation.
+This rule combines duplicate DX reports from TCP and HTTP.
+It preserves separate bands, parks, and summits.
+Two reports do not establish that the station made a contact.
+
+Use the time and frequency units in sections 3.15 and 3.16.
+Honor invalid and expired park records and summit QRT reports.
+Keep the primary park first, then the other distinct parks in source order.
+Retain the site name, grid, position, spotter, and comment when supplied.
+Limit display text to 128, 32, and 256 characters for names, spotters, and comments respectively.
+Remove control characters.
+If the mode is missing, use one unambiguous token from the bounded vocabulary in the [operator guide](../integrations/spotting.md).
+Set `mode_inferred` for this case.
+Otherwise, leave the missing mode empty.
+Use the effective station position, including the active visit, and the target position for distance and initial bearing.
+Use a valid grid center when coordinates are unavailable.
+Omit results if the positions are unknown.
+
+#### Spot selection
+
+`GetSpotContext` accepts a POTA or SOTA report from a snapshot.
+Return `INVALID_ARGUMENT` for a malformed selection.
+Match the source, complete callsign, frequency in Hz, timestamp, ordered references, mode, and mode origin.
+Derive the band from the frequency.
+Use the engine clock and feed health to check freshness.
+Ignore the age, stale flag, and position from the client.
+Set `current` only for a matching report from a connected feed with an age below 900 seconds.
+An older report can still supply fields for manual entry.
+
+For a current report, look for one current report from the other program.
+Match the callsign, frequency, and nonempty mode exactly.
+The two ages must differ by less than 120 whole seconds.
+Return `companion` only for one match.
+The operator must select this second report before the client adds its references.
+One contact can have both worked programs and both local programs.
+
+Use active QSO records for the complete callsign to set `worked_before`.
+Return the active session ID if available.
+Set `worked_this_visit` for a contact in this session.
+During a visit, set `possible_duplicate` for a contact on the same band and mode in the active session.
+Without a visit, require the same UTC day, band, mode, and at least one shared worked reference.
+An unknown mode cannot establish a duplicate.
+The client must keep the references editable and preserve manual corrections.
+Only an explicit save can create a QSO.
+The normal save rules supply the local references and session link.
+
+#### Radio control from a spot
+
+Enable `TuneSpot` only when the engine has explicit rig control and `QSORIPPER_SPOTTING_TUNE_ENABLED` equals `1`.
+Report this permission in `tuning_enabled`.
+Require an explicit tune command.
+Check the report again before a write.
+Reject disabled tuning, changed reports, stale reports, and unknown bands with `FAILED_PRECONDITION`.
+Reject a concurrent tune with `ABORTED`.
+Return `UNAVAILABLE` if the radio rejects a command or a required reply fails.
+
+Use the configured rigctld provider.
+Require receive (`t` returns `0`) and simplex (`s` returns `0` and the VFO).
+Send `F` with the frequency in whole Hz.
+Require `RPRT 0` before a mode command.
+For a supported reported mode, send `M` with the mode and passband `0`.
+Require `RPRT 0` for this command.
+Accept CW, CWR, LSB, USB, FM, AM, and RTTY.
+For SSB below 10 MHz, use LSB except on 60 m.
+For other SSB reports, use USB.
+For missing, inferred, or unsupported modes, leave `radio_mode` empty and omit the mode command.
+Never send a PTT command to change transmit state.
+Never retry a write after a lost reply.
+Discard the old sample after a tune attempt.
+A failed tune does not prevent manual logging.
 
 ## 4. Storage Contract
 
@@ -2405,6 +2520,7 @@ The engine can store the same keys under `[cw_keying]` in the shared `config.tom
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `QSORIPPER_RIGCTLD_ENABLED` | Bool | `false` | Enable rigctld integration |
+| `QSORIPPER_SPOTTING_TUNE_ENABLED` | String | Off | Set to `1` to permit explicit tuning from a current portable spot |
 | `QSORIPPER_RIGCTLD_HOST` | String | `localhost` | rigctld TCP host |
 | `QSORIPPER_RIGCTLD_PORT` | Integer | `4532` | rigctld TCP port |
 | `QSORIPPER_RIGCTLD_READ_TIMEOUT_MS` | Integer | `2000` | Per-command read timeout |
@@ -2991,6 +3107,7 @@ Both engines currently report the following capabilities:
 | `station-profiles` | Station profile management |
 | `activity-catalog` | Offline POTA and SOTA catalogs and local site selection |
 | `activation-sessions` | Activation lifecycle, contact membership, and ADIF export |
+| `spotting` | Spot snapshots, live feeds, source status, QSO history, and optional radio tuning |
 | `runtime-config` | Runtime configuration updates |
 | `rig-control` | rigctld integration |
 | `space-weather` | NOAA space weather data |

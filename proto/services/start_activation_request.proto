@@ -10,7 +10,8 @@ message StartActivationRequest {
   // Generate one UUID per start. Retry only the same request with this ID.
   string operation_id = 1;
   qsoripper.domain.ActivityProgram program = 2;
-  // Put the site that supplies the station location first.
+  // The first reference must match program and supplies the station location.
+  // One visit can include up to 32 parks and one summit.
   repeated string references = 3;
   string notes = 4;
 }

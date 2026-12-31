@@ -27,6 +27,7 @@ internal sealed partial class HelpOverlayViewModel : ObservableObject
             new("Alt+M", "Jump to mode"),
             new("F7", "Start QSO timer"),
             new("Ctrl+P", "POTA and SOTA visits"),
+            new("Ctrl+O", "Browse spots and prepare a QSO"),
             new("Ctrl+G", "Worked site"),
             new("Ctrl+Shift+P", "Check POTA spot"),
             new("Ctrl+Shift+T", "Check SOTA spot"),

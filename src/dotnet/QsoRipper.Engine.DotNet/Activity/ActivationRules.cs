@@ -32,9 +32,9 @@ internal static class ActivationRules
         {
             throw new ArgumentException("Use at most 4096 bytes of notes without NUL.");
         }
-        if (request.References.Count is < 1 or > 32 || request.Program == ActivityProgram.Sota && request.References.Count != 1)
+        if (request.References.Count is < 1 or > 33)
         {
-            throw new ArgumentException("Specify 1 to 32 parks or one summit.");
+            throw new ArgumentException("Specify up to 32 parks and one summit.");
         }
         var result = new StartActivationRequest
         {
@@ -42,6 +42,7 @@ internal static class ActivationRules
             Program = request.Program,
             Notes = request.Notes,
         };
+        int parks = 0, summits = 0;
         foreach (var input in request.References)
         {
             if (input.Length > 64 || !Ascii.IsValid(input))
@@ -49,7 +50,19 @@ internal static class ActivationRules
                 throw new ArgumentException("Invalid activity reference.");
             }
             var reference = input.Trim(' ', '\t', '\r', '\n', '\f').ToUpperInvariant();
-            if (!ActivityProvider.ValidReference(request.Program, reference))
+            if (ActivityReferences.IsPark(reference))
+            {
+                parks++;
+            }
+            else if (ActivityReferences.IsSummit(reference))
+            {
+                summits++;
+            }
+            else
+            {
+                throw new ArgumentException("Invalid activity reference.");
+            }
+            if ((result.References.Count == 0 && !ActivityProvider.ValidReference(request.Program, reference)) || parks > 32 || summits > 1)
             {
                 throw new ArgumentException("Invalid program or activity reference.");
             }
@@ -132,17 +145,23 @@ internal static class ActivationRules
 
     internal static void Link(QsoRecord qso, ActivationSession session, bool replace)
     {
-        switch (session.Program)
+        var parks = session.References.Where(r => ActivityReferences.IsPark(r)).ToArray();
+        var summit = session.References.FirstOrDefault(r => ActivityReferences.IsSummit(r));
+        if (session.References.Count == 0 || !ActivityProvider.ValidReference(session.Program, session.References[0]) ||
+            parks.Length + (summit is null ? 0 : 1) != session.References.Count ||
+            (!replace && parks.Length != 0 && qso.MyPotaRefs.Count != 0 && !qso.MyPotaRefs.SequenceEqual(parks)) ||
+            (!replace && summit is not null && qso.HasMySotaRef && qso.MySotaRef != summit))
         {
-            case ActivityProgram.Pota when replace || qso.MyPotaRefs.Count == 0 || qso.MyPotaRefs.Equals(session.References):
-                qso.MyPotaRefs.Clear();
-                qso.MyPotaRefs.AddRange(session.References);
-                break;
-            case ActivityProgram.Sota when replace || !qso.HasMySotaRef || qso.MySotaRef == session.References[0]:
-                qso.MySotaRef = session.References[0];
-                break;
-            default:
-                throw new InvalidOperationException("The local references conflict with this activation.");
+            throw new InvalidOperationException("The local references conflict with this activation.");
+        }
+        if (parks.Length != 0)
+        {
+            qso.MyPotaRefs.Clear();
+            qso.MyPotaRefs.AddRange(parks);
+        }
+        if (summit is not null)
+        {
+            qso.MySotaRef = summit;
         }
         qso.ActivationSessionId = session.SessionId;
     }

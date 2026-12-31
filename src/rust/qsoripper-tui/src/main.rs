@@ -2039,7 +2039,7 @@ fn handle_key_inner(
 
     if key.modifiers == KeyModifiers::CONTROL && !matches!(app.view, app::View::Help) {
         match key.code {
-            KeyCode::Char('p' | 'P') => {
+            KeyCode::Char('p' | 'P' | 'o' | 'O') => {
                 portable::handle(
                     app,
                     key,
@@ -3741,6 +3741,7 @@ fn apply_rig_snapshot(app: &mut App, rig: Option<app::RigInfo>) {
 
     let should_populate = info.status == RigStatus::Connected
         && app.rig_control_enabled
+        && app.form.spot_review.is_none()
         && app.editing_local_id.is_none();
 
     if should_populate {

@@ -48,6 +48,19 @@ fn exact_references_validate_before_any_catalog_request() {
         .unwrap()
         .for_visit(ActivityProgram::Sota)
         .is_err());
+    let sites = || Sites::parse("US-0001,W7O/CC-001,US-0002").unwrap();
+    assert_eq!(
+        Sites::select_summit("US-0001,W7O/CC-001", "W7O/CC-002"),
+        "W7O/CC-002,US-0001"
+    );
+    assert_eq!(
+        sites().for_visit(ActivityProgram::Sota).unwrap(),
+        ["W7O/CC-001", "US-0001", "US-0002"]
+    );
+    assert_eq!(
+        sites().for_visit(ActivityProgram::Pota).unwrap(),
+        ["US-0001", "US-0002", "W7O/CC-001"]
+    );
     assert!(Sites::parse("W7O/CC-001")
         .unwrap()
         .for_visit(ActivityProgram::Pota)

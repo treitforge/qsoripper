@@ -94,14 +94,19 @@ These operations do not start or end a durable activation session.
 2. Press **Ctrl+P**.
 3. Select POTA or SOTA. In the terminal, **F2** changes the program.
 4. Press **Ctrl+L** to enter local references.
-5. Enter one summit, or enter park references with commas between them.
-   Put the operating site first.
+5. Enter up to 32 parks and one summit, separated by commas.
+   Select the program that supplies the operating location.
+   For POTA, put the operating park first.
 6. Press **Ctrl+Enter** in the desktop app or **F6** in the terminal.
 7. Check the program and references.
 8. Press **Esc** to return to the logger.
 
 The logger shows the active visit, elapsed hours and minutes, and QSO count.
 The engine adds the local references and visit ID to each new QSO.
+For a combined visit, enter a park and a summit, for example `US-0001,W7O/CC-001`.
+Use only references that apply at the station location.
+You can also enter both programs in the worked site field.
+The engine keeps one QSO with all four reference fields.
 You can log an ordinary QSO without a visit.
 An active visit supplies the station location for distance and bearing calculations.
 It does not change the permanent station profile.
@@ -279,7 +284,7 @@ qsoripper activation detach $localId $sessionId
 ```
 
 For a move, add `--from <old-session-id>` to the assignment.
-Add `--replace-local` only to replace conflicting local references for that program.
+Add `--replace-local` only to replace conflicting local references for the programs in the visit.
 Detaching retains the local references.
 Neither action changes the original station snapshot or starts an upload.
 
@@ -291,7 +296,7 @@ Memory storage keeps them only while the logbook remains open.
 
 1. Select the station profile for this visit.
 2. Call `StartActivation` with a new operation UUID and the program.
-   Include one summit or a list of parks.
+   Include up to 32 parks and one summit.
    Put the reference for your operating location first.
 3. Keep the returned session ID and revision.
 4. Log contacts with `LogQso` or `LogQsoOnce`.

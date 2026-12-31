@@ -1,4 +1,6 @@
-//! rigctld TCP adapter for reading live rig state.
+//! rigctld TCP adapter for polling and explicit receive tuning.
+
+mod tuning;
 
 use std::time::Duration;
 
@@ -242,6 +244,10 @@ impl RigctldProvider {
 
 #[tonic::async_trait]
 impl RigControlProvider for RigctldProvider {
+    async fn tune(&self, hz: u64, mode: &str) -> Result<(), RigControlProviderError> {
+        self.tune_once(hz, mode).await
+    }
+
     async fn get_snapshot(&self) -> Result<RigSnapshot, RigControlProviderError> {
         let state = self.read_rig_state().await?;
         let band = frequency_hz_to_band(state.frequency_hz);

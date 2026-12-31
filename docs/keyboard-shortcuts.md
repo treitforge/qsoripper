@@ -89,6 +89,18 @@ The result does not change the saved QSO or its edit fields.
 
 ## POTA and SOTA
 
+Press **Ctrl+O** to open [POTA and SOTA spots](integrations/spotting.md#prepare-one-contact) in the desktop app or TUI.
+The following shortcuts apply in the spots list.
+
+| Action | Key |
+| --- | --- |
+| Select a report | Up or Down |
+| Refresh the list | F5 |
+| Include or remove the matching park or summit | Space |
+| Tune the radio if enabled | F6 |
+| Prepare a new contact without saving it | Enter |
+| Return to the form | Esc |
+
 Press **Ctrl+P** to open visits from the logger or QSO card.
 Press **Ctrl+G** in the logger or card for worked references.
 The following shortcuts apply only in the visits window.

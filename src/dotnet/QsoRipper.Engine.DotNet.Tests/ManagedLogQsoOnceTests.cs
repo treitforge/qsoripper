@@ -445,6 +445,73 @@ public sealed class ManagedLogQsoOnceTests
     }
 
     [Fact]
+    public async Task LotwUpdateAndMergeRetainNewExclusionWhenAnEarlierAttemptFinishes()
+    {
+        var storage = new MemoryStorage();
+        var api = new AcceptedLotwApi();
+        var path = Path.Combine(Path.GetTempPath(), $"qso-once-{Guid.NewGuid():N}", "config.toml");
+        var state = new ManagedEngineState(path, storage, null, null, null, null, null, null, null, lotwApi: api);
+        state.SetSessionStationProfileOverride(new StationProfile { StationCallsign = "K7TST", ProfileName = "Test" });
+        foreach (var merge in new[] { false, true })
+        {
+            var original = Request(state.GetLogbookIdentity().LogbookId).Qso;
+            var logged = state.LogQso(new LogQsoRequest { Qso = original });
+            var local = state.GetQso(logged.LocalId)!;
+            var claim = await storage.BeginUploadClaimAsync(local, CreateSyncProvider.Lotw, null);
+            Assert.NotNull(claim);
+            var edit = local.Clone();
+            edit.Notes = "Operator correction";
+            edit.LotwSentStatus = QslStatus.Ignore;
+            var sent = merge
+                ? state.MergeQsoUpdate(new MergeQsoUpdateRequest { BaseQso = local, Qso = edit, SyncToLotw = true }).LotwSyncSuccess
+                : state.UpdateQso(new UpdateQsoRequest { Qso = edit, SyncToLotw = true }).LotwSyncSuccess;
+            Assert.False(sent);
+            Assert.Equal(QslStatus.Ignore, state.GetQso(logged.LocalId)!.LotwSentStatus);
+            await storage.CompleteUploadClaimAsync(claim, null);
+            var saved = state.GetQso(logged.LocalId)!;
+            Assert.NotNull(saved.LotwSentDate);
+            Assert.Equal(QslStatus.Ignore, saved.LotwSentStatus);
+            Assert.False(UploadClaimMetadata.IsEligible(saved, CreateSyncProvider.Lotw));
+        }
+        Assert.Equal(0, api.UploadCount);
+    }
+
+    [Fact]
+    public async Task LotwExclusionSurvivesCreateReplayAndEditWithoutTrustingConfirmationFields()
+    {
+        var storage = new MemoryStorage();
+        var api = new AcceptedLotwApi();
+        var path = Path.Combine(Path.GetTempPath(), $"qso-once-{Guid.NewGuid():N}", "config.toml");
+        var state = new ManagedEngineState(path, storage, null, null, null, null, null, null, null, lotwApi: api);
+        state.SetSessionStationProfileOverride(new StationProfile { StationCallsign = "K7TST", ProfileName = "Test" });
+        var request = Request(state.GetLogbookIdentity().LogbookId);
+        request.SyncToLotw = true;
+        request.Qso.LotwSentStatus = QslStatus.Ignore;
+        request.Qso.LotwReceived = true;
+        request.Qso.LotwSyncStatus = LotwSyncStatus.Confirmed;
+        var once = state.LogQsoOnce(request);
+        Assert.Equal(LogQsoOnceSyncState.Failed, once.LotwSyncState);
+        Assert.Equal(LogQsoOnceSyncState.Failed, state.LogQsoOnce(request).LotwSyncState);
+        var saved = state.GetQso(once.LocalId)!;
+        Assert.Equal(QslStatus.Ignore, saved.LotwSentStatus);
+        Assert.False(saved.HasLotwReceived);
+        saved.LotwSentStatus = QslStatus.Unspecified;
+        saved.Notes = "Updated notes";
+        var edit = state.UpdateQso(new UpdateQsoRequest { Qso = saved, SyncToLotw = true });
+        Assert.True(edit.Success);
+        Assert.False(edit.LotwSyncSuccess);
+        Assert.Equal(QslStatus.Ignore, state.GetQso(once.LocalId)!.LotwSentStatus);
+
+        request.Qso.LotwSentStatus = QslStatus.Unspecified;
+        request.Qso.LotwSent = false;
+        var logged = state.LogQso(new LogQsoRequest { Qso = request.Qso, SyncToLotw = true });
+        Assert.False(logged.LotwSyncSuccess);
+        Assert.Equal(QslStatus.No, state.GetQso(logged.LocalId)!.LotwSentStatus);
+        Assert.Empty(await storage.ListUploadClaimsAsync());
+        Assert.Equal(0, api.UploadCount);
+    }
+
+    [Fact]
     public async Task AcceptedLotwUploadWithUnwrittenMetadataRemainsUnknown()
     {
         var underlying = new MemoryStorage();
@@ -467,13 +534,41 @@ public sealed class ManagedLogQsoOnceTests
         Assert.Equal(1, api.UploadCount);
     }
 
+    [Fact]
+    public async Task LotwFailedStartCompletesCreateAndOnlyAnExplicitSyncRetries()
+    {
+        var store = new MemoryStorage();
+        var api = new AcceptedLotwApi { CannotStart = true };
+        var path = Path.Combine(Path.GetTempPath(), $"qso-once-{Guid.NewGuid():N}", "config.toml");
+        var state = new ManagedEngineState(path, store, null, null, null, null, null, null, null, lotwApi: api);
+        state.SetSessionStationProfileOverride(new StationProfile { StationCallsign = "K7TST", ProfileName = "Test" });
+        var request = Request(state.GetLogbookIdentity().LogbookId);
+        request.SyncToLotw = true;
+        var first = state.LogQsoOnce(request);
+        Assert.Equal(LogQsoOnceSyncState.Failed, first.LotwSyncState);
+        Assert.True(first.HasLotwSyncError);
+        Assert.Equal(LotwSyncStatus.Failed, state.GetQso(first.LocalId)!.LotwSyncStatus);
+        Assert.Empty(await store.ListUploadClaimsAsync());
+        api.CannotStart = false;
+        Assert.Equal(LogQsoOnceSyncState.Failed, state.LogQsoOnce(request).LotwSyncState);
+        Assert.Equal(1, api.UploadCount);
+        var retry = state.SyncWithLotw(new SyncWithLotwRequest { Upload = true, Download = false }, CancellationToken.None);
+        Assert.Equal(1U, retry.UploadedRecords);
+        Assert.Equal(2, api.UploadCount);
+    }
+
     private sealed class AcceptedLotwApi : ILotwApi
     {
+        public bool CannotStart { get; set; }
         public int UploadCount { get; private set; }
 
         public Task<int> UploadQsosAsync(IReadOnlyList<QsoRecord> qsos, CancellationToken cancellationToken)
         {
             UploadCount++;
+            if (CannotStart)
+            {
+                throw new LotwNotSentException("TQSL did not start.");
+            }
             return Task.FromResult(qsos.Count);
         }
 

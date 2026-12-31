@@ -31,6 +31,9 @@ public interface ILogbookStore
     /// <summary>Records an accepted upload and releases its claim in one transaction.</summary>
     ValueTask CompleteUploadClaimAsync(UploadClaim claim, string? qrzLogid) => throw new NotSupportedException();
 
+    /// <summary>Releases a LoTW claim only when the signer processed no contacts.</summary>
+    ValueTask FailUnsentLotwUploadAsync(UploadClaim claim) => throw new NotSupportedException();
+
     /// <summary>Resolves a claim and records the operator decision in one transaction.</summary>
     ValueTask ResolveUploadClaimAsync(string expectedIdentity, UploadClaim claim, UploadClaimResolution resolution, string? qrzLogid)
         => throw new NotSupportedException();
@@ -157,4 +160,8 @@ public interface ILogbookStore
 
     /// <summary>Creates or updates the sync metadata.</summary>
     ValueTask UpsertSyncMetadataAsync(SyncMetadata metadata);
+
+    /// <summary>Save one provider's fields without replacing another provider's progress.</summary>
+    ValueTask UpdateProviderMetadataAsync(CreateSyncProvider provider, SyncMetadata metadata) =>
+        throw new NotSupportedException("This logbook cannot save metadata for one provider.");
 }

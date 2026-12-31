@@ -97,6 +97,7 @@ internal sealed partial class ManagedEngineState
             }
 
             var replacement = ManagedQsoParity.MergeQsoForRefresh(current, import);
+            ApplyLotwSentPolicy(replacement, current, import);
             RetainActivation(current, replacement, importing: true);
             QsoImportKey.RetainOriginal(current, replacement);
             var updatedAt = replacement.UpdatedAt;
@@ -108,8 +109,7 @@ internal sealed partial class ManagedEngineState
 
             replacement.UpdatedAt = updatedAt;
             replacement.SyncStatus = current.SyncStatus == SyncStatus.Synced ? SyncStatus.Modified : current.SyncStatus;
-            replacement.LotwSyncStatus = current.LotwSyncStatus is LotwSyncStatus.Uploaded or LotwSyncStatus.Confirmed
-                ? LotwSyncStatus.Modified : current.LotwSyncStatus;
+            replacement.LotwSyncStatus = LotwStatusAfterEdit(current, replacement);
             if (Sync(_storage.Logbook.UpdateQsoIfUnchangedAsync(current, replacement)))
             {
                 return (replacement, null);

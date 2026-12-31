@@ -678,6 +678,7 @@ public sealed class QrzSyncEngineTests
         {
             QrzLogbookOwner = "W1AW",
             QrzQsoCount = 10,
+            LotwLastQsl = "2026-08-09 12:34:56",
         });
 
         var api = new FakeQrzLogbookApi
@@ -693,6 +694,7 @@ public sealed class QrzSyncEngineTests
         var meta = await store.Logbook.GetSyncMetadataAsync();
         Assert.Equal("W1AW", meta.QrzLogbookOwner);
         Assert.Equal(11, meta.QrzQsoCount);
+        Assert.Equal("2026-08-09 12:34:56", meta.LotwLastQsl);
     }
 
     // -- Incremental vs full ------------------------------------------------

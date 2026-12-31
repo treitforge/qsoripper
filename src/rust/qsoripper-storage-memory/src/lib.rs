@@ -109,6 +109,17 @@ impl MemoryState {
                 qrz_logid.as_deref(),
             )?;
             self.put_qso(current)?;
+        } else if *completion == UploadCompletion::LotwNotSent {
+            if claim.provider != CreateSyncProvider::Lotw {
+                return Err(StorageError::backend("Expected a LoTW upload claim"));
+            }
+            if let Some(mut current) = self.qsos.get(&claim.attempted_qso.local_id).cloned() {
+                if qsoripper_core::storage::upload_is_eligible(&current, claim.provider) {
+                    current.lotw_sync_status =
+                        qsoripper_core::proto::qsoripper::domain::LotwSyncStatus::Failed.into();
+                    self.put_qso(current)?;
+                }
+            }
         } else if *completion == UploadCompletion::NotSent
             && claim.provider == CreateSyncProvider::Qrz
         {
@@ -459,7 +470,11 @@ impl LogbookStore for MemoryStorage {
                 "Upload create operation no longer exists",
             ));
         }
-        if completion == UploadCompletion::NotSent && audit_action.is_none() {
+        if matches!(
+            completion,
+            UploadCompletion::NotSent | UploadCompletion::LotwNotSent
+        ) && audit_action.is_none()
+        {
             if let Some(operation_id) = &claim.create_operation_id {
                 let pending = state
                     .create_operations
@@ -481,7 +496,7 @@ impl LogbookStore for MemoryStorage {
         state.apply_claim_result(claim, &completion)?;
         let sync_state = match &completion {
             UploadCompletion::Succeeded { .. } => 3,
-            UploadCompletion::NotSent => 4,
+            UploadCompletion::NotSent | UploadCompletion::LotwNotSent => 4,
             UploadCompletion::Unknown => 5,
         };
         if let Some(operation_id) = &claim.create_operation_id {
@@ -1050,6 +1065,29 @@ impl LogbookStore for MemoryStorage {
     async fn upsert_sync_metadata(&self, metadata: &SyncMetadata) -> Result<(), StorageError> {
         let mut state = self.state.write().await;
         state.sync_metadata = metadata.clone();
+        Ok(())
+    }
+
+    async fn update_provider_metadata(
+        &self,
+        provider: CreateSyncProvider,
+        metadata: &SyncMetadata,
+    ) -> Result<(), StorageError> {
+        let mut state = self.state.write().await;
+        let current = &mut state.sync_metadata;
+        match provider {
+            CreateSyncProvider::Qrz => {
+                current.qrz_qso_count = metadata.qrz_qso_count;
+                current.last_sync = metadata.last_sync;
+                current
+                    .qrz_logbook_owner
+                    .clone_from(&metadata.qrz_logbook_owner);
+            }
+            CreateSyncProvider::Lotw => {
+                current.lotw_last_sync = metadata.lotw_last_sync;
+                current.lotw_last_qsl.clone_from(&metadata.lotw_last_qsl);
+            }
+        }
         Ok(())
     }
 

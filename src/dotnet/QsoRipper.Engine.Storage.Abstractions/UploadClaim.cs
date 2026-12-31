@@ -109,6 +109,14 @@ public static class UploadClaimMetadata
         return false;
     }
 
+    /// <summary>An absent sent flag permits sync. An explicit negative flag prevents it.</summary>
+    public static bool IsLotwExcluded(QsoRecord qso)
+    {
+        ArgumentNullException.ThrowIfNull(qso);
+        return (qso.HasLotwSent && !qso.LotwSent) ||
+            qso.LotwSentStatus is not (QslStatus.Unspecified or QslStatus.Yes or QslStatus.Queued or QslStatus.Requested);
+    }
+
     /// <summary>Checks current provider state while the upload guard is held.</summary>
     public static bool IsEligible(QsoRecord qso, CreateSyncProvider provider)
     {
@@ -125,8 +133,8 @@ public static class UploadClaimMetadata
         return provider switch
         {
             CreateSyncProvider.Qrz => qso.SyncStatus is SyncStatus.LocalOnly or SyncStatus.Modified,
-            CreateSyncProvider.Lotw => qso.LotwSyncStatus is LotwSyncStatus.LocalOnly or LotwSyncStatus.Queued
-                or LotwSyncStatus.Modified or LotwSyncStatus.Failed,
+            CreateSyncProvider.Lotw => !IsLotwExcluded(qso) && qso.LotwSyncStatus is
+                LotwSyncStatus.LocalOnly or LotwSyncStatus.Queued or LotwSyncStatus.Modified or LotwSyncStatus.Failed,
             _ => throw new ArgumentOutOfRangeException(nameof(provider)),
         };
     }
@@ -152,8 +160,12 @@ public static class UploadClaimMetadata
         }
         else
         {
-            current.LotwSent = true;
-            current.LotwSentStatus = QslStatus.Yes;
+            // The operator can exclude future uploads while this attempt is in flight.
+            if (!IsLotwExcluded(current))
+            {
+                current.LotwSent = true;
+                current.LotwSentStatus = QslStatus.Yes;
+            }
             current.LotwSentDate = Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
             if (current.LotwSyncStatus is not (LotwSyncStatus.Confirmed or LotwSyncStatus.Conflict))
             {

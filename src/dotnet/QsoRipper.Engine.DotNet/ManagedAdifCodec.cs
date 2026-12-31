@@ -159,11 +159,11 @@ internal static class ManagedAdifCodec
         return Encoding.UTF8.GetBytes(output.ToString());
     }
 
-    private static List<Dictionary<string, string>> ParseRecords(string text)
+    internal static List<Dictionary<string, string>> ParseRecords(string text, Dictionary<string, string>? requiredHeader = null)
     {
         var records = new List<Dictionary<string, string>>();
-        var current = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var inHeader = text.Contains("<EOH>", StringComparison.OrdinalIgnoreCase);
+        var current = requiredHeader ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var inHeader = requiredHeader is not null || text.Contains("<EOH>", StringComparison.OrdinalIgnoreCase);
         var index = 0;
 
         while (index < text.Length)
@@ -189,13 +189,21 @@ internal static class ManagedAdifCodec
 
             if (rawTag.Equals("EOH", StringComparison.OrdinalIgnoreCase))
             {
+                if (!inHeader && requiredHeader is not null)
+                {
+                    throw new InvalidOperationException("ADIF contains a second header.");
+                }
                 inHeader = false;
-                current.Clear();
+                current = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 continue;
             }
 
             if (rawTag.Equals("EOR", StringComparison.OrdinalIgnoreCase))
             {
+                if (requiredHeader is not null && (inHeader || current.Count == 0))
+                {
+                    throw new InvalidOperationException("ADIF contains an unexpected record delimiter.");
+                }
                 if (!inHeader && current.Count > 0)
                 {
                     records.Add(current);
@@ -229,7 +237,7 @@ internal static class ManagedAdifCodec
                 throw new InvalidOperationException($"ADIF parse error: invalid length '{lengthPart}' for field '{key}'.");
             }
 
-            if (index + valueLength > text.Length)
+            if (valueLength > text.Length - index)
             {
                 throw new InvalidOperationException($"ADIF parse error: field '{key}' overruns the input payload.");
             }
@@ -237,12 +245,20 @@ internal static class ManagedAdifCodec
             var value = text.Substring(index, valueLength);
             index += valueLength;
 
-            if (!inHeader)
+            if (requiredHeader is not null && current.ContainsKey(key))
+            {
+                throw new InvalidOperationException("ADIF contains a duplicate field.");
+            }
+            if (!inHeader || requiredHeader is not null)
             {
                 current[key.ToUpperInvariant()] = value;
             }
         }
 
+        if (requiredHeader is not null && (inHeader || current.Count != 0))
+        {
+            throw new InvalidOperationException("ADIF contains an incomplete header or record.");
+        }
         if (!inHeader && current.Count > 0)
         {
             records.Add(current);
@@ -251,7 +267,7 @@ internal static class ManagedAdifCodec
         return records;
     }
 
-    private static QsoRecord RecordToQso(IReadOnlyDictionary<string, string> record)
+    internal static QsoRecord RecordToQso(IReadOnlyDictionary<string, string> record)
     {
         var qso = new QsoRecord
         {

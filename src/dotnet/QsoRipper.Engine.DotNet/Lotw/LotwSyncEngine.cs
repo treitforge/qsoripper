@@ -2,14 +2,11 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text;
-using System.Text.RegularExpressions;
 using Google.Protobuf.WellKnownTypes;
 using QsoRipper.Domain;
 using QsoRipper.Engine.Storage;
 
 namespace QsoRipper.Engine.DotNet.Lotw;
-
-internal sealed record LotwReport(IReadOnlyList<QsoRecord> Confirmations, string? HighWater);
 
 internal sealed record LotwSyncResult(
     int TotalRecords,
@@ -24,6 +21,8 @@ internal sealed record LotwSyncResult(
 
 internal interface ILotwApi
 {
+    bool AcceptsStation(QsoRecord qso) => true;
+
     Task<int> UploadQsosAsync(IReadOnlyList<QsoRecord> qsos, CancellationToken cancellationToken);
 
     Task<LotwReport> FetchConfirmationsAsync(string? since, CancellationToken cancellationToken);
@@ -46,14 +45,26 @@ internal sealed class LotwConfigurationException : InvalidOperationException
     }
 }
 
+internal sealed class LotwNotSentException : InvalidOperationException
+{
+    public LotwNotSentException() { }
+    public LotwNotSentException(string message) : base(message) { }
+    public LotwNotSentException(string message, Exception innerException) : base(message, innerException) { }
+}
+
 internal sealed class LotwClient : ILotwApi, IDisposable
 {
     internal const string DefaultReportUrl = "https://lotw.arrl.org/lotwuser/lotwreport.adi";
 
-    private static readonly Regex HighWaterRegex = new(
-        @"<APP_LOTW_LASTQSL(?::\d+)?(?:\:[^>]*)?>(?<value>[^<\r\n]*)",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly HttpClientHandler ReportHandler = new()
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        CheckCertificateRevocationList = true,
+    };
 
+    internal const string WrongStation = "Check the station callsign and location before LoTW upload.";
+    private readonly StationProfile? _station;
     private readonly string _username;
     private readonly string _password;
     private readonly string _tqslPath;
@@ -63,23 +74,52 @@ internal sealed class LotwClient : ILotwApi, IDisposable
     private readonly TimeSpan _timeout;
     private readonly HttpClient _httpClient;
 
-    public LotwClient(ManagedLotwSettings settings)
+    public LotwClient(ManagedLotwSettings settings, StationProfile? station, bool upload = true, bool download = true)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        _username = Required(settings.Username, "LoTW username is not configured.");
-        _password = Required(settings.Password, "LoTW password is not configured.", trim: false);
-        _tqslPath = Required(settings.TqslPath, "TQSL executable is not configured.");
-        _stationLocation = Required(settings.StationLocation, "TQSL station location is not configured.");
-        _certificatePassword = Normalize(settings.CertificatePassword, trim: false);
-        if (!Uri.TryCreate(Normalize(settings.ReportUrl) ?? DefaultReportUrl, UriKind.Absolute, out var reportUrl))
+        _station = upload ? station?.Clone() : null;
+        _username = download ? Required(settings.Username, "LoTW username is not configured.") : string.Empty;
+        _password = download ? Required(settings.Password, "LoTW password is not configured.", trim: false) : string.Empty;
+        _tqslPath = upload ? Required(settings.TqslPath, "TQSL executable is not configured.") : string.Empty;
+        _stationLocation = upload ? Required(settings.StationLocation, "TQSL station location is not configured.") : string.Empty;
+        _certificatePassword = upload ? Normalize(settings.CertificatePassword, trim: false) : null;
+        var endpoint = download ? Normalize(settings.ReportUrl) ?? DefaultReportUrl : DefaultReportUrl;
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var reportUrl) ||
+            (reportUrl.Scheme != Uri.UriSchemeHttps &&
+                !(reportUrl.Scheme == Uri.UriSchemeHttp && reportUrl.Host is "localhost" or "127.0.0.1" or "[::1]")) ||
+            reportUrl.UserInfo.Length != 0 || reportUrl.Query.Length != 0 || reportUrl.Fragment.Length != 0)
         {
-            throw new LotwConfigurationException("LoTW report URL is invalid.");
+            throw new LotwConfigurationException("Use an HTTPS LoTW report URL without credentials or query parameters.");
         }
         _reportUrl = reportUrl;
 
         _timeout = TimeSpan.FromSeconds(settings.TimeoutSeconds is > 0 ? settings.TimeoutSeconds.Value : 60);
-        _httpClient = new HttpClient { Timeout = _timeout };
+        _httpClient = new HttpClient(ReportHandler, disposeHandler: false) { Timeout = _timeout };
     }
+
+    public bool AcceptsStation(QsoRecord qso)
+    {
+        if (_station is null || string.IsNullOrWhiteSpace(_station.StationCallsign) ||
+            !string.Equals(qso.StationCallsign.Trim(), _station.StationCallsign.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (qso.StationSnapshot is not { } saved)
+        {
+            return true;
+        }
+        var here = _station.Grid.Trim();
+        var there = saved.Grid.Trim();
+        return Compatible(saved.StationCallsign, _station.StationCallsign)
+            && (here.StartsWith(there, StringComparison.OrdinalIgnoreCase) || there.StartsWith(here, StringComparison.OrdinalIgnoreCase))
+            && (!saved.HasDxcc || !_station.HasDxcc || saved.Dxcc == _station.Dxcc)
+            && Compatible(saved.State, _station.State)
+            && Compatible(saved.County, _station.County);
+    }
+
+    private static bool Compatible(string saved, string active) =>
+        string.IsNullOrWhiteSpace(saved) || string.IsNullOrWhiteSpace(active)
+        || string.Equals(saved.Trim(), active.Trim(), StringComparison.OrdinalIgnoreCase);
 
     public async Task<int> UploadQsosAsync(IReadOnlyList<QsoRecord> qsos, CancellationToken cancellationToken)
     {
@@ -90,9 +130,14 @@ internal sealed class LotwClient : ILotwApi, IDisposable
         }
 
         var stagingDirectory = Path.Combine(Path.GetTempPath(), $"qsoripper-lotw-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(stagingDirectory);
+        if (qsos.Any(qso => !AcceptsStation(qso) || !UploadClaimMetadata.IsEligible(qso, CreateSyncProvider.Lotw)))
+        {
+            throw new LotwNotSentException(WrongStation);
+        }
+        var started = false;
         try
         {
+            Directory.CreateDirectory(stagingDirectory);
             var adifPath = Path.Combine(stagingDirectory, "qsoripper-lotw-upload.adi");
             await File.WriteAllBytesAsync(
                 adifPath,
@@ -103,40 +148,42 @@ internal sealed class LotwClient : ILotwApi, IDisposable
             {
                 StartInfo = BuildTqslStartInfo(adifPath),
             };
-            try
+            started = process.Start();
+            if (!started)
             {
-                if (!process.Start())
-                {
-                    throw new InvalidOperationException("TQSL did not start.");
-                }
-            }
-            catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException)
-            {
-                throw new InvalidOperationException("TQSL did not start.", exception);
+                throw new LotwNotSentException("TQSL did not start.");
             }
 
-            var standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            var standardError = process.StandardError.ReadToEndAsync(cancellationToken);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(_timeout);
+            // Signer output can include the command line or contact data.
+            var standardOutput = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, timeout.Token);
+            var standardError = process.StandardError.BaseStream.CopyToAsync(Stream.Null, timeout.Token);
             try
             {
-                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+                await Task.WhenAll(process.WaitForExitAsync(timeout.Token), standardOutput, standardError).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 TryKill(process);
-                throw new TimeoutException("TQSL timed out.");
+                throw new TimeoutException("TQSL timed out. Review the upload before you retry.");
             }
 
-            var output = await standardOutput.ConfigureAwait(false);
-            var error = await standardError.ConfigureAwait(false);
+            if (process.ExitCode == 8)
+            {
+                throw new LotwNotSentException("TQSL processed no contacts. Check duplicates and certificate dates.");
+            }
             if (process.ExitCode != 0)
             {
-                throw new InvalidOperationException($"TQSL upload failed: {SafeProcessDetail(error, output)}");
+                throw new InvalidOperationException($"TQSL returned code {process.ExitCode}. Review the upload before you retry.");
             }
 
             return qsos.Count;
+        }
+        catch (Exception exception) when (!started && exception is System.ComponentModel.Win32Exception
+            or InvalidOperationException or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            throw new LotwNotSentException("TQSL did not start. Check the executable and temporary folder.");
         }
         finally
         {
@@ -155,6 +202,10 @@ internal sealed class LotwClient : ILotwApi, IDisposable
 
     public async Task<LotwReport> FetchConfirmationsAsync(string? since, CancellationToken cancellationToken)
     {
+        if (_username.Length == 0)
+        {
+            throw new LotwConfigurationException("LoTW download is disabled.");
+        }
         var query = new Dictionary<string, string>
         {
             ["login"] = _username,
@@ -174,12 +225,13 @@ internal sealed class LotwClient : ILotwApi, IDisposable
         HttpResponseMessage response;
         try
         {
-            response = await _httpClient.GetAsync(requestUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            // Include the report body in the request timeout.
+            response = await _httpClient.GetAsync(requestUri, HttpCompletionOption.ResponseContentRead, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
         {
-            throw new InvalidOperationException("LoTW report request failed.", exception);
+            throw new InvalidOperationException("LoTW report request failed.");
         }
 
         using (response)
@@ -201,9 +253,7 @@ internal sealed class LotwClient : ILotwApi, IDisposable
                 throw new InvalidOperationException("LoTW authentication failed.");
             }
 
-            return new LotwReport(
-                ManagedAdifCodec.ParseAdiQsos(payload),
-                Normalize(HighWaterRegex.Match(text).Groups["value"].Value));
+            return LotwReport.Parse(text);
         }
     }
 
@@ -219,6 +269,8 @@ internal sealed class LotwClient : ILotwApi, IDisposable
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
+        startInfo.Environment.Remove("QSORIPPER_LOTW_PASSWORD");
+        startInfo.Environment.Remove("QSORIPPER_LOTW_CERTIFICATE_PASSWORD");
         startInfo.ArgumentList.Add("-a");
         startInfo.ArgumentList.Add("compliant");
         startInfo.ArgumentList.Add("-d");
@@ -251,27 +303,6 @@ internal sealed class LotwClient : ILotwApi, IDisposable
         || payload.Contains("password", StringComparison.OrdinalIgnoreCase)
             && payload.Contains("login", StringComparison.OrdinalIgnoreCase);
 
-    private string SafeProcessDetail(params string[] values)
-    {
-        var detail = values
-            .SelectMany(static value => value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-            .Select(static value => value.Trim())
-            .FirstOrDefault(static value => value.Length > 0);
-        if (detail is null)
-        {
-            return "TQSL returned an error.";
-        }
-
-        foreach (var secret in new[] { _password, _certificatePassword })
-        {
-            if (!string.IsNullOrEmpty(secret))
-            {
-                detail = detail.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
-            }
-        }
-        return detail[..Math.Min(detail.Length, 500)];
-    }
-
     private static void TryKill(Process process)
     {
         try
@@ -301,7 +332,7 @@ internal sealed class LotwSyncEngine(
     ILogbookStore store,
     QsoUploadLocks? sharedUploadLocks = null)
 {
-    private const double MatchToleranceMinutes = 30;
+    private const long MatchToleranceSeconds = 30 * 60;
     private readonly QsoUploadLocks _uploadLocks = sharedUploadLocks ?? new();
 
     public async Task<LotwSyncResult> SyncAsync(
@@ -358,6 +389,15 @@ internal sealed class LotwSyncEngine(
                     {
                         continue;
                     }
+                    if (!api.AcceptsStation(current))
+                    {
+                        errors++;
+                        if (!errorMessages.Contains(LotwClient.WrongStation))
+                        {
+                            errorMessages.Add(LotwClient.WrongStation);
+                        }
+                        continue;
+                    }
                     if (await store.HasUnresolvedCreateSyncAsync(current.LocalId, CreateSyncProvider.Lotw).ConfigureAwait(false))
                     {
                         errors++;
@@ -382,11 +422,12 @@ internal sealed class LotwSyncEngine(
                     var accepted = false;
                     try
                     {
-                        uploaded = await api.UploadQsosAsync(claims.Select(static claim => claim.AttemptedQso).ToArray(), cancellationToken).ConfigureAwait(false);
-                        if (uploaded != claims.Count)
+                        var count = await api.UploadQsosAsync(claims.Select(static claim => claim.AttemptedQso).ToArray(), cancellationToken).ConfigureAwait(false);
+                        if (count != claims.Count)
                         {
                             throw new InvalidOperationException("LoTW did not confirm the complete upload batch.");
                         }
+                        uploaded = count;
                         processed += uploaded;
                         accepted = true;
                     }
@@ -394,6 +435,13 @@ internal sealed class LotwSyncEngine(
                     {
                         errors += claims.Count;
                         errorMessages.Add(exception.Message);
+                        if (exception is LotwNotSentException)
+                        {
+                            foreach (var claim in claims)
+                            {
+                                await store.FailUnsentLotwUploadAsync(claim).ConfigureAwait(false);
+                            }
+                        }
                     }
                     if (accepted)
                     {
@@ -425,19 +473,29 @@ internal sealed class LotwSyncEngine(
             }
         }
 
-        var metadata = await store.GetSyncMetadataAsync();
-        var highWater = metadata.LotwLastQsl;
+        string? highWater = null;
         if (download)
         {
             try
             {
-                var report = await api.FetchConfirmationsAsync(fullSync ? null : metadata.LotwLastQsl, cancellationToken)
+                var metadata = await store.GetSyncMetadataAsync();
+                highWater = metadata.LotwLastQsl;
+                // LoTW can reuse another account query if the first request omits the date.
+                var since = !fullSync && LotwReport.ValidWatermark(metadata.LotwLastQsl)
+                    ? metadata.LotwLastQsl : "1970-01-01";
+                var report = await api.FetchConfirmationsAsync(since, cancellationToken)
                     .ConfigureAwait(false);
-                highWater = report.HighWater ?? metadata.LotwLastQsl;
+                if (!report.Confirmations.All(PositiveConfirmation))
+                {
+                    throw new InvalidOperationException("The LoTW report contains an unconfirmed QSO.");
+                }
                 processed += report.Confirmations.Count;
+                // A full download must not scan the entire log for each confirmation.
+                var candidates = report.Confirmations.Count == 0 ? Enumerable.Empty<QsoRecord>() : localQsos;
+                var byCall = candidates.ToLookup(static qso => qso.WorkedCallsign, StringComparer.OrdinalIgnoreCase);
                 foreach (var confirmation in report.Confirmations)
                 {
-                    var matches = localQsos.Where(local => MatchesConfirmation(local, confirmation)).ToArray();
+                    var matches = byCall[confirmation.WorkedCallsign].Where(local => MatchesConfirmation(local, confirmation)).ToArray();
                     if (matches.Length == 0)
                     {
                         unmatched++;
@@ -467,11 +525,12 @@ internal sealed class LotwSyncEngine(
                     }
                 }
 
-                await store.UpsertSyncMetadataAsync(metadata with
+                await store.UpdateProviderMetadataAsync(CreateSyncProvider.Lotw, metadata with
                 {
                     LotwLastSync = DateTimeOffset.UtcNow,
-                    LotwLastQsl = highWater,
+                    LotwLastQsl = report.HighWater ?? metadata.LotwLastQsl,
                 });
+                highWater = report.HighWater ?? metadata.LotwLastQsl;
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -511,6 +570,10 @@ internal sealed class LotwSyncEngine(
             {
                 throw new InvalidOperationException("The previous LoTW upload has an unknown result. Resolve it before uploading again.");
             }
+            if (UploadClaimMetadata.IsLotwExcluded(current))
+            {
+                throw new InvalidOperationException("This QSO excludes LoTW upload.");
+            }
             if (!IsUploadPending(current))
             {
                 if (createOperationId is not null)
@@ -521,10 +584,18 @@ internal sealed class LotwSyncEngine(
             }
             var claim = await store.BeginUploadClaimAsync(current, CreateSyncProvider.Lotw, createOperationId).ConfigureAwait(false)
                 ?? throw new InvalidOperationException("The LoTW upload needs review or is no longer eligible.");
-            var count = await api.UploadQsosAsync([claim.AttemptedQso], cancellationToken).ConfigureAwait(false);
-            if (count != 1)
+            try
             {
-                throw new InvalidOperationException("LoTW did not confirm the upload.");
+                var count = await api.UploadQsosAsync([claim.AttemptedQso], cancellationToken).ConfigureAwait(false);
+                if (count != 1)
+                {
+                    throw new InvalidOperationException("LoTW did not confirm the upload.");
+                }
+            }
+            catch (LotwNotSentException)
+            {
+                await store.FailUnsentLotwUploadAsync(claim).ConfigureAwait(false);
+                throw;
             }
             await store.CompleteUploadClaimAsync(claim, null).ConfigureAwait(false);
         }
@@ -558,7 +629,7 @@ internal sealed class LotwSyncEngine(
                 replacement.LotwReceivedStatus = QslStatus.Yes;
                 replacement.LotwReceivedDate = confirmation.LotwReceivedDate?.Clone()
                     ?? confirmation.QslReceivedDate?.Clone()
-                    ?? Timestamp.FromDateTimeOffset(DateTimeOffset.UtcNow);
+                    ?? current.LotwReceivedDate?.Clone();
                 replacement.LotwSyncStatus = LotwSyncStatus.Confirmed;
                 CopyMissingConfirmationFields(replacement, confirmation);
             }
@@ -570,33 +641,46 @@ internal sealed class LotwSyncEngine(
         return ConfirmationResult.Conflict;
     }
 
-    private static bool IsUploadPending(QsoRecord qso) => qso.LotwSyncStatus is
-        LotwSyncStatus.LocalOnly or LotwSyncStatus.Queued or LotwSyncStatus.Modified or LotwSyncStatus.Failed;
+    private static bool IsUploadPending(QsoRecord qso) =>
+        UploadClaimMetadata.IsEligible(qso, CreateSyncProvider.Lotw);
+
+    // ARRL reports QSL_RCVD. Older exports use LOTW_QSL_RCVD. A negative value wins.
+    private static bool PositiveConfirmation(QsoRecord qso) =>
+        qso.QslReceivedStatus is QslStatus.Unspecified or QslStatus.Yes
+        && qso.LotwReceivedStatus is QslStatus.Unspecified or QslStatus.Yes
+        && (!qso.HasLotwReceived || qso.LotwReceived)
+        && (qso.QslReceivedStatus == QslStatus.Yes || qso.LotwReceivedStatus == QslStatus.Yes || qso.LotwReceived);
 
     private static bool MatchesConfirmation(QsoRecord local, QsoRecord confirmation) =>
         local.DeletedAt is null
+        && confirmation.Band != Band.Unspecified
+        && confirmation.Mode != Mode.Unspecified
         && local.Band == confirmation.Band
         && local.Mode == confirmation.Mode
+        && (string.IsNullOrWhiteSpace(local.Submode) || string.IsNullOrWhiteSpace(confirmation.Submode)
+            || string.Equals(local.Submode.Trim(), confirmation.Submode.Trim(), StringComparison.OrdinalIgnoreCase))
         && string.Equals(local.WorkedCallsign, confirmation.WorkedCallsign, StringComparison.OrdinalIgnoreCase)
         && !string.IsNullOrWhiteSpace(confirmation.WorkedCallsign)
         && local.UtcTimestamp is not null
         && confirmation.UtcTimestamp is not null
         && StationCallMatches(local, confirmation)
-        && Math.Abs((local.UtcTimestamp.ToDateTimeOffset() - confirmation.UtcTimestamp.ToDateTimeOffset()).TotalMinutes) <= MatchToleranceMinutes;
+        && WithinTolerance(local.UtcTimestamp, confirmation.UtcTimestamp);
+
+    private static bool WithinTolerance(Timestamp local, Timestamp remote)
+    {
+        // DateTimeOffset truncates nanoseconds at the edge of the 30-minute window.
+        var seconds = (Int128)local.Seconds - remote.Seconds;
+        return Int128.Abs(seconds * 1_000_000_000 + local.Nanos - remote.Nanos) <= MatchToleranceSeconds * 1_000_000_000;
+    }
 
     private static bool StationCallMatches(QsoRecord local, QsoRecord confirmation)
     {
-        confirmation.ExtraFields.TryGetValue("OPERATOR", out var reportOperator);
-        var reportCall = FirstValue(confirmation.StationCallsign, confirmation.OwnerCallsign, reportOperator);
-        return reportCall is not null
-            && (string.Equals(local.StationCallsign, reportCall, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(local.OwnerCallsign, reportCall, StringComparison.OrdinalIgnoreCase)
-            || local.ExtraFields.TryGetValue("OPERATOR", out var localOperator)
-                && string.Equals(localOperator, reportCall, StringComparison.OrdinalIgnoreCase));
+        var station = string.IsNullOrWhiteSpace(confirmation.StationCallsign)
+            ? confirmation.ExtraFields.GetValueOrDefault("APP_LOTW_OWNCALL")
+            : confirmation.StationCallsign;
+        return !string.IsNullOrWhiteSpace(station)
+            && string.Equals(local.StationCallsign, station.Trim(), StringComparison.OrdinalIgnoreCase);
     }
-
-    private static string? FirstValue(params string[] values) =>
-        values.FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value))?.Trim();
 
     private static void CopyMissingConfirmationFields(QsoRecord target, QsoRecord source)
     {

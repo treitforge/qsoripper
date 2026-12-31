@@ -490,7 +490,7 @@ public sealed class QrzSyncEngine
 
         try
         {
-            await store.UpsertSyncMetadataAsync(new SyncMetadata
+            await store.UpdateProviderMetadataAsync(CreateSyncProvider.Qrz, new SyncMetadata
             {
                 QrzQsoCount = qrzCountToPersist,
                 LastSync = DateTimeOffset.UtcNow,

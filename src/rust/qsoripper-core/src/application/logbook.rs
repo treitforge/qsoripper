@@ -138,9 +138,8 @@ impl LogbookEngine {
         qso.deleted_at = None;
         qso.pending_remote_delete = false;
         qso.worked_grid_unverified = false;
-        qso.lotw_sent = None;
+        apply_lotw_sent_policy(&mut qso, None, None);
         qso.lotw_received = None;
-        qso.lotw_sent_status = QslStatus::Unspecified as i32;
         qso.lotw_received_status = QslStatus::Unspecified as i32;
         qso.lotw_sent_date = None;
         qso.lotw_received_date = None;
@@ -300,7 +299,7 @@ impl LogbookEngine {
             if existing.deleted_at.is_some() {
                 return Err(LogbookError::AlreadyDeleted(local_id.to_string()));
             }
-            let merged = if let Some(shown) = &resolution_current {
+            let mut merged = if let Some(shown) = &resolution_current {
                 if !crate::domain::qso::qso_semantically_equal(shown, &existing) {
                     let groups = super::qso_merge::merge_qso(&base, &desired, &existing)
                         .err()
@@ -320,6 +319,7 @@ impl LogbookEngine {
                     }
                 })?
             };
+            apply_lotw_sent_policy(&mut merged, Some(&existing), Some(&desired));
             let mut replacement = prepare_qso_update(merged, &existing, true)?;
             self.retain_activation(&existing, &mut replacement, false)
                 .await?;
@@ -770,6 +770,7 @@ impl LogbookEngine {
                 }
             }
             let mut merged = merge_qso_for_refresh(current.clone(), &import);
+            apply_lotw_sent_policy(&mut merged, Some(&current), Some(&import));
             self.retain_activation(&current, &mut merged, true).await?;
             ImportKey::retain_original(&current, &mut merged);
             let mut comparable_current = current.clone();
@@ -903,6 +904,30 @@ impl LogbookSyncStatus {
     }
 }
 
+// An edit can prohibit an upload. It cannot clear a prohibition or assert provider success.
+fn apply_lotw_sent_policy(
+    qso: &mut QsoRecord,
+    existing: Option<&QsoRecord>,
+    requested: Option<&QsoRecord>,
+) {
+    let source = requested.unwrap_or(qso);
+    if crate::storage::lotw_upload_excluded(source)
+        && !existing.is_some_and(crate::storage::lotw_upload_excluded)
+    {
+        if source.lotw_sent_status == QslStatus::Ignore as i32 {
+            qso.lotw_sent = None;
+            qso.lotw_sent_status = QslStatus::Ignore.into();
+        } else {
+            qso.lotw_sent = Some(false);
+            qso.lotw_sent_status = QslStatus::No.into();
+        }
+    } else {
+        qso.lotw_sent = existing.and_then(|q| q.lotw_sent);
+        qso.lotw_sent_status =
+            existing.map_or(QslStatus::Unspecified as i32, |q| q.lotw_sent_status);
+    }
+}
+
 fn prepare_qso_update(
     mut qso: QsoRecord,
     existing: &QsoRecord,
@@ -916,22 +941,22 @@ fn prepare_qso_update(
         .clone_from(&existing.activation_session_id);
     qso.deleted_at.clone_from(&existing.deleted_at);
     qso.pending_remote_delete = existing.pending_remote_delete;
-    qso.lotw_sent = existing.lotw_sent;
+    apply_lotw_sent_policy(&mut qso, Some(existing), None);
     qso.lotw_received = existing.lotw_received;
-    qso.lotw_sent_status = existing.lotw_sent_status;
     qso.lotw_received_status = existing.lotw_received_status;
     qso.lotw_sent_date.clone_from(&existing.lotw_sent_date);
     qso.lotw_received_date
         .clone_from(&existing.lotw_received_date);
+    normalize_qso_for_persistence(&mut qso);
     qso.lotw_sync_status = if matches!(
         LotwSyncStatus::try_from(existing.lotw_sync_status),
         Ok(LotwSyncStatus::Uploaded | LotwSyncStatus::Confirmed)
-    ) {
+    ) && !same_lotw_contact(existing, &qso)
+    {
         LotwSyncStatus::Modified as i32
     } else {
         existing.lotw_sync_status
     };
-    normalize_qso_for_persistence(&mut qso);
     if validate_client_fields {
         qso.worked_grid_unverified =
             qso.worked_grid == existing.worked_grid && existing.worked_grid_unverified;
@@ -1235,10 +1260,25 @@ fn adif_import_fingerprint(qso: &QsoRecord) -> String {
 }
 
 #[allow(deprecated)]
+fn same_lotw_contact(original: &QsoRecord, current: &QsoRecord) -> bool {
+    same_transmission(original, current)
+        && original.band_rx == current.band_rx
+        && original.frequency_rx_hz == current.frequency_rx_hz
+        && original.frequency_rx_khz == current.frequency_rx_khz
+        && original.prop_mode == current.prop_mode
+        && original.sat_name == current.sat_name
+        && original.sat_mode == current.sat_mode
+}
+
 fn same_refresh_identity(original: &QsoRecord, current: &QsoRecord) -> bool {
     ImportKey::external(original) == ImportKey::external(current)
         && ImportKey::fingerprint(original) == ImportKey::fingerprint(current)
-        && original.station_callsign == current.station_callsign
+        && same_transmission(original, current)
+}
+
+#[allow(deprecated)]
+fn same_transmission(original: &QsoRecord, current: &QsoRecord) -> bool {
+    original.station_callsign == current.station_callsign
         && original.worked_callsign == current.worked_callsign
         && original.utc_timestamp == current.utc_timestamp
         && original.band == current.band

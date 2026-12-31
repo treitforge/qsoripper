@@ -1170,11 +1170,13 @@ async fn update_metadata(
             nanos: 0,
         }),
         qrz_logbook_owner,
-        lotw_last_sync: prev_metadata.lotw_last_sync,
-        lotw_last_qsl: prev_metadata.lotw_last_qsl.clone(),
+        ..SyncMetadata::default()
     };
 
-    if let Err(err) = store.upsert_sync_metadata(&updated).await {
+    if let Err(err) = store
+        .update_provider_metadata(CreateSyncProvider::Qrz, &updated)
+        .await
+    {
         eprintln!("[sync] Failed to update sync metadata: {err}");
         counters
             .errors
@@ -1906,6 +1908,16 @@ mod tests {
             metadata: &SyncMetadata,
         ) -> Result<(), qsoripper_core::storage::StorageError> {
             self.inner.upsert_sync_metadata(metadata).await
+        }
+
+        async fn update_provider_metadata(
+            &self,
+            provider: qsoripper_core::storage::CreateSyncProvider,
+            metadata: &SyncMetadata,
+        ) -> Result<(), qsoripper_core::storage::StorageError> {
+            self.inner
+                .update_provider_metadata(provider, metadata)
+                .await
         }
 
         async fn purge_deleted_qsos(

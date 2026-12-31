@@ -6,6 +6,8 @@ using QsoRipper.Domain;
 using QsoRipper.Engine.DotNet.Lotw;
 using QsoRipper.Engine.Storage;
 using QsoRipper.Engine.Storage.Memory;
+using QsoRipper.Engine.Storage.Sqlite;
+using QsoRipper.Services;
 
 namespace QsoRipper.Engine.DotNet.Tests;
 
@@ -230,7 +232,7 @@ public sealed class LotwSyncEngineTests
             local.WorkedGridUnverified = marked;
         }
         await storage.Logbook.InsertQsoAsync(local);
-        var confirmation = CreateQso("report", "KC7AVA", call, time);
+        var confirmation = Confirmation(call, time);
         confirmation.WorkedGrid = "FN31";
         confirmation.WorkedState = "CT";
         confirmation.WorkedCqZone = 5;
@@ -257,7 +259,7 @@ public sealed class LotwSyncEngineTests
         await storage.Logbook.InsertQsoAsync(local);
         var proxy = DispatchProxy.Create<ILogbookStore, UploadConflictProxy>();
         ((UploadConflictProxy)proxy).Inner = storage.Logbook;
-        var engine = new LotwSyncEngine(new FakeLotwApi(new LotwReport([local], null)), proxy);
+        var engine = new LotwSyncEngine(new FakeLotwApi(new LotwReport([Confirmation(local.WorkedCallsign, local.UtcTimestamp.ToDateTimeOffset())], null)), proxy);
 
         var result = await engine.SyncAsync(fullSync: false, upload: false, download: true, CancellationToken.None);
 
@@ -274,7 +276,7 @@ public sealed class LotwSyncEngineTests
         var time = ParseUtc("2026-08-08T02:50:00Z");
         var local = CreateQso("local", "KC7AVA", "N7XAK", time);
         await storage.Logbook.InsertQsoAsync(local);
-        var confirmation = CreateQso("report", "KC7AVA", "N7XAK", time);
+        var confirmation = Confirmation("N7XAK", time);
         confirmation.WorkedGrid = "FN31";
         var edit = local.Clone();
         edit.WorkedCallsign = "N7XAK/8";
@@ -299,7 +301,7 @@ public sealed class LotwSyncEngineTests
         var time = ParseUtc("2026-08-08T02:50:00Z");
         await storage.Logbook.InsertQsoAsync(CreateQso("local-1", "KC7AVA", "N7XAK", time));
         await storage.Logbook.InsertQsoAsync(CreateQso("local-2", "KC7AVA", "N7XAK", time.AddMinutes(2)));
-        var report = new LotwReport([CreateQso("report", "KC7AVA", "N7XAK", time.AddMinutes(1))], null);
+        var report = new LotwReport([Confirmation("N7XAK", time.AddMinutes(1))], null);
         var engine = new LotwSyncEngine(new FakeLotwApi(report), storage.Logbook);
 
         var result = await engine.SyncAsync(fullSync: true, upload: false, download: true, CancellationToken.None);
@@ -307,6 +309,70 @@ public sealed class LotwSyncEngineTests
         Assert.Equal(1, result.ConflictRecords);
         Assert.Equal(LotwSyncStatus.Conflict, (await storage.Logbook.GetQsoAsync("local-1"))!.LotwSyncStatus);
         Assert.Equal(LotwSyncStatus.Conflict, (await storage.Logbook.GetQsoAsync("local-2"))!.LotwSyncStatus);
+    }
+
+    [Fact]
+    public void PhaseSpecificConfigurationProtectsCredentials()
+    {
+        using var upload = new LotwClient(new ManagedLotwSettings { TqslPath = "tqsl", StationLocation = "Home" },
+            null, upload: true, download: false);
+        var settings = new ManagedLotwSettings { Username = "W1AW", Password = Guid.NewGuid().ToString() };
+        using var download = new LotwClient(settings, null, upload: false, download: true);
+        foreach (var url in new[] { "http://example.org/report", "file:///report", "https://user@example.org/report" })
+        {
+            settings.ReportUrl = url;
+            Assert.Throws<LotwConfigurationException>(() => new LotwClient(settings, null, upload: false, download: true));
+        }
+        settings.ReportUrl = "http://[::1]/report";
+        using var loopback = new LotwClient(settings, null, upload: false, download: true);
+    }
+
+    [Fact]
+    public async Task InitialAndFullDownloadsStartBeforeAnyLotwConfirmations()
+    {
+        var store = new MemoryStorage();
+        var api = new FakeLotwApi(new LotwReport([], "2026-08-09 12:34:56"));
+        var engine = new LotwSyncEngine(api, store);
+        foreach (var full in new[] { false, true })
+        {
+            await engine.SyncAsync(full, false, true, CancellationToken.None);
+            Assert.Equal("1970-01-01", api.LastSince);
+        }
+    }
+
+    [Fact]
+    public async Task ParsesStandardAndLegacyReportFieldsWithoutInferringStationFromOperator()
+    {
+        var text = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "lotw_confirmations.adi"));
+        var legacy = LotwReport.Parse(text);
+        Assert.Throws<InvalidOperationException>(() => LotwReport.Parse(text.Replace("20260809", "20260231", StringComparison.Ordinal)));
+        Assert.Throws<InvalidOperationException>(() => LotwReport.Parse(text.Replace("<EOR>", "<QSL_RCVD:1>X<EOR>", StringComparison.Ordinal)));
+        Assert.Equal("2026-08-09 12:34:56", legacy.HighWater);
+        Assert.True(Assert.Single(legacy.Confirmations).LotwReceived);
+        var standard = text.Replace("LOTW_QSL", "QSL", StringComparison.Ordinal)
+            .Replace("<MODE:3>", "<APP_LoTW_MODE:3>", StringComparison.Ordinal)
+            .Replace("<STATION_CALLSIGN:6>KC7AVA", "<OPERATOR:4>W1AW<APP_LoTW_OWNCALL:6>KC7AVA", StringComparison.Ordinal);
+        var qso = Assert.Single(LotwReport.Parse(standard).Confirmations);
+        Assert.Equal(Mode.Ft8, qso.Mode);
+        Assert.Equal(QslStatus.Yes, qso.QslReceivedStatus);
+        Assert.Equal("KC7AVA", qso.ExtraFields["APP_LOTW_OWNCALL"]);
+        Assert.Empty(qso.StationCallsign);
+        Assert.Empty(LotwReport.Parse("<APP_LOTW_NUMREC:1>0<EOH>").Confirmations);
+    }
+
+    [Theory]
+    [InlineData("Service unavailable")]
+    [InlineData("<APP_LOTW_NUMREC:1>1<EOH>")]
+    [InlineData("<APP_LOTW_NUMREC:1>0<EOH><CALL:4>W1AW")]
+    [InlineData("<APP_LOTW_NUMREC:1>0<EOH><CALL:4>W1AW<EOR>")]
+    [InlineData("<APP_LOTW_NUMREC:1>z<EOH>")]
+    [InlineData("<APP_LOTW_LASTQSL:19>2026-02-31 21:00:00<APP_LOTW_NUMREC:1>0<EOH>")]
+    [InlineData("<APP_LOTW_NUMREC:1>0<EOH><EOH>")]
+    [InlineData("<APP_LOTW_NUMREC:1>1<EOH><QSL_RCVD:1>Y<QSL_RCVD:1>N<EOR>")]
+    public void RejectsIncompleteOrMalformedReports(string text)
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => LotwReport.Parse(text));
+        Assert.DoesNotContain(text, error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -360,6 +426,293 @@ public sealed class LotwSyncEngineTests
         }
     }
 
+    [Fact]
+    public async Task NotesDoNotTriggerAnotherUploadButFrequencyChangesDo()
+    {
+        foreach (var status in new[] { LotwSyncStatus.Uploaded, LotwSyncStatus.Confirmed })
+        {
+            var store = new MemoryStorage();
+            var api = new FakeLotwApi(new LotwReport([], null));
+            var path = Path.Combine(Path.GetTempPath(), $"lotw-{Guid.NewGuid():N}", "config.toml");
+            var state = new ManagedEngineState(path, store, null, null, null, null, null, null, null, lotwApi: api);
+            var local = CreateQso("local", "KC7AVA", "W1AW", ParseUtc("2026-08-08T02:50:00Z"));
+            local.LotwSyncStatus = status;
+            local.LotwSent = true;
+            local.LotwSentStatus = QslStatus.Yes;
+            await store.InsertQsoAsync(local);
+            var edited = local.Clone();
+            edited.Notes = "Local notes";
+            edited.Comment = "A new comment";
+            var merged = state.MergeQsoUpdate(new MergeQsoUpdateRequest { BaseQso = local, Qso = edited });
+            Assert.Equal(status, merged.Qso.LotwSyncStatus);
+            var request = new SyncWithLotwRequest { Upload = true, Download = false };
+            var unchanged = state.SyncWithLotw(request, CancellationToken.None);
+            Assert.Equal(0U, unchanged.UploadedRecords);
+            Assert.False(unchanged.HasError);
+            Assert.False(unchanged.HasConfirmationHighWater);
+            edited.FrequencyHz = 14_074_000;
+            Assert.True(state.UpdateQso(new UpdateQsoRequest { Qso = edited }).Success);
+            Assert.Equal(LotwSyncStatus.Modified, state.GetQso("local")!.LotwSyncStatus);
+            Assert.Equal(1U, state.SyncWithLotw(request, CancellationToken.None).UploadedRecords);
+        }
+    }
+
+    [Fact]
+    public async Task IndependentSaveCompletesWhileEachPerOperationLotwUploadWaits()
+    {
+        foreach (var method in new[] { "log", "once", "update", "merge" })
+        {
+            var store = new MemoryStorage();
+            var api = new BlockingLotwApi();
+            var path = Path.Combine(Path.GetTempPath(), $"lotw-{Guid.NewGuid():N}", "config.toml");
+            var state = new ManagedEngineState(path, store, null, null, null, null, null, null, null, lotwApi: api);
+            state.SetSessionStationProfileOverride(new StationProfile { StationCallsign = "KC7AVA", ProfileName = "Test" });
+            var time = ParseUtc("2026-08-08T02:50:00Z");
+            var original = CreateQso("test", "KC7AVA", "W1AW", time);
+            var identity = state.GetLogbookIdentity().LogbookId;
+            if (method is "update" or "merge")
+            {
+                await store.InsertQsoAsync(original);
+            }
+            var edited = original.Clone();
+            edited.WorkedCallsign = "N7XAK";
+            var pending = Task.Run(() => method switch
+            {
+                "log" => state.LogQso(new LogQsoRequest { Qso = edited, SyncToLotw = true }).LotwSyncSuccess,
+                "once" => state.LogQsoOnce(new LogQsoOnceRequest
+                {
+                    OperationId = Guid.NewGuid().ToString(),
+                    ExpectedLogbookId = identity,
+                    Qso = edited,
+                    SyncToLotw = true,
+                }).LotwSyncState == LogQsoOnceSyncState.Succeeded,
+                "update" => state.UpdateQso(new UpdateQsoRequest { Qso = edited, SyncToLotw = true }).LotwSyncSuccess,
+                _ => state.MergeQsoUpdate(new MergeQsoUpdateRequest
+                {
+                    BaseQso = original,
+                    Qso = edited,
+                    SyncToLotw = true,
+                }).LotwSyncSuccess,
+            });
+            try
+            {
+                await api.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                var saved = await Task.Run(() => state.LogQsoOnce(new LogQsoOnceRequest
+                {
+                    OperationId = Guid.NewGuid().ToString(),
+                    ExpectedLogbookId = identity,
+                    Qso = CreateQso("second", "KC7AVA", "N0CALL", time),
+                })).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("N0CALL", (await store.GetQsoAsync(saved.LocalId))!.WorkedCallsign);
+                Assert.False(pending.IsCompleted);
+            }
+            finally
+            {
+                api.Release.TrySetResult();
+                Assert.True(await pending.WaitAsync(TimeSpan.FromSeconds(10)));
+            }
+        }
+    }
+
+    [Fact]
+    public void LotwRefreshCanExcludeAQueuedContactAndAStaleFileCannotRequeueIt()
+    {
+        var store = new MemoryStorage();
+        var api = new FakeLotwApi(new LotwReport([], null));
+        var path = Path.Combine(Path.GetTempPath(), $"lotw-{Guid.NewGuid():N}", "config.toml");
+        var state = new ManagedEngineState(path, store, null, null, null, null, null, null, null, lotwApi: api);
+        static byte[] Adif(string status) => System.Text.Encoding.UTF8.GetBytes(
+            $"<STATION_CALLSIGN:6>KC7AVA<CALL:4>W1AW<QSO_DATE:8>20260203<TIME_ON:6>120000<BAND:3>20M<MODE:2>CW<LOTW_QSL_SENT:1>{status}<EOR>");
+        Assert.Equal(1U, state.ImportAdif(Adif("Q"), refresh: false).RecordsImported);
+        Assert.Equal(1U, state.ImportAdif(Adif("N"), refresh: true).RecordsUpdated);
+        Assert.Equal(0U, state.ImportAdif(Adif("Q"), refresh: true).RecordsUpdated);
+        Assert.Equal(QslStatus.No, Assert.Single(state.ListQsos(new ListQsosRequest())).LotwSentStatus);
+        var request = new SyncWithLotwRequest { Upload = true, Download = false };
+        Assert.Equal(0U, state.SyncWithLotw(request, CancellationToken.None).UploadedRecords);
+        Assert.Empty(api.Uploaded);
+    }
+
+    [Fact]
+    public async Task LotwAndQrzPreserveEachOthersProgressWhenBothStartFromTheSameSnapshot()
+    {
+        foreach (var sqlite in new[] { false, true })
+        {
+            IEngineStorage storage = sqlite ? new SqliteStorageBuilder().InMemory().Build() : new MemoryStorage();
+            try
+            {
+                var store = storage.Logbook;
+                var start = await store.GetSyncMetadataAsync();
+                var time = ParseUtc("2026-08-08T02:50:00Z");
+                var qrz = start with { QrzQsoCount = 7, QrzLogbookOwner = "W1AW", LastSync = time };
+                var lotw = start with { LotwLastQsl = "2026-08-09 12:34:56", LotwLastSync = time.AddDays(1) };
+                await store.UpdateProviderMetadataAsync(CreateSyncProvider.Qrz, qrz);
+                await store.UpdateProviderMetadataAsync(CreateSyncProvider.Lotw, lotw);
+                var both = qrz with { LotwLastQsl = lotw.LotwLastQsl, LotwLastSync = lotw.LotwLastSync };
+                Assert.Equal(both, await store.GetSyncMetadataAsync());
+                await store.UpdateProviderMetadataAsync(CreateSyncProvider.Qrz, qrz with { QrzQsoCount = 9 });
+                Assert.Equal(both with { QrzQsoCount = 9 }, await store.GetSyncMetadataAsync());
+            }
+            finally
+            {
+                (storage as IDisposable)?.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task MissingSignerReleasesOnlyTheAttemptedStationForRetry()
+    {
+        foreach (var sqlite in new[] { false, true })
+        {
+            IEngineStorage storage = sqlite ? new SqliteStorageBuilder().InMemory().Build() : new MemoryStorage();
+            try
+            {
+                var store = storage.Logbook;
+                var time = ParseUtc("2026-08-08T02:50:00Z");
+                var home = CreateQso("home", "KC7AVA", "N7XAK", time);
+                home.StationSnapshot = new StationSnapshot { StationCallsign = "KC7AVA", Grid = "CN87ab" };
+                var away = CreateQso("away", "KC7AVA", "N7XAK", time);
+                away.StationSnapshot = new StationSnapshot { StationCallsign = "KC7AVA", Grid = "DM34" };
+                var other = CreateQso("other", "K7TST", "N7XAK", time);
+                foreach (var qso in new[] { home, away, other })
+                {
+                    await store.InsertQsoAsync(qso);
+                }
+                using var client = new LotwClient(new ManagedLotwSettings
+                {
+                    Username = "K7TST",
+                    Password = Guid.NewGuid().ToString(),
+                    TqslPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString(), "missing"),
+                    StationLocation = "Test station",
+                }, new StationProfile { StationCallsign = "kc7ava", Grid = "CN87" });
+                var result = await new LotwSyncEngine(client, store).SyncAsync(false, true, false, CancellationToken.None);
+                Assert.Equal(0, result.UploadedRecords);
+                Assert.Equal(3, result.ErrorRecords);
+                Assert.Empty(await store.ListUploadClaimsAsync());
+                Assert.Equal(LotwSyncStatus.Failed, (await store.GetQsoAsync("home"))!.LotwSyncStatus);
+                Assert.Equal(away, await store.GetQsoAsync("away"));
+                Assert.Equal(other, await store.GetQsoAsync("other"));
+                var api = new FakeLotwApi(new LotwReport([], null));
+                await new LotwSyncEngine(api, store).UploadSingleAsync(home, CancellationToken.None);
+                Assert.Equal(LotwSyncStatus.Uploaded, (await store.GetQsoAsync("home"))!.LotwSyncStatus);
+            }
+            finally
+            {
+                (storage as IDisposable)?.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ExclusionsApplyToBatchesSingleUploadsAndClaims()
+    {
+        var store = new MemoryStorage();
+        var api = new FakeLotwApi(new LotwReport([], null));
+        var engine = new LotwSyncEngine(api, store);
+        var time = ParseUtc("2026-08-08T02:50:00Z");
+        foreach (var (id, status, sent) in new (string, QslStatus, bool?)[]
+        {
+            ("no", QslStatus.No, false),
+            ("ignore", QslStatus.Ignore, null),
+            ("legacy", QslStatus.Unspecified, false),
+            ("queued", QslStatus.Queued, null),
+            ("requested", QslStatus.Requested, null),
+            ("absent", QslStatus.Unspecified, null),
+        })
+        {
+            var local = CreateQso(id, "KC7AVA", "N7XAK", time);
+            local.LotwSentStatus = status;
+            if (sent.HasValue)
+            {
+                local.LotwSent = sent.Value;
+            }
+            await store.InsertQsoAsync(local);
+        }
+        var result = await engine.SyncAsync(false, true, false, CancellationToken.None);
+        Assert.Equal(3, result.UploadedRecords);
+        Assert.Equal(0, result.ErrorRecords);
+        foreach (var id in new[] { "no", "ignore", "legacy" })
+        {
+            var stale = CreateQso(id, "KC7AVA", "N7XAK", time);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => engine.UploadSingleAsync(stale, CancellationToken.None));
+            Assert.Null(await store.BeginUploadClaimAsync(stale, CreateSyncProvider.Lotw, null));
+            var saved = await store.GetQsoAsync(id);
+            Assert.Equal(LotwSyncStatus.LocalOnly, saved!.LotwSyncStatus);
+            Assert.Null(saved.LotwSentDate);
+        }
+        Assert.Equal(["absent", "queued", "requested"], api.Uploaded.Order(StringComparer.Ordinal));
+        Assert.Empty(await store.ListUploadClaimsAsync());
+    }
+
+    [Theory]
+    [InlineData(QslStatus.No, QslStatus.Unspecified, null)]
+    [InlineData(QslStatus.Unspecified, QslStatus.Unspecified, null)]
+    [InlineData(QslStatus.Yes, QslStatus.No, false)]
+    [InlineData(QslStatus.Ignore, QslStatus.Yes, true)]
+    public async Task NegativeMissingOrContradictoryStatusInvalidatesTheWholeReport(
+        QslStatus card, QslStatus lotw, bool? received)
+    {
+        var store = new MemoryStorage();
+        var time = ParseUtc("2026-08-08T02:50:00Z");
+        var local = CreateQso("local", "KC7AVA", "N7XAK", time);
+        await store.InsertQsoAsync(local);
+        var remote = local.Clone();
+        remote.QslReceivedStatus = card;
+        remote.LotwReceivedStatus = lotw;
+        if (received.HasValue)
+        {
+            remote.LotwReceived = received.Value;
+        }
+        var api = new FakeLotwApi(new LotwReport([Confirmation("N7XAK", time), remote], "2026-08-09 14:00:00"));
+        var result = await new LotwSyncEngine(api, store).SyncAsync(false, false, true, CancellationToken.None);
+        Assert.Equal(0, result.ConfirmedRecords);
+        Assert.Equal(1, result.ErrorRecords);
+        Assert.Equal(local, await store.GetQsoAsync("local"));
+        Assert.Null((await store.GetSyncMetadataAsync()).LotwLastQsl);
+    }
+
+    [Fact]
+    public async Task MatchesOnlyTheStationAndExactModeWithALegacyStationFallback()
+    {
+        var store = new MemoryStorage();
+        var time = ParseUtc("2026-08-08T02:50:00Z");
+        var local = CreateQso("local", "KC7AVA", "N7XAK", time);
+        local.OwnerCallsign = "W1AW";
+        local.Submode = "FT8";
+        await store.InsertQsoAsync(local);
+        var wrong = Confirmation("N7XAK", time);
+        wrong.StationCallsign = "W1AW";
+        wrong.ExtraFields["APP_LOTW_OWNCALL"] = "KC7AVA";
+        wrong.WorkedGrid = "CN87";
+        var legacy = Confirmation("N7XAK", time);
+        legacy.WorkedCallsign = "n7xak";
+        legacy.StationCallsign = string.Empty;
+        legacy.ExtraFields["APP_LOTW_OWNCALL"] = "kc7ava";
+        var wrongMode = legacy.Clone();
+        wrongMode.Mode = Mode.Cw;
+        var wrongSubmode = legacy.Clone();
+        wrongSubmode.Submode = "FT4";
+        var outside = legacy.Clone();
+        outside.UtcTimestamp.Seconds += 1800;
+        outside.UtcTimestamp.Nanos = 1;
+        legacy.UtcTimestamp.Seconds -= 1800;
+        var api = new FakeLotwApi(new LotwReport([wrong, wrongMode, wrongSubmode, outside, legacy], null));
+        var result = await new LotwSyncEngine(api, store).SyncAsync(false, false, true, CancellationToken.None);
+        Assert.Equal(1, result.ConfirmedRecords);
+        Assert.Equal(4, result.UnmatchedRecords);
+        var saved = await store.GetQsoAsync("local");
+        Assert.True(saved!.LotwReceived);
+        Assert.Null(saved.LotwReceivedDate);
+        Assert.False(saved.HasWorkedGrid);
+    }
+
+    private static QsoRecord Confirmation(string call, DateTimeOffset time)
+    {
+        var report = CreateQso("report", "KC7AVA", call, time);
+        report.QslReceivedStatus = QslStatus.Yes;
+        return report;
+    }
+
     private static QsoRecord CreateQso(
         string localId,
         string stationCallsign,
@@ -380,15 +733,31 @@ public sealed class LotwSyncEngineTests
     private static DateTimeOffset ParseUtc(string value) =>
         DateTimeOffset.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
 
-    private sealed class FakeLotwApi(LotwReport report, Func<ValueTask<bool>>? editOnFetch = null) : ILotwApi
+    [Fact]
+    public async Task PartialBatchAcknowledgmentLeavesEveryAttemptForReview()
     {
+        var store = new MemoryStorage();
+        var time = ParseUtc("2026-08-08T02:50:00Z");
+        await store.InsertQsoAsync(CreateQso("one", "KC7AVA", "N7XAK", time));
+        await store.InsertQsoAsync(CreateQso("two", "KC7AVA", "W1AW", time));
+        var api = new FakeLotwApi(new LotwReport([], null), acknowledged: 1);
+        var result = await new LotwSyncEngine(api, store).SyncAsync(false, true, false, CancellationToken.None);
+        Assert.Equal(0, result.UploadedRecords);
+        Assert.Equal(2, result.ErrorRecords);
+        Assert.Equal(2, (await store.ListUploadClaimsAsync()).Count);
+    }
+
+    private sealed class FakeLotwApi(LotwReport report, Func<ValueTask<bool>>? editOnFetch = null, int? acknowledged = null) : ILotwApi
+    {
+        public List<string> Uploaded { get; } = [];
         public string? LastSince { get; private set; }
         public int UploadCount { get; private set; }
 
         public Task<int> UploadQsosAsync(IReadOnlyList<QsoRecord> qsos, CancellationToken cancellationToken)
         {
             UploadCount++;
-            return Task.FromResult(qsos.Count);
+            Uploaded.AddRange(qsos.Select(qso => qso.LocalId));
+            return Task.FromResult(acknowledged ?? qsos.Count);
         }
 
         public async Task<LotwReport> FetchConfirmationsAsync(string? since, CancellationToken cancellationToken)

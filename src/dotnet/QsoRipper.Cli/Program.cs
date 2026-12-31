@@ -91,6 +91,7 @@ try
             "config" => await ConfigCommand.RunAsync(channel, arguments.RemainingArgs, arguments.JsonOutput),
             "setup" => await SetupCommand.RunAsync(channel, arguments),
             "sync" => await SyncCommand.RunAsync(channel, arguments.Force, cancellationSource.Token),
+            "lotw-sync" => await LotwSyncCommand.RunAsync(channel, arguments, cancellationSource.Token),
             "sync-status" => await SyncStatusCommand.RunAsync(channel, arguments.JsonOutput),
             "rig-status" => await RigStatusCommand.RunAsync(channel, arguments.JsonOutput),
             "cw" => await CwCommand.RunAsync(channel, arguments.RemainingArgs, arguments.JsonOutput),

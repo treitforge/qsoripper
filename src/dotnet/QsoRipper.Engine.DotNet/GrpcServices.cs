@@ -582,7 +582,7 @@ internal sealed class ManagedLogbookGrpcService(ManagedEngineState state)
 
         try
         {
-            state.EnsureLotwSyncAvailable();
+            state.EnsureLotwSyncAvailable(request);
             await responseStream.WriteAsync(new SyncWithLotwResponse
             {
                 CurrentAction = "Starting LoTW sync.",

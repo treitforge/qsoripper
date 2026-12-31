@@ -1,5 +1,8 @@
 //! ARRL Logbook of the World adapters and synchronization workflow.
 
+mod report;
+
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,9 +12,9 @@ use tempfile::TempDir;
 use time::OffsetDateTime;
 use tokio::process::Command;
 
-use crate::adif::{parse_adi_qsos, serialize_adi_qsos};
+use crate::adif::serialize_adi_qsos;
 use crate::application::enrichment_backfill::fill_string;
-use crate::proto::qsoripper::domain::{LotwSyncStatus, QslStatus, QsoRecord};
+use crate::proto::qsoripper::domain::{LotwSyncStatus, QslStatus, QsoRecord, StationProfile};
 use crate::storage::{
     CreateSyncProvider, DeletedRecordsFilter, LogbookStore, QsoListQuery, QsoSortOrder,
     StorageError,
@@ -19,9 +22,11 @@ use crate::storage::{
 
 const DEFAULT_REPORT_URL: &str = "https://lotw.arrl.org/lotwuser/lotwreport.adi";
 const MATCH_TOLERANCE_SECONDS: i64 = 30 * 60;
+// Without this date LoTW can reuse a previous account query, even for a different log.
+const INITIAL_QSL_DATE: &str = "1970-01-01";
 
 /// Configuration for TQSL upload and `LoTW` confirmation download.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LotwConfig {
     /// `LoTW` account name used by the report endpoint.
     pub username: String,
@@ -37,6 +42,18 @@ pub struct LotwConfig {
     pub report_url: Url,
     /// Network and process timeout.
     pub timeout: Duration,
+    upload: bool,
+    download: bool,
+}
+
+impl std::fmt::Debug for LotwConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LotwConfig")
+            .field("upload", &self.upload)
+            .field("download", &self.download)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LotwConfig {
@@ -51,7 +68,25 @@ impl LotwConfig {
         tqsl_path: impl Into<PathBuf>,
         station_location: impl Into<String>,
     ) -> Result<Self, LotwError> {
+        Self::for_sync(username, password, tqsl_path, station_location, true, true)
+    }
+
+    /// Validate only the settings required by the enabled phases.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for missing settings or an empty request.
+    pub fn for_sync(
+        username: impl Into<String>,
+        password: impl Into<String>,
+        tqsl_path: impl Into<PathBuf>,
+        station_location: impl Into<String>,
+        upload: bool,
+        download: bool,
+    ) -> Result<Self, LotwError> {
         let config = Self {
+            upload,
+            download,
             username: username.into(),
             password: password.into(),
             tqsl_path: tqsl_path.into(),
@@ -71,8 +106,9 @@ impl LotwConfig {
     ///
     /// Returns an error when the supplied URL is invalid.
     pub fn with_report_url(mut self, report_url: &str) -> Result<Self, LotwError> {
-        self.report_url =
-            Url::parse(report_url).map_err(|error| LotwError::Configuration(error.to_string()))?;
+        self.report_url = Url::parse(report_url)
+            .map_err(|_| LotwError::Configuration("Invalid LoTW report URL.".into()))?;
+        self.validate()?;
         Ok(self)
     }
 
@@ -91,22 +127,41 @@ impl LotwConfig {
     }
 
     fn validate(&self) -> Result<(), LotwError> {
-        if self.username.trim().is_empty() {
+        if !self.upload && !self.download {
+            return Err(LotwError::Configuration(
+                "Select upload or download.".into(),
+            ));
+        }
+        if self.download && self.username.trim().is_empty() {
             return Err(LotwError::Configuration(
                 "LoTW username is not configured.".to_string(),
             ));
         }
-        if self.password.is_empty() {
+        if self.download && self.password.trim().is_empty() {
             return Err(LotwError::Configuration(
                 "LoTW password is not configured.".to_string(),
             ));
         }
-        if self.tqsl_path.as_os_str().is_empty() {
+        let url = &self.report_url;
+        let local_http = url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if self.download
+            && ((!local_http && url.scheme() != "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some())
+        {
+            return Err(LotwError::Configuration(
+                "Use an HTTPS LoTW report URL without credentials or query parameters.".into(),
+            ));
+        }
+        if self.upload && self.tqsl_path.as_os_str().is_empty() {
             return Err(LotwError::Configuration(
                 "TQSL executable is not configured.".to_string(),
             ));
         }
-        if self.station_location.trim().is_empty() {
+        if self.upload && self.station_location.trim().is_empty() {
             return Err(LotwError::Configuration(
                 "TQSL station location is not configured.".to_string(),
             ));
@@ -122,6 +177,29 @@ pub struct LotwReport {
     pub confirmations: Vec<QsoRecord>,
     /// `APP_LoTW_LASTQSL` header value, when present.
     pub high_water: Option<String>,
+}
+
+impl LotwReport {
+    fn validate(self) -> Result<Self, LotwError> {
+        if !self.confirmations.iter().all(positive_confirmation) {
+            return Err(LotwError::Adif(
+                "The report contains an unconfirmed QSO.".into(),
+            ));
+        }
+        Ok(self)
+    }
+}
+
+// ARRL reports QSL_RCVD. Older exports use LOTW_QSL_RCVD. A negative value wins.
+fn positive_confirmation(qso: &QsoRecord) -> bool {
+    let card = QslStatus::try_from(qso.qsl_received_status);
+    let lotw = QslStatus::try_from(qso.lotw_received_status);
+    matches!(card, Ok(QslStatus::Yes | QslStatus::Unspecified))
+        && matches!(lotw, Ok(QslStatus::Yes | QslStatus::Unspecified))
+        && qso.lotw_received != Some(false)
+        && (card == Ok(QslStatus::Yes)
+            || lotw == Ok(QslStatus::Yes)
+            || qso.lotw_received == Some(true))
 }
 
 /// Result of one TQSL upload process.
@@ -173,22 +251,75 @@ pub enum LotwError {
     #[error("LoTW report ADIF is invalid: {0}")]
     Adif(String),
     /// A local temporary-file operation failed.
-    #[error("LoTW staging failed: {0}")]
+    #[error("LoTW staging failed. Check the temporary folder.")]
     Io(#[from] std::io::Error),
     /// TQSL did not complete before the configured timeout.
-    #[error("TQSL timed out.")]
+    #[error("TQSL timed out. Review the upload before you retry.")]
     TqslTimeout,
+    /// The signer did not start or reported that no records were processed.
+    #[error("{0}")]
+    NotSent(&'static str),
     /// TQSL returned a failure status.
-    #[error("TQSL upload failed: {0}")]
+    #[error("TQSL upload failed. {0}")]
     Tqsl(String),
     /// Local QSO persistence failed.
     #[error("LoTW storage operation failed: {0}")]
     Storage(#[from] StorageError),
 }
 
+impl LotwError {
+    fn upload_completion(&self) -> crate::storage::UploadCompletion {
+        use crate::storage::UploadCompletion;
+        match self {
+            Self::NotSent(_) | Self::Io(_) => UploadCompletion::LotwNotSent,
+            _ => UploadCompletion::Unknown,
+        }
+    }
+}
+
+fn station_matches(qso: &QsoRecord, profile: &StationProfile) -> bool {
+    let call = profile.station_callsign.trim();
+    if call.is_empty() || !qso.station_callsign.trim().eq_ignore_ascii_case(call) {
+        return false;
+    }
+    let Some(saved) = &qso.station_snapshot else {
+        return true;
+    };
+    let here = profile
+        .grid
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    let there = saved
+        .grid
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    (saved.station_callsign.is_empty() || saved.station_callsign.trim().eq_ignore_ascii_case(call))
+        && (here.starts_with(&there) || there.starts_with(&here))
+        && saved.dxcc.zip(profile.dxcc).is_none_or(|(a, b)| a == b)
+        && compatible_field(saved.state.as_deref(), profile.state.as_deref())
+        && compatible_field(saved.county.as_deref(), profile.county.as_deref())
+}
+
+fn compatible_field(saved: Option<&str>, active: Option<&str>) -> bool {
+    saved.zip(active).is_none_or(|(a, b)| {
+        a.trim().is_empty() || b.trim().is_empty() || a.trim().eq_ignore_ascii_case(b.trim())
+    })
+}
+
+const WRONG_STATION: &str = "Check the station callsign and location before LoTW upload.";
+
 /// Testable boundary for `LoTW` upload and confirmation report operations.
 #[tonic::async_trait]
 pub trait LotwApi: Send + Sync {
+    /// Check the current station before reserving a QSO for upload.
+    fn accepts_station(&self, _qso: &QsoRecord) -> bool {
+        true
+    }
+
     /// Sign and upload the supplied QSO records with TQSL.
     async fn upload_qsos(&self, qsos: &[QsoRecord]) -> Result<LotwUploadResult, LotwError>;
 
@@ -200,6 +331,7 @@ pub trait LotwApi: Send + Sync {
 pub struct LotwClient {
     config: LotwConfig,
     http_client: Client,
+    station: Option<StationProfile>,
 }
 
 impl LotwClient {
@@ -211,18 +343,29 @@ impl LotwClient {
     pub fn new(config: LotwConfig) -> Result<Self, LotwError> {
         config.validate()?;
         let http_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(config.timeout)
             .build()
             .map_err(|error| LotwError::Network(error.without_url().to_string()))?;
         Ok(Self {
             config,
             http_client,
+            station: None,
         })
+    }
+
+    /// Bind uploads to the effective station at the start of this sync.
+    #[must_use]
+    pub fn with_upload_station(mut self, station: Option<StationProfile>) -> Self {
+        self.station = station;
+        self
     }
 
     async fn run_tqsl(&self, input_path: &Path) -> Result<(), LotwError> {
         let mut command = Command::new(&self.config.tqsl_path);
         command
+            .env_remove("QSORIPPER_LOTW_PASSWORD")
+            .env_remove("QSORIPPER_LOTW_CERTIFICATE_PASSWORD")
             .arg("-a")
             .arg("compliant")
             .arg("-d")
@@ -235,37 +378,43 @@ impl LotwClient {
             .arg("-u")
             .arg(input_path)
             .arg("-x")
+            .stdin(std::process::Stdio::null())
+            // Signer output can include the command line or contact data.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
 
-        let output = tokio::time::timeout(self.config.timeout, command.output())
+        let mut signer = command
+            .spawn()
+            .map_err(|_| LotwError::NotSent("TQSL did not start."))?;
+        let status = tokio::time::timeout(self.config.timeout, signer.wait())
             .await
-            .map_err(|_| LotwError::TqslTimeout)??;
-        if output.status.success() {
-            return Ok(());
-        }
-
-        let detail = sanitized_process_detail(
-            &output.stderr,
-            &output.stdout,
-            &[
-                self.config.password.as_str(),
-                self.config
-                    .certificate_password
-                    .as_deref()
-                    .unwrap_or_default(),
-            ],
-        );
-        Err(LotwError::Tqsl(detail))
+            .map_err(|_| LotwError::TqslTimeout)?;
+        tqsl_result(status.ok().and_then(|status| status.code()))
     }
 }
 
 #[tonic::async_trait]
 impl LotwApi for LotwClient {
+    fn accepts_station(&self, qso: &QsoRecord) -> bool {
+        self.config.upload
+            && self
+                .station
+                .as_ref()
+                .is_some_and(|station| station_matches(qso, station))
+    }
+
     async fn upload_qsos(&self, qsos: &[QsoRecord]) -> Result<LotwUploadResult, LotwError> {
         if qsos.is_empty() {
             return Ok(LotwUploadResult::default());
         }
 
+        if qsos.iter().any(|qso| {
+            !self.accepts_station(qso)
+                || !crate::storage::upload_is_eligible(qso, CreateSyncProvider::Lotw)
+        }) {
+            return Err(LotwError::NotSent(WRONG_STATION));
+        }
         let staging = TempDir::new()?;
         let input_path = staging.path().join("qsoripper-lotw-upload.adi");
         std::fs::write(&input_path, serialize_adi_qsos(qsos, true))?;
@@ -277,6 +426,11 @@ impl LotwApi for LotwClient {
     }
 
     async fn fetch_confirmations(&self, since: Option<&str>) -> Result<LotwReport, LotwError> {
+        if !self.config.download {
+            return Err(LotwError::Configuration(
+                "LoTW download is disabled.".into(),
+            ));
+        }
         let mut query = vec![
             ("login", self.config.username.as_str()),
             ("password", self.config.password.as_str()),
@@ -310,12 +464,7 @@ impl LotwApi for LotwClient {
             return Err(LotwError::Authentication);
         }
 
-        let high_water = extract_adif_field(&text, "APP_LOTW_LASTQSL");
-        let confirmations = parse_adi_qsos(&payload).await.map_err(LotwError::Adif)?;
-        Ok(LotwReport {
-            confirmations,
-            high_water,
-        })
+        LotwReport::parse(&payload).await
     }
 }
 
@@ -351,12 +500,19 @@ pub async fn execute_sync(
 
     if download {
         let mut metadata = store.get_sync_metadata().await?;
-        let since = if full_sync {
-            None
-        } else {
-            metadata.lotw_last_qsl.as_deref()
-        };
-        match api.fetch_confirmations(since).await {
+        let since = metadata
+            .lotw_last_qsl
+            .as_deref()
+            .filter(|value| !full_sync && report::valid_watermark(value))
+            .unwrap_or(INITIAL_QSL_DATE);
+        result
+            .confirmation_high_water
+            .clone_from(&metadata.lotw_last_qsl);
+        match api
+            .fetch_confirmations(Some(since))
+            .await
+            .and_then(LotwReport::validate)
+        {
             Ok(report) => {
                 result.confirmation_high_water = report
                     .high_water
@@ -365,8 +521,23 @@ pub async fn execute_sync(
                 result.processed_records = result
                     .processed_records
                     .saturating_add(saturating_u32(report.confirmations.len()));
+                // A full download must not scan the entire log for each confirmation.
+                let mut by_call: HashMap<String, Vec<&QsoRecord>> = HashMap::new();
+                if !report.confirmations.is_empty() {
+                    for local in &local_qsos {
+                        by_call
+                            .entry(local.worked_callsign.to_ascii_uppercase())
+                            .or_default()
+                            .push(local);
+                    }
+                }
                 for confirmation in &report.confirmations {
-                    let matches = find_confirmation_matches(confirmation, &local_qsos);
+                    let candidates =
+                        by_call.get(&confirmation.worked_callsign.to_ascii_uppercase());
+                    let matches = find_confirmation_matches(
+                        confirmation,
+                        candidates.into_iter().flatten().copied(),
+                    );
                     match matches.as_slice() {
                         [] => {
                             result.unmatched_records = result.unmatched_records.saturating_add(1);
@@ -394,7 +565,9 @@ pub async fn execute_sync(
                 metadata
                     .lotw_last_qsl
                     .clone_from(&result.confirmation_high_water);
-                store.upsert_sync_metadata(&metadata).await?;
+                store
+                    .update_provider_metadata(CreateSyncProvider::Lotw, &metadata)
+                    .await?;
             }
             Err(error) => {
                 result.error_records = result.error_records.saturating_add(1);
@@ -416,7 +589,7 @@ async fn upload_pending_qsos(
     result: &mut LotwSyncResult,
     errors: &mut Vec<String>,
 ) -> Result<(), LotwError> {
-    let (claims, _leases) = pending_uploads(store, local_qsos, result, errors).await?;
+    let (claims, _leases) = pending_uploads(api, store, local_qsos, result, errors).await?;
     if claims.is_empty() {
         return Ok(());
     }
@@ -448,9 +621,13 @@ async fn upload_pending_qsos(
             result.error_records = result
                 .error_records
                 .saturating_add(saturating_u32(pending.len()));
+            let completion = outcome.as_ref().err().map_or(
+                crate::storage::UploadCompletion::Unknown,
+                LotwError::upload_completion,
+            );
             for claim in &claims {
                 store
-                    .complete_upload_claim(claim, crate::storage::UploadCompletion::Unknown, None)
+                    .complete_upload_claim(claim, completion.clone(), None)
                     .await?;
             }
             errors.push(match outcome {
@@ -463,6 +640,7 @@ async fn upload_pending_qsos(
 }
 
 async fn pending_uploads(
+    api: &dyn LotwApi,
     store: &dyn LogbookStore,
     local_qsos: &[QsoRecord],
     result: &mut LotwSyncResult,
@@ -471,7 +649,7 @@ async fn pending_uploads(
     let identity = store.logbook_identity().await?;
     let mut candidates = local_qsos
         .iter()
-        .filter(|qso| lotw_upload_is_pending(qso))
+        .filter(|qso| crate::storage::upload_is_eligible(qso, CreateSyncProvider::Lotw))
         .collect::<Vec<_>>();
     candidates.sort_by_key(|qso| {
         crate::storage::upload_lock_stripe(&identity, CreateSyncProvider::Lotw, &qso.local_id)
@@ -480,7 +658,16 @@ async fn pending_uploads(
     let mut leases: Vec<Box<dyn Send>> = Vec::new();
     let mut last_stripe = None;
     let mut stripe_available = false;
+    let mut station_error = false;
     for qso in candidates {
+        if !api.accepts_station(qso) {
+            if !station_error {
+                errors.push(WRONG_STATION.to_owned());
+                station_error = true;
+            }
+            result.error_records = result.error_records.saturating_add(1);
+            continue;
+        }
         let stripe =
             crate::storage::upload_lock_stripe(&identity, CreateSyncProvider::Lotw, &qso.local_id);
         if last_stripe != Some(stripe) {
@@ -568,7 +755,15 @@ async fn upload_claimed_qso(
         let current = store.get_qso(&snapshot.local_id).await?.ok_or_else(|| {
             LotwError::Storage(StorageError::backend("QSO disappeared before LoTW upload"))
         })?;
-        if !blocked && !crate::storage::upload_is_eligible(&current, CreateSyncProvider::Lotw) {
+        if crate::storage::lotw_upload_excluded(&current) {
+            return Err(LotwError::Configuration(
+                "This QSO excludes LoTW upload.".into(),
+            ));
+        }
+        if !blocked
+            && operation_id.is_none()
+            && !crate::storage::upload_is_eligible(&current, CreateSyncProvider::Lotw)
+        {
             return Ok(current);
         }
         return Err(LotwError::Storage(StorageError::backend(
@@ -594,8 +789,12 @@ async fn upload_claimed_qso(
             }
         }
         outcome => {
+            let completion = outcome
+                .as_ref()
+                .err()
+                .map_or(UploadCompletion::Unknown, LotwError::upload_completion);
             store
-                .complete_upload_claim(&claim, UploadCompletion::Unknown, None)
+                .complete_upload_claim(&claim, completion, None)
                 .await?;
             return Err(outcome.err().unwrap_or_else(|| {
                 LotwError::Storage(StorageError::backend("LoTW did not confirm the upload"))
@@ -608,16 +807,6 @@ async fn upload_claimed_qso(
             snapshot.local_id
         )))
     })
-}
-
-fn lotw_upload_is_pending(qso: &QsoRecord) -> bool {
-    matches!(
-        LotwSyncStatus::try_from(qso.lotw_sync_status).unwrap_or(LotwSyncStatus::LocalOnly),
-        LotwSyncStatus::LocalOnly
-            | LotwSyncStatus::Queued
-            | LotwSyncStatus::Modified
-            | LotwSyncStatus::Failed
-    )
 }
 
 enum ConfirmationResult {
@@ -651,7 +840,7 @@ async fn apply_confirmation(
             replacement.lotw_received_date = confirmation
                 .lotw_received_date
                 .or(confirmation.qsl_received_date)
-                .or_else(|| Some(timestamp_now()));
+                .or(current.lotw_received_date);
             replacement.lotw_sync_status = LotwSyncStatus::Confirmed.into();
             merge_confirmation_enrichment(&mut replacement, confirmation);
             ConfirmationResult::Confirmed
@@ -669,18 +858,29 @@ async fn apply_confirmation(
 
 fn find_confirmation_matches<'a>(
     confirmation: &QsoRecord,
-    local_qsos: &'a [QsoRecord],
+    local_qsos: impl IntoIterator<Item = &'a QsoRecord>,
 ) -> Vec<&'a QsoRecord> {
     local_qsos
-        .iter()
+        .into_iter()
         .filter(|local| matches_confirmation(local, confirmation))
         .collect()
 }
 
 fn matches_confirmation(local: &QsoRecord, confirmation: &QsoRecord) -> bool {
     if local.deleted_at.is_some()
+        || confirmation.band == 0
+        || confirmation.mode == 0
         || local.band != confirmation.band
         || local.mode != confirmation.mode
+        || local
+            .submode
+            .as_deref()
+            .zip(confirmation.submode.as_deref())
+            .is_some_and(|(a, b)| {
+                !a.trim().is_empty()
+                    && !b.trim().is_empty()
+                    && !a.trim().eq_ignore_ascii_case(b.trim())
+            })
         || !local
             .worked_callsign
             .eq_ignore_ascii_case(&confirmation.worked_callsign)
@@ -694,31 +894,20 @@ fn matches_confirmation(local: &QsoRecord, confirmation: &QsoRecord) -> bool {
     let station = report_station_callsign(confirmation);
     !station.is_empty()
         && local.station_callsign.eq_ignore_ascii_case(station)
-        && start.seconds.abs_diff(remote.seconds)
-            <= u64::try_from(MATCH_TOLERANCE_SECONDS).unwrap_or(u64::MAX)
+        && (i128::from(start.seconds) * 1_000_000_000 + i128::from(start.nanos)
+            - i128::from(remote.seconds) * 1_000_000_000
+            - i128::from(remote.nanos))
+        .abs()
+            <= i128::from(MATCH_TOLERANCE_SECONDS) * 1_000_000_000
 }
 
 fn report_station_callsign(qso: &QsoRecord) -> &str {
     if !qso.station_callsign.trim().is_empty() {
         return qso.station_callsign.trim();
     }
-    if let Some(owner) = qso
-        .owner_callsign
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        return owner.trim();
-    }
-    for key in ["APP_LOTW_OWNCALL", "OWNER_CALLSIGN"] {
-        if let Some(value) = qso
-            .extra_fields
-            .get(key)
-            .filter(|value| !value.trim().is_empty())
-        {
-            return value.trim();
-        }
-    }
-    ""
+    qso.extra_fields
+        .get("APP_LOTW_OWNCALL")
+        .map_or("", |value| value.trim())
 }
 
 fn merge_confirmation_enrichment(target: &mut QsoRecord, source: &QsoRecord) {
@@ -739,21 +928,6 @@ fn merge_confirmation_enrichment(target: &mut QsoRecord, source: &QsoRecord) {
     }
 }
 
-fn extract_adif_field(text: &str, field_name: &str) -> Option<String> {
-    let upper = text.to_ascii_uppercase();
-    let marker = format!("<{}:", field_name.to_ascii_uppercase());
-    let start = upper.find(&marker)? + marker.len();
-    let suffix = text.get(start..)?;
-    let length_end = suffix.find(['>', ':'])?;
-    let length = suffix.get(..length_end)?.parse::<usize>().ok()?;
-    let value_start = start + suffix.find('>')? + 1;
-    let value_end = value_start.checked_add(length)?;
-    text.get(value_start..value_end)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
 fn looks_like_authentication_failure(text: &str) -> bool {
     let normalized = text.trim_start().to_ascii_lowercase();
     normalized.starts_with("<!doctype html")
@@ -762,19 +936,18 @@ fn looks_like_authentication_failure(text: &str) -> bool {
         || (normalized.contains("login") && normalized.contains("failed"))
 }
 
-fn sanitized_process_detail(stderr: &[u8], stdout: &[u8], secrets: &[&str]) -> String {
-    let raw = if stderr.is_empty() { stdout } else { stderr };
-    let detail = String::from_utf8_lossy(raw)
-        .trim()
-        .replace(['\r', '\n'], " ");
-    if detail.is_empty() {
-        "process returned a failure status".to_string()
-    } else {
-        let mut redacted = detail;
-        for secret in secrets.iter().filter(|value| !value.is_empty()) {
-            redacted = redacted.replace(secret, "[REDACTED]");
-        }
-        redacted.chars().take(500).collect()
+fn tqsl_result(code: Option<i32>) -> Result<(), LotwError> {
+    match code {
+        Some(0) => Ok(()),
+        Some(8) => Err(LotwError::NotSent(
+            "TQSL processed no contacts. Check duplicates and certificate dates.",
+        )),
+        Some(code) => Err(LotwError::Tqsl(format!(
+            "TQSL returned code {code}. Review the upload before you retry."
+        ))),
+        None => Err(LotwError::Tqsl(
+            "The result is unknown. Review the upload before you retry.".into(),
+        )),
     }
 }
 
@@ -796,9 +969,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        extract_adif_field, find_confirmation_matches, looks_like_authentication_failure,
-        merge_confirmation_enrichment, report_station_callsign, sanitized_process_detail, LotwApi,
-        LotwClient, LotwConfig, LotwError,
+        find_confirmation_matches, looks_like_authentication_failure,
+        merge_confirmation_enrichment, report_station_callsign, tqsl_result, LotwApi, LotwClient,
+        LotwConfig, LotwError,
     };
     use crate::proto::qsoripper::domain::{Band, Mode, QsoRecord};
     use prost_types::Timestamp;
@@ -812,15 +985,6 @@ mod tests {
             mode: Mode::Ft8.into(),
             ..QsoRecord::default()
         }
-    }
-
-    #[test]
-    fn extracts_confirmation_high_water_from_adif_header() {
-        let text = "<APP_LoTW_LASTQSL:19>2026-08-09 12:34:56<EOH>";
-        assert_eq!(
-            extract_adif_field(text, "APP_LOTW_LASTQSL").as_deref(),
-            Some("2026-08-09 12:34:56")
-        );
     }
 
     #[test]
@@ -852,15 +1016,12 @@ mod tests {
     }
 
     #[test]
-    fn tqsl_error_detail_redacts_passwords() {
-        let detail = sanitized_process_detail(
-            b"certificate passphrase was secret-value",
-            b"",
-            &["secret-value"],
-        );
-
-        assert!(!detail.contains("secret-value"));
-        assert!(detail.contains("[REDACTED]"));
+    fn tqsl_exit_code_alone_determines_whether_retry_is_safe() {
+        assert!(tqsl_result(Some(0)).is_ok());
+        assert!(matches!(tqsl_result(Some(8)), Err(LotwError::NotSent(_))));
+        for code in [Some(9), Some(11), None] {
+            assert!(matches!(tqsl_result(code), Err(LotwError::Tqsl(_))));
+        }
     }
 
     #[test]
@@ -877,6 +1038,23 @@ mod tests {
                 .expect_err("configuration must fail");
             assert!(error.to_string().to_ascii_lowercase().contains(expected));
         }
+    }
+
+    #[test]
+    fn phase_specific_configuration_protects_credentials() {
+        let upload = LotwConfig::for_sync("", "", "tqsl", "Home", true, false).expect("upload");
+        assert!(LotwClient::new(upload).is_ok());
+        let download =
+            LotwConfig::for_sync("W1AW", "fixture", "", "", false, true).expect("download");
+        assert!(!format!("{download:?}").contains("fixture"));
+        for url in [
+            "http://example.org/report",
+            "file:///report",
+            "https://user@example.org/report",
+        ] {
+            assert!(download.clone().with_report_url(url).is_err());
+        }
+        assert!(download.with_report_url("http://[::1]/report").is_ok());
     }
 
     #[test]
@@ -911,10 +1089,10 @@ mod tests {
         let body = concat!(
             "Generated by ARRL Logbook of the World\n",
             "<ADIF_VER:5>3.1.4\n",
-            "<APP_LoTW_LASTQSL:19>2026-08-09 12:34:56<EOH>\n",
+            "<APP_LoTW_LASTQSL:19>2026-08-09 12:34:56<APP_LoTW_NUMREC:1>1<EOH>\n",
             "<CALL:5>N7XAK<STATION_CALLSIGN:6>KC7AVA",
             "<QSO_DATE:8>20260808<TIME_ON:6>031000",
-            "<BAND:3>20M<MODE:3>FT8<EOR>"
+            "<BAND:3>20M<MODE:3>FT8<QSL_RCVD:1>Y<EOR>"
         );
         let (url, request_rx, server) = start_http_server(200, body);
         let client = report_client(&url);
@@ -966,8 +1144,7 @@ mod tests {
         assert!(find_confirmation_matches(&remote, &local).is_empty());
 
         remote.owner_callsign = Some(" kc7ava ".to_string());
-        assert_eq!(report_station_callsign(&remote), "kc7ava");
-        assert_eq!(find_confirmation_matches(&remote, &local).len(), 1);
+        assert!(find_confirmation_matches(&remote, &local).is_empty());
 
         remote.owner_callsign = None;
         remote
@@ -979,8 +1156,9 @@ mod tests {
         remote
             .extra_fields
             .insert("OWNER_CALLSIGN".to_string(), "KC7AVA".to_string());
-        assert_eq!(report_station_callsign(&remote), "KC7AVA");
+        assert_eq!(report_station_callsign(&remote), "");
 
+        remote.station_callsign = "KC7AVA".into();
         remote.utc_timestamp = None;
         assert!(find_confirmation_matches(&remote, &local).is_empty());
 
@@ -1000,21 +1178,10 @@ mod tests {
     }
 
     #[test]
-    fn adif_and_process_helpers_reject_malformed_values() {
-        assert_eq!(extract_adif_field("missing", "FIELD"), None);
-        assert_eq!(extract_adif_field("<FIELD:x>value", "FIELD"), None);
-        assert_eq!(extract_adif_field("<FIELD:20>short", "FIELD"), None);
+    fn report_authentication_errors_are_recognized() {
         assert!(looks_like_authentication_failure("The password is invalid"));
         assert!(looks_like_authentication_failure("Login failed"));
         assert!(!looks_like_authentication_failure("<EOH><EOR>"));
-        assert_eq!(
-            sanitized_process_detail(b"", b"", &[]),
-            "process returned a failure status"
-        );
-        assert_eq!(
-            sanitized_process_detail(b"", b"line one\r\nline two", &[]),
-            "line one  line two"
-        );
     }
 
     fn report_client(url: &str) -> LotwClient {

@@ -668,6 +668,46 @@ public sealed partial class SqliteStorage : IEngineStorage, ILogbookStore, ILook
     }
 
     /// <inheritdoc />
+    public ValueTask UpdateProviderMetadataAsync(CreateSyncProvider provider, SyncMetadata metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        lock (_lock)
+        {
+            ThrowIfDisposed();
+            using var cmd = _connection.CreateCommand();
+            switch (provider)
+            {
+                case CreateSyncProvider.Qrz:
+                    cmd.CommandText =
+                        """
+                        INSERT INTO sync_metadata (id, qrz_qso_count, last_sync_ms, qrz_logbook_owner)
+                        VALUES (1, $count, $time, $owner) ON CONFLICT(id) DO UPDATE SET
+                            qrz_qso_count = excluded.qrz_qso_count, last_sync_ms = excluded.last_sync_ms,
+                            qrz_logbook_owner = excluded.qrz_logbook_owner
+                        """;
+                    cmd.Parameters.AddWithValue("$count", metadata.QrzQsoCount);
+                    cmd.Parameters.AddWithValue("$time", metadata.LastSync is { } lastSync ? (object)lastSync.ToUnixTimeMilliseconds() : DBNull.Value);
+                    cmd.Parameters.AddWithValue("$owner", (object?)metadata.QrzLogbookOwner ?? DBNull.Value);
+                    break;
+                case CreateSyncProvider.Lotw:
+                    cmd.CommandText =
+                        """
+                        INSERT INTO sync_metadata (id, lotw_last_sync_ms, lotw_last_qsl)
+                        VALUES (1, $time, $qsl) ON CONFLICT(id) DO UPDATE SET
+                            lotw_last_sync_ms = excluded.lotw_last_sync_ms, lotw_last_qsl = excluded.lotw_last_qsl
+                        """;
+                    cmd.Parameters.AddWithValue("$time", metadata.LotwLastSync is { } lastLotw ? (object)lastLotw.ToUnixTimeMilliseconds() : DBNull.Value);
+                    cmd.Parameters.AddWithValue("$qsl", (object?)metadata.LotwLastQsl ?? DBNull.Value);
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(provider));
+            }
+            cmd.ExecuteNonQuery();
+        }
+        return default;
+    }
+
+    /// <inheritdoc />
     public ValueTask UpsertSyncMetadataAsync(SyncMetadata metadata)
     {
         ArgumentNullException.ThrowIfNull(metadata);

@@ -143,13 +143,21 @@ public sealed partial class SqliteStorage
     }
 
     /// <inheritdoc />
+    public ValueTask FailUnsentLotwUploadAsync(UploadClaim claim)
+    {
+        ArgumentNullException.ThrowIfNull(claim);
+        return FinishUploadClaimAsync(null, claim, null, null, lotwNotSent: true);
+    }
+
+    /// <inheritdoc />
     public ValueTask ResolveUploadClaimAsync(string expectedIdentity, UploadClaim claim, UploadClaimResolution resolution, string? qrzLogid)
     {
         ArgumentNullException.ThrowIfNull(claim);
         return FinishUploadClaimAsync(expectedIdentity, claim, resolution, qrzLogid);
     }
 
-    private ValueTask FinishUploadClaimAsync(string? identity, UploadClaim expected, UploadClaimResolution? resolution, string? qrzLogid)
+    private ValueTask FinishUploadClaimAsync(string? identity, UploadClaim expected, UploadClaimResolution? resolution,
+        string? qrzLogid, bool lotwNotSent = false)
     {
         lock (_lock)
         {
@@ -171,7 +179,20 @@ public sealed partial class SqliteStorage
             var current = GetQsoInTransaction(claim.LocalId, transaction)
                 ?? throw new InvalidOperationException("The local QSO is unavailable.");
             var recordChanged = false;
-            if (resolution is null or UploadClaimResolution.AlreadyUploaded)
+            if (lotwNotSent)
+            {
+                if (claim.Provider != CreateSyncProvider.Lotw ||
+                    (claim.CreateOperationId is { } id && GetOperationCore(id, transaction)?.LotwSyncState != 2))
+                {
+                    throw new InvalidOperationException("Expected a pending LoTW upload.");
+                }
+                if (UploadClaimMetadata.IsEligible(current, claim.Provider))
+                {
+                    current.LotwSyncStatus = LotwSyncStatus.Failed;
+                    recordChanged = true;
+                }
+            }
+            else if (resolution is null or UploadClaimResolution.AlreadyUploaded)
             {
                 EnsureQrzLogidAvailableCore(claim.LocalId, claim.Provider, qrzLogid, transaction);
                 UploadClaimMetadata.Apply(current, claim, qrzLogid);
@@ -209,7 +230,7 @@ public sealed partial class SqliteStorage
                     ? "UPDATE qso_create_operations SET qrz_sync_state = $state WHERE operation_id = $operation"
                     : "UPDATE qso_create_operations SET lotw_sync_state = $state WHERE operation_id = $operation";
 #pragma warning restore CA2100
-                updateOperation.Parameters.AddWithValue("$state", resolution == UploadClaimResolution.VerifiedNotUploadedAllowRetry ? 4 : 3);
+                updateOperation.Parameters.AddWithValue("$state", lotwNotSent || resolution == UploadClaimResolution.VerifiedNotUploadedAllowRetry ? 4 : 3);
                 updateOperation.Parameters.AddWithValue("$operation", claim.CreateOperationId);
                 updateOperation.ExecuteNonQuery();
             }

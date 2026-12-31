@@ -294,6 +294,15 @@ pub trait LogbookStore: Send + Sync {
     /// Replace the persisted remote sync metadata snapshot.
     async fn upsert_sync_metadata(&self, metadata: &SyncMetadata) -> Result<(), StorageError>;
 
+    /// Save one provider's fields atomically without replacing another provider's progress.
+    async fn update_provider_metadata(
+        &self,
+        _provider: CreateSyncProvider,
+        _metadata: &SyncMetadata,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Unsupported("provider sync metadata".into()))
+    }
+
     /// Permanently remove soft-deleted QSOs matching the provided filters.
     ///
     /// Only rows with `deleted_at IS NOT NULL` are eligible. When `local_ids`

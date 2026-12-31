@@ -45,7 +45,9 @@ fn apply_claim_result(
         if !update_qso_record(connection, &current)? {
             return Err(StorageError::backend("Upload QSO no longer exists"));
         }
-    } else if *completion == UploadCompletion::NotSent && claim.provider == CreateSyncProvider::Qrz
+    } else if (*completion == UploadCompletion::NotSent
+        && claim.provider == CreateSyncProvider::Qrz)
+        || *completion == UploadCompletion::LotwNotSent
     {
         let bytes = query_optional::<Vec<u8>>(
             connection,
@@ -56,9 +58,20 @@ fn apply_claim_result(
         .map_err(map_sqlite_error)?
         .ok_or_else(|| StorageError::backend("Upload QSO no longer exists"))?;
         let mut current = decode_qso(&bytes)?;
-        if qsoripper_core::storage::clear_unneeded_remote_delete(&mut current)
-            && !update_qso_record(connection, &current)?
-        {
+        let changed = if *completion == UploadCompletion::LotwNotSent {
+            if claim.provider != CreateSyncProvider::Lotw {
+                return Err(StorageError::backend("Expected a LoTW upload claim"));
+            }
+            let pending = qsoripper_core::storage::upload_is_eligible(&current, claim.provider);
+            if pending {
+                current.lotw_sync_status =
+                    qsoripper_core::proto::qsoripper::domain::LotwSyncStatus::Failed.into();
+            }
+            pending
+        } else {
+            qsoripper_core::storage::clear_unneeded_remote_delete(&mut current)
+        };
+        if changed && !update_qso_record(connection, &current)? {
             return Err(StorageError::backend("Upload QSO no longer exists"));
         }
     }
@@ -631,7 +644,11 @@ impl LogbookStore for SqliteStorage {
                     "An unknown upload cannot be reconciled without a decision",
                 ));
             }
-            if completion == UploadCompletion::NotSent && audit_action.is_none() {
+            if matches!(
+                completion,
+                UploadCompletion::NotSent | UploadCompletion::LotwNotSent
+            ) && audit_action.is_none()
+            {
                 if let Some(operation_id) = &stored.create_operation_id {
                     let pending = query_create_operation(&connection, operation_id)?.is_some_and(
                         |operation| match stored.provider {
@@ -647,7 +664,7 @@ impl LogbookStore for SqliteStorage {
             apply_claim_result(&connection, &stored, &completion)?;
             let sync_state = match &completion {
                 UploadCompletion::Succeeded { .. } => 3,
-                UploadCompletion::NotSent => 4,
+                UploadCompletion::NotSent | UploadCompletion::LotwNotSent => 4,
                 UploadCompletion::Unknown => 5,
             };
             if let Some(operation_id) = &stored.create_operation_id {
@@ -1380,6 +1397,41 @@ impl LogbookStore for SqliteStorage {
             }),
             State::Done => Ok(SyncMetadata::default()),
         }
+    }
+
+    async fn update_provider_metadata(
+        &self,
+        provider: CreateSyncProvider,
+        metadata: &SyncMetadata,
+    ) -> Result<(), StorageError> {
+        let connection = self.connection()?;
+        match provider {
+            CreateSyncProvider::Qrz => execute_statement(
+                &connection,
+                "INSERT INTO sync_metadata (id, qrz_qso_count, last_sync_ms, qrz_logbook_owner)
+                 VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+                    qrz_qso_count = excluded.qrz_qso_count, last_sync_ms = excluded.last_sync_ms,
+                    qrz_logbook_owner = excluded.qrz_logbook_owner",
+                &[
+                    Value::Integer(i64::from(metadata.qrz_qso_count)),
+                    Value::from(timestamp_to_millis(metadata.last_sync.as_ref())),
+                    Value::from(metadata.qrz_logbook_owner.as_deref()),
+                ],
+            ),
+            CreateSyncProvider::Lotw => execute_statement(
+                &connection,
+                "INSERT INTO sync_metadata (id, lotw_last_sync_ms, lotw_last_qsl)
+                 VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET
+                    lotw_last_sync_ms = excluded.lotw_last_sync_ms,
+                    lotw_last_qsl = excluded.lotw_last_qsl",
+                &[
+                    Value::from(timestamp_to_millis(metadata.lotw_last_sync.as_ref())),
+                    Value::from(metadata.lotw_last_qsl.as_deref()),
+                ],
+            ),
+        }
+        .map_err(map_sqlite_error)?;
+        Ok(())
     }
 
     async fn upsert_sync_metadata(&self, metadata: &SyncMetadata) -> Result<(), StorageError> {

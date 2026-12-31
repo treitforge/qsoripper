@@ -409,6 +409,31 @@ public sealed partial class MemoryStorage : IEngineStorage, ILogbookStore, ILook
     }
 
     /// <inheritdoc />
+    public ValueTask UpdateProviderMetadataAsync(CreateSyncProvider provider, SyncMetadata metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        lock (_lock)
+        {
+            _syncMetadata = provider switch
+            {
+                CreateSyncProvider.Qrz => _syncMetadata with
+                {
+                    QrzQsoCount = metadata.QrzQsoCount,
+                    LastSync = metadata.LastSync,
+                    QrzLogbookOwner = metadata.QrzLogbookOwner,
+                },
+                CreateSyncProvider.Lotw => _syncMetadata with
+                {
+                    LotwLastSync = metadata.LotwLastSync,
+                    LotwLastQsl = metadata.LotwLastQsl,
+                },
+                _ => throw new ArgumentOutOfRangeException(nameof(provider)),
+            };
+        }
+        return default;
+    }
+
+    /// <inheritdoc />
     public ValueTask UpsertSyncMetadataAsync(SyncMetadata metadata)
     {
         ArgumentNullException.ThrowIfNull(metadata);

@@ -130,6 +130,13 @@ impl LogbookStore for ContendedStore {
     async fn upsert_sync_metadata(&self, metadata: &SyncMetadata) -> Result<(), StorageError> {
         self.0.upsert_sync_metadata(metadata).await
     }
+    async fn update_provider_metadata(
+        &self,
+        provider: qsoripper_core::storage::CreateSyncProvider,
+        metadata: &SyncMetadata,
+    ) -> Result<(), StorageError> {
+        self.0.update_provider_metadata(provider, metadata).await
+    }
     async fn purge_deleted_qsos(
         &self,
         ids: &[String],
@@ -385,7 +392,7 @@ async fn confirmation_keeps_local_grid_and_flags_only_new_portable_grids() {
         local.worked_state = Some("OH".into());
         local.worked_cq_zone = Some(4);
         store.insert_qso(&local).await.expect("insert");
-        let mut confirmation = qso("report", 1_786_157_400);
+        let mut confirmation = confirmation("report", 1_786_157_400);
         confirmation.worked_callsign = call.into();
         confirmation.worked_grid = Some("FN31".into());
         confirmation.worked_state = Some("CT".into());
@@ -414,7 +421,10 @@ async fn repeated_confirmation_write_conflicts_do_not_report_success() {
     let local = qso("local", 1_786_157_400);
     store.insert_qso(&local).await.expect("insert");
     let api = MockLotwApi::successful(LotwReport {
-        confirmations: vec![local],
+        confirmations: vec![confirmation(
+            "report",
+            local.utc_timestamp.expect("timestamp").seconds,
+        )],
         high_water: None,
     });
     let result = execute_sync(&api, &store, false, false, true)
@@ -433,6 +443,7 @@ async fn confirmation_cannot_attach_a_home_grid_after_a_portable_correction() {
     let mut local = qso("local", 1_786_157_400);
     store.insert_qso(&local).await.expect("insert");
     let mut confirmation = local.clone();
+    confirmation.qsl_received_status = QslStatus::Yes.into();
     confirmation.worked_grid = Some("FN31".into());
     let mut api = MockLotwApi::successful(LotwReport {
         confirmations: vec![confirmation],
@@ -464,7 +475,7 @@ async fn sync_marks_ambiguous_matches_as_conflicts() {
         .await
         .expect("insert second QSO");
     let api = MockLotwApi::successful(LotwReport {
-        confirmations: vec![qso("report-1", 1_754_621_460)],
+        confirmations: vec![confirmation("report-1", 1_754_621_460)],
         high_water: None,
     });
 
@@ -535,7 +546,7 @@ async fn incremental_sync_preserves_high_water_and_reports_unmatched_qsos() {
         })
         .await
         .expect("save metadata");
-    let mut unmatched = qso("remote-1", 1_754_621_400);
+    let mut unmatched = confirmation("remote-1", 1_754_621_400);
     unmatched.worked_callsign = "W1AW".to_string();
     let api = MockLotwApi::successful(LotwReport {
         confirmations: vec![unmatched],
@@ -583,7 +594,7 @@ async fn full_sync_does_not_send_saved_high_water() {
             .lock()
             .expect("read captured high-water")
             .as_slice(),
-        &[None]
+        &[Some("1970-01-01".into())]
     );
 }
 
@@ -719,7 +730,7 @@ async fn single_upload_handles_deleted_and_missing_qsos() {
 }
 
 #[tokio::test]
-async fn invalid_lotw_status_is_treated_as_pending() {
+async fn invalid_lotw_status_cannot_authorize_an_upload() {
     let store = MemoryStorage::new();
     let mut local = qso("local-1", 1_754_621_400);
     local.lotw_sync_status = i32::MAX;
@@ -730,7 +741,338 @@ async fn invalid_lotw_status_is_treated_as_pending() {
         .await
         .expect("upload sync");
 
+    assert_eq!(result.uploaded_records, 0);
+    assert!(api.uploaded.lock().expect("uploads").is_empty());
+}
+
+#[tokio::test]
+async fn lotw_import_refresh_can_exclude_a_queued_contact_and_a_stale_file_cannot_requeue_it() {
+    use qsoripper_core::application::logbook::LogbookEngine;
+    let store = Arc::new(MemoryStorage::new());
+    let engine = LogbookEngine::new(store.clone());
+    for (status, refresh, counts) in [
+        ("Q", false, (1, 0)),
+        ("N", true, (0, 1)),
+        ("Q", true, (0, 0)),
+    ] {
+        let adif = format!("<STATION_CALLSIGN:6>KC7AVA<CALL:4>W1AW<QSO_DATE:8>20260203<TIME_ON:6>120000<BAND:3>20M<MODE:2>CW<LOTW_QSL_SENT:1>{status}<EOR>");
+        let records = parse_adi_qsos(adif.as_bytes()).await.expect("parse");
+        let summary = engine
+            .import_adif_qsos(records, None, refresh)
+            .await
+            .expect("import");
+        assert_eq!((summary.records_imported, summary.records_updated), counts);
+    }
+    let api = MockLotwApi::successful(LotwReport::default());
+    let result = execute_sync(&api, store.as_ref(), false, true, false)
+        .await
+        .expect("sync");
+    assert_eq!(result.uploaded_records, 0);
+    assert!(api.uploaded.lock().expect("uploads").is_empty());
+}
+
+#[tokio::test]
+async fn lotw_edit_and_merge_can_exclude_an_upload_even_while_an_attempt_finishes() {
+    use qsoripper_core::application::logbook::LogbookEngine;
+    use qsoripper_core::storage::{CreateSyncProvider, UploadCompletion};
+
+    for merge in [false, true] {
+        let store = Arc::new(MemoryStorage::new());
+        let engine = LogbookEngine::new(store.clone());
+        let local = qso("local", 1_754_621_400);
+        store.insert_qso(&local).await.expect("insert");
+        let claim = store
+            .begin_upload_claim("local", CreateSyncProvider::Lotw, None)
+            .await
+            .expect("reserve")
+            .expect("claim");
+        let mut edit = local.clone();
+        edit.lotw_sent_status = QslStatus::Ignore.into();
+        edit.notes = Some("Operator correction".into());
+        let saved = if merge {
+            engine.merge_qso_update(local, edit).await.expect("merge")
+        } else {
+            engine.update_qso(edit).await.expect("edit")
+        };
+        assert_eq!(saved.lotw_sent_status, QslStatus::Ignore as i32);
+        assert!(store
+            .complete_upload_claim(
+                &claim,
+                UploadCompletion::Succeeded { qrz_logid: None },
+                None
+            )
+            .await
+            .expect("complete"));
+        let mut saved = store.get_qso("local").await.expect("read").expect("saved");
+        assert!(saved.lotw_sent_date.is_some());
+        saved.lotw_sent_status = QslStatus::Yes.into();
+        let saved = engine.update_qso(saved).await.expect("stale edit");
+        assert_eq!(saved.lotw_sent_status, QslStatus::Ignore as i32);
+        assert!(!qsoripper_core::storage::upload_is_eligible(
+            &saved,
+            CreateSyncProvider::Lotw
+        ));
+    }
+}
+
+#[tokio::test]
+async fn lotw_notes_do_not_trigger_another_upload_but_frequency_changes_do() {
+    use qsoripper_core::application::logbook::LogbookEngine;
+    for status in [LotwSyncStatus::Uploaded, LotwSyncStatus::Confirmed] {
+        let store = Arc::new(MemoryStorage::new());
+        let engine = LogbookEngine::new(store.clone());
+        let mut local = qso("local", 1_754_621_400);
+        local.lotw_sync_status = status.into();
+        local.lotw_sent = Some(true);
+        local.lotw_sent_status = QslStatus::Yes.into();
+        store.insert_qso(&local).await.expect("insert");
+        local.notes = Some("Local notes".into());
+        local.comment = Some("A new comment".into());
+        let mut edited = engine.update_qso(local).await.expect("edit");
+        assert_eq!(edited.lotw_sync_status, status as i32);
+        let api = MockLotwApi::successful(LotwReport::default());
+        let result = execute_sync(&api, store.as_ref(), false, true, false)
+            .await
+            .expect("sync");
+        assert_eq!(result.uploaded_records, 0);
+        edited.frequency_hz = Some(14_074_000);
+        let changed = engine.update_qso(edited).await.expect("correction");
+        assert_eq!(changed.lotw_sync_status, LotwSyncStatus::Modified as i32);
+        let result = execute_sync(&api, store.as_ref(), false, true, false)
+            .await
+            .expect("sync");
+        assert_eq!(result.uploaded_records, 1);
+    }
+}
+
+#[tokio::test]
+async fn lotw_failed_start_completes_the_create_journal_without_blocking_explicit_retry() {
+    use qsoripper_core::lotw::{upload_created_qso, LotwClient, LotwConfig};
+    use qsoripper_core::proto::qsoripper::domain::StationProfile;
+    let store = MemoryStorage::new();
+    let local = qso("original", 1_754_621_400);
+    let operation = CreateOperation {
+        operation_id: "once".into(),
+        request_digest: vec![1],
+        local_id: local.local_id.clone(),
+        qrz_sync_state: LogQsoOnceSyncState::NotRequested.into(),
+        lotw_sync_state: LogQsoOnceSyncState::Pending.into(),
+        qrz_logid: None,
+    };
+    store
+        .create_qso_once(
+            &store.logbook_identity().await.expect("id"),
+            &operation,
+            &local,
+        )
+        .await
+        .expect("save");
+    let missing = std::env::temp_dir()
+        .join(qsoripper_core::domain::qso::new_local_id())
+        .join("missing");
+    let client = LotwClient::new(
+        LotwConfig::for_sync("", "", missing, "Test", true, false).expect("config"),
+    )
+    .expect("client")
+    .with_upload_station(Some(StationProfile {
+        station_callsign: local.station_callsign.clone(),
+        ..Default::default()
+    }));
+    assert!(matches!(
+        upload_created_qso(&client, &store, &local, "once").await,
+        Err(LotwError::NotSent(_))
+    ));
+    let stored = store
+        .get_create_operation("once")
+        .await
+        .expect("journal")
+        .expect("entry");
+    assert_eq!(stored.lotw_sync_state, LogQsoOnceSyncState::Failed as i32);
+    assert!(store.list_upload_claims().await.expect("review").is_empty());
+    let retry = MockLotwApi::successful(LotwReport::default());
+    let result = execute_sync(&retry, &store, false, true, false)
+        .await
+        .expect("retry");
     assert_eq!(result.uploaded_records, 1);
+}
+
+#[tokio::test]
+async fn lotw_missing_signer_releases_only_the_attempted_station_for_retry() {
+    use qsoripper_core::lotw::{LotwClient, LotwConfig};
+    use qsoripper_core::proto::qsoripper::domain::{StationProfile, StationSnapshot};
+    let store = MemoryStorage::new();
+    let mut home = qso("home", 1_754_621_400);
+    home.station_snapshot = Some(StationSnapshot {
+        station_callsign: "KC7AVA".into(),
+        grid: Some("CN87ab".into()),
+        ..Default::default()
+    });
+    let mut away = qso("away", 1_754_621_401);
+    away.station_snapshot = Some(StationSnapshot {
+        station_callsign: "KC7AVA".into(),
+        grid: Some("DM34".into()),
+        ..Default::default()
+    });
+    let mut other = qso("other", 1_754_621_402);
+    other.station_callsign = "K7TST".into();
+    for local in [&home, &away, &other] {
+        store.insert_qso(local).await.expect("insert");
+    }
+    let missing = std::env::temp_dir()
+        .join(qsoripper_core::domain::qso::new_local_id())
+        .join("missing");
+    let config = LotwConfig::new("K7TST", "fixture", missing, "Test station").expect("config");
+    let api = LotwClient::new(config)
+        .expect("client")
+        .with_upload_station(Some(StationProfile {
+            station_callsign: "kc7ava".into(),
+            grid: Some("CN87".into()),
+            ..Default::default()
+        }));
+    let result = execute_sync(&api, &store, false, true, false)
+        .await
+        .expect("sync");
+    assert_eq!((result.uploaded_records, result.error_records), (0, 3));
+    assert!(store.list_upload_claims().await.expect("claims").is_empty());
+    assert_eq!(
+        store
+            .get_qso("home")
+            .await
+            .expect("read")
+            .expect("home")
+            .lotw_sync_status,
+        LotwSyncStatus::Failed as i32
+    );
+    assert_eq!(store.get_qso("away").await.expect("read"), Some(away));
+    assert_eq!(store.get_qso("other").await.expect("read"), Some(other));
+    let retry = MockLotwApi::successful(LotwReport::default());
+    let saved = upload_single_qso(&retry, &store, &home)
+        .await
+        .expect("retry");
+    assert_eq!(saved.lotw_sync_status, LotwSyncStatus::Uploaded as i32);
+}
+
+#[tokio::test]
+async fn lotw_exclusions_apply_to_batches_single_uploads_and_claims() {
+    use qsoripper_core::storage::CreateSyncProvider;
+
+    let store = MemoryStorage::new();
+    let api = MockLotwApi::successful(LotwReport::default());
+    for (id, status, sent) in [
+        ("no", QslStatus::No, Some(false)),
+        ("ignore", QslStatus::Ignore, None),
+        ("legacy", QslStatus::Unspecified, Some(false)),
+        ("queued", QslStatus::Queued, None),
+        ("requested", QslStatus::Requested, None),
+        ("absent", QslStatus::Unspecified, None),
+    ] {
+        let mut local = qso(id, 1_754_621_400);
+        local.lotw_sent_status = status.into();
+        local.lotw_sent = sent;
+        store.insert_qso(&local).await.expect("insert");
+    }
+    let result = execute_sync(&api, &store, false, true, false)
+        .await
+        .expect("sync");
+    assert_eq!(result.uploaded_records, 3);
+    assert_eq!(result.error_records, 0);
+    for id in ["no", "ignore", "legacy"] {
+        let stale = qso(id, 1_754_621_400);
+        assert!(upload_single_qso(&api, &store, &stale).await.is_err());
+        assert!(store
+            .begin_upload_claim(id, CreateSyncProvider::Lotw, None)
+            .await
+            .expect("claim")
+            .is_none());
+        let local = store.get_qso(id).await.expect("read").expect("local");
+        assert_eq!(local.lotw_sync_status, LotwSyncStatus::LocalOnly as i32);
+        assert!(local.lotw_sent_date.is_none());
+    }
+    let mut uploaded = api.uploaded.lock().expect("uploads").clone();
+    uploaded.sort();
+    assert_eq!(uploaded, ["absent", "queued", "requested"]);
+    assert!(store.list_upload_claims().await.expect("claims").is_empty());
+}
+
+#[tokio::test]
+async fn lotw_rejects_negative_missing_and_contradictory_confirmation_status() {
+    for (card, lotw, received) in [
+        (QslStatus::No, QslStatus::Unspecified, None),
+        (QslStatus::Unspecified, QslStatus::Unspecified, None),
+        (QslStatus::Yes, QslStatus::No, Some(false)),
+        (QslStatus::Ignore, QslStatus::Yes, Some(true)),
+    ] {
+        let store = MemoryStorage::new();
+        let local = qso("local", 1_754_621_400);
+        store.insert_qso(&local).await.expect("insert");
+        let mut remote = local.clone();
+        remote.qsl_received_status = card.into();
+        remote.lotw_received_status = lotw.into();
+        remote.lotw_received = received;
+        let api = MockLotwApi::successful(LotwReport {
+            confirmations: vec![confirmation("valid", 1_754_621_400), remote],
+            high_water: Some("2026-08-02 12:00:00".into()),
+        });
+        let result = execute_sync(&api, &store, false, false, true)
+            .await
+            .expect("sync");
+        assert_eq!((result.confirmed_records, result.error_records), (0, 1));
+        assert_eq!(store.get_qso("local").await.expect("read"), Some(local));
+        assert!(store
+            .get_sync_metadata()
+            .await
+            .expect("metadata")
+            .lotw_last_qsl
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn lotw_matches_the_station_not_the_owner_and_requires_the_exact_mode() {
+    let store = MemoryStorage::new();
+    let mut local = qso("local", 1_754_621_400);
+    local.owner_callsign = Some("W1AW".into());
+    local.submode = Some("FT8".into());
+    store.insert_qso(&local).await.expect("insert");
+    let mut wrong = confirmation("wrong", 1_754_621_400);
+    wrong.station_callsign = "W1AW".into();
+    wrong
+        .extra_fields
+        .insert("APP_LOTW_OWNCALL".into(), "KC7AVA".into());
+    let mut legacy = confirmation("legacy", 1_754_621_400);
+    legacy.worked_callsign = "n7xak".into();
+    legacy.station_callsign.clear();
+    legacy
+        .extra_fields
+        .insert("APP_LOTW_OWNCALL".into(), "kc7ava".into());
+    let mut mode = legacy.clone();
+    mode.mode = Mode::Cw.into();
+    let mut submode = legacy.clone();
+    submode.submode = Some("FT4".into());
+    let mut outside = legacy.clone();
+    outside.utc_timestamp = Some(Timestamp {
+        seconds: 1_754_621_400 + 1800,
+        nanos: 1,
+    });
+    legacy.utc_timestamp = Some(timestamp(1_754_621_400 - 1800));
+    let api = MockLotwApi::successful(LotwReport {
+        confirmations: vec![wrong, mode, submode, outside, legacy],
+        high_water: None,
+    });
+    let result = execute_sync(&api, &store, false, false, true)
+        .await
+        .expect("sync");
+    assert_eq!((result.confirmed_records, result.unmatched_records), (1, 4));
+    let saved = store.get_qso("local").await.expect("read").expect("local");
+    assert_eq!(saved.lotw_received, Some(true));
+    assert!(saved.lotw_received_date.is_none());
+}
+
+fn confirmation(id: &str, seconds: i64) -> QsoRecord {
+    QsoRecord {
+        qsl_received_status: QslStatus::Yes.into(),
+        ..qso(id, seconds)
+    }
 }
 
 fn qso(local_id: &str, seconds: i64) -> QsoRecord {

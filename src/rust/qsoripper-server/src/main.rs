@@ -447,7 +447,11 @@ impl DeveloperLogbookService {
             .map_err(|err| format!("Failed to create QRZ logbook client: {err}"))
     }
 
-    async fn build_lotw_client(&self) -> Result<lotw::LotwClient, String> {
+    async fn build_lotw_client(
+        &self,
+        upload: bool,
+        download: bool,
+    ) -> Result<lotw::LotwClient, String> {
         let effective = self.runtime_config.effective_values().await;
         let value = |key: &str| effective.get(key).cloned().unwrap_or_default();
 
@@ -455,7 +459,7 @@ impl DeveloperLogbookService {
             .get(runtime_config::LOTW_TIMEOUT_SECONDS_ENV_VAR)
             .map_or(Ok(60), |value| value.parse::<u64>())
             .map_err(|_| "LoTW timeout must be an integer.".to_string())?;
-        let config = LotwConfig::new(
+        let config = LotwConfig::for_sync(
             value(runtime_config::LOTW_USERNAME_ENV_VAR),
             value(runtime_config::LOTW_PASSWORD_ENV_VAR),
             effective
@@ -463,8 +467,13 @@ impl DeveloperLogbookService {
                 .cloned()
                 .unwrap_or_else(|| runtime_config::DEFAULT_LOTW_TQSL_PATH.to_string()),
             value(runtime_config::LOTW_STATION_LOCATION_ENV_VAR),
+            upload,
+            download,
         )
         .and_then(|config| {
+            if !download {
+                return Ok(config);
+            }
             config.with_report_url(
                 effective
                     .get(runtime_config::LOTW_REPORT_URL_ENV_VAR)
@@ -479,7 +488,10 @@ impl DeveloperLogbookService {
         )
         .with_timeout(Duration::from_secs(timeout_seconds.max(1)));
 
-        lotw::LotwClient::new(config).map_err(|error| error.to_string())
+        let station = self.runtime_config.effective_station_profile().await;
+        lotw::LotwClient::new(config)
+            .map(|client| client.with_upload_station(station))
+            .map_err(|error| error.to_string())
     }
 
     /// Push a single QSO to QRZ for the per-RPC `sync_to_qrz=true` paths on
@@ -562,6 +574,9 @@ impl DeveloperLogbookService {
         stored: &mut qsoripper_core::proto::qsoripper::domain::QsoRecord,
         original_create: Option<&str>,
     ) -> (bool, Option<String>, bool) {
+        if qsoripper_core::storage::lotw_upload_excluded(stored) {
+            return (false, Some("This QSO excludes LoTW upload.".into()), true);
+        }
         let _upload_guard = self.lotw_upload_lock.lock().await;
         if original_create.is_none() {
             if let Err(error) = ensure_resolved_create_sync(
@@ -574,7 +589,7 @@ impl DeveloperLogbookService {
                 return (false, Some(error), false);
             }
         }
-        let client = match self.build_lotw_client().await {
+        let client = match self.build_lotw_client(true, false).await {
             Ok(client) => client,
             Err(error) => {
                 let unsent = mark_create_upload_not_sent(
@@ -987,10 +1002,12 @@ impl LogbookService for DeveloperLogbookService {
             } else {
                 LogQsoOnceSyncState::NotRequested as i32
             },
-            lotw_sync_state: if request.sync_to_lotw {
-                LogQsoOnceSyncState::Pending as i32
-            } else {
+            lotw_sync_state: if !request.sync_to_lotw {
                 LogQsoOnceSyncState::NotRequested as i32
+            } else if qsoripper_core::storage::lotw_upload_excluded(&qso) {
+                LogQsoOnceSyncState::Failed as i32
+            } else {
+                LogQsoOnceSyncState::Pending as i32
             },
             qrz_logid: None,
         };
@@ -1028,16 +1045,21 @@ impl LogbookService for DeveloperLogbookService {
                 .map_err(map_storage_error)?
                 .ok_or_else(|| Status::internal("Create operation is unavailable."))?;
         }
-        if request.sync_to_lotw {
-            self.run_per_op_lotw_sync(&engine, &mut qso, Some(&operation.operation_id))
+        let lotw_error = if operation.lotw_sync_state == LogQsoOnceSyncState::Pending as i32 {
+            let (_, error, _) = self
+                .run_per_op_lotw_sync(&engine, &mut qso, Some(&operation.operation_id))
                 .await;
             operation = store
                 .get_create_operation(&operation.operation_id)
                 .await
                 .map_err(map_storage_error)?
                 .ok_or_else(|| Status::internal("Create operation is unavailable."))?;
-        }
+            error
+        } else {
+            None
+        };
         let mut response = create_once_response(store, operation, true).await?;
+        response.lotw_sync_error = lotw_error.or(response.lotw_sync_error);
         if duplicate_review && response.qrz_sync_state == LogQsoOnceSyncState::Unknown as i32 {
             response.qrz_sync_error = Some(sync::DUPLICATE_REVIEW_MESSAGE.to_string());
         }
@@ -1354,7 +1376,7 @@ impl LogbookService for DeveloperLogbookService {
         }
 
         let client = self
-            .build_lotw_client()
+            .build_lotw_client(upload, download)
             .await
             .map_err(Status::failed_precondition)?;
         let engine = self.runtime_config.logbook_engine().await;
@@ -2409,9 +2431,13 @@ async fn create_once_response(
         qso_state: state as i32,
         qrz_sync_state: reported_sync(operation.qrz_sync_state),
         lotw_sync_state: reported_sync(operation.lotw_sync_state),
+        lotw_sync_error: (operation.lotw_sync_state == LogQsoOnceSyncState::Failed as i32
+            && stored
+                .as_ref()
+                .is_some_and(qsoripper_core::storage::lotw_upload_excluded))
+        .then(|| "This QSO excludes LoTW upload.".to_string()),
         qrz_logid: stored.and_then(|qso| qso.qrz_logid),
         qrz_sync_error: None,
-        lotw_sync_error: None,
     })
 }
 
@@ -2902,7 +2928,7 @@ mod tests {
     async fn lotw_client_reports_missing_and_invalid_configuration() {
         let service = test_logbook_service(test_runtime_config());
         let error = service
-            .build_lotw_client()
+            .build_lotw_client(true, true)
             .await
             .err()
             .expect("missing LoTW configuration");
@@ -2916,7 +2942,7 @@ mod tests {
         let config = Arc::new(RuntimeConfigManager::new(startup_values).expect("runtime config"));
         let service = test_logbook_service(config);
         let error = service
-            .build_lotw_client()
+            .build_lotw_client(true, true)
             .await
             .err()
             .expect("invalid LoTW timeout");
@@ -3009,6 +3035,60 @@ mod tests {
             .error
             .as_deref()
             .is_some_and(|error| error.contains("network request failed")));
+    }
+
+    #[tokio::test]
+    async fn lotw_and_qrz_only_replace_their_own_sync_metadata() {
+        use qsoripper_core::storage::{CreateSyncProvider, EngineStorage, SyncMetadata};
+        for storage in [
+            Arc::new(qsoripper_storage_memory::MemoryStorage::new()) as Arc<dyn EngineStorage>,
+            Arc::new(
+                qsoripper_storage_sqlite::SqliteStorageBuilder::new()
+                    .in_memory()
+                    .build()
+                    .unwrap(),
+            ),
+        ] {
+            let store = storage.logbook();
+            let mut qrz = SyncMetadata {
+                qrz_qso_count: 7,
+                qrz_logbook_owner: Some("W1AW".into()),
+                last_sync: Some(prost_types::Timestamp {
+                    seconds: 100,
+                    nanos: 0,
+                }),
+                ..SyncMetadata::default()
+            };
+            let lotw = SyncMetadata {
+                lotw_last_qsl: Some("2026-08-09 12:34:56".into()),
+                lotw_last_sync: Some(prost_types::Timestamp {
+                    seconds: 200,
+                    nanos: 0,
+                }),
+                ..SyncMetadata::default()
+            };
+            store
+                .update_provider_metadata(CreateSyncProvider::Qrz, &qrz)
+                .await
+                .unwrap();
+            store
+                .update_provider_metadata(CreateSyncProvider::Lotw, &lotw)
+                .await
+                .unwrap();
+            let mut both = SyncMetadata {
+                lotw_last_qsl: lotw.lotw_last_qsl,
+                lotw_last_sync: lotw.lotw_last_sync,
+                ..qrz.clone()
+            };
+            assert_eq!(both, store.get_sync_metadata().await.unwrap());
+            qrz.qrz_qso_count = 9;
+            store
+                .update_provider_metadata(CreateSyncProvider::Qrz, &qrz)
+                .await
+                .unwrap();
+            both.qrz_qso_count = 9;
+            assert_eq!(both, store.get_sync_metadata().await.unwrap());
+        }
     }
 
     #[tokio::test]
@@ -3113,6 +3193,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lotw_excluded_create_is_local_and_never_leaves_an_upload_claim() {
+        use qsoripper_core::proto::qsoripper::domain::QslStatus;
+        use qsoripper_core::proto::qsoripper::services::{
+            GetLogbookIdentityRequest, ListUnresolvedUploadsRequest, LogQsoOnceRequest,
+            LogQsoOnceSyncState,
+        };
+        let service = test_logbook_service(test_runtime_config_with_logbook(
+            StorageBackendKind::Memory,
+            None,
+            true,
+        ));
+        let id = service
+            .get_logbook_identity(Request::new(GetLogbookIdentityRequest {}))
+            .await
+            .expect("identity")
+            .into_inner()
+            .logbook_id;
+        let mut qso = sample_qso_without_station_callsign("W1AW");
+        qso.lotw_sent_status = QslStatus::Ignore.into();
+        qso.lotw_received = Some(true);
+        let request = LogQsoOnceRequest {
+            operation_id: "3b32a002-20d5-4436-a514-ed27099572e8".into(),
+            expected_logbook_id: id.clone(),
+            qso: Some(qso.clone()),
+            sync_to_lotw: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let response = service
+                .log_qso_once(Request::new(request.clone()))
+                .await
+                .expect("save")
+                .into_inner();
+            assert_eq!(response.lotw_sync_state, LogQsoOnceSyncState::Failed as i32);
+            let saved = service
+                .get_qso(Request::new(GetQsoRequest {
+                    local_id: response.local_id,
+                }))
+                .await
+                .expect("read")
+                .into_inner()
+                .qso
+                .expect("stored");
+            assert_eq!(saved.lotw_sent_status, QslStatus::Ignore as i32);
+            assert_eq!(saved.lotw_received, None);
+        }
+        qso.lotw_sent_status = QslStatus::Unspecified.into();
+        qso.lotw_sent = Some(false);
+        let response = service
+            .log_qso(Request::new(LogQsoRequest {
+                qso: Some(qso),
+                sync_to_lotw: true,
+                sync_to_qrz: false,
+            }))
+            .await
+            .expect("log")
+            .into_inner();
+        assert!(!response.lotw_sync_success);
+        let saved = service
+            .get_qso(Request::new(GetQsoRequest {
+                local_id: response.local_id,
+            }))
+            .await
+            .expect("read")
+            .into_inner()
+            .qso
+            .expect("stored");
+        assert_eq!(saved.lotw_sent_status, QslStatus::No as i32);
+        let unresolved = service
+            .list_unresolved_uploads(Request::new(ListUnresolvedUploadsRequest {
+                expected_logbook_id: id,
+            }))
+            .await
+            .expect("claims")
+            .into_inner();
+        assert!(unresolved.uploads.is_empty());
+    }
+
+    #[tokio::test]
     async fn per_operation_lotw_sync_returns_configuration_error_without_losing_qso() {
         let service = test_logbook_service(test_runtime_config_with_logbook(
             StorageBackendKind::Memory,
@@ -3136,7 +3295,7 @@ mod tests {
         assert!(logged
             .lotw_sync_error
             .as_deref()
-            .is_some_and(|error| error.contains("username")));
+            .is_some_and(|error| error.contains("station location")));
         let stored = LogbookService::get_qso(
             &service,
             Request::new(GetQsoRequest {
@@ -3893,6 +4052,7 @@ mod tests {
             .into_inner();
         assert_eq!(first.qrz_sync_state, LogQsoOnceSyncState::Failed as i32);
         assert_eq!(first.lotw_sync_state, LogQsoOnceSyncState::Failed as i32);
+        assert!(first.lotw_sync_error.is_some());
         let replay = LogbookService::log_qso_once(&service, Request::new(request))
             .await
             .unwrap()

@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Text;
 using Google.Protobuf.WellKnownTypes;
 using Grpc.Core;
+using Microsoft.Data.Sqlite;
 using QsoRipper.Domain;
 using QsoRipper.Engine.DotNet;
 using QsoRipper.Engine.QrzLogbook;
@@ -865,6 +866,46 @@ public sealed class ManagedEngineStateTests : IDisposable
         });
 
         Assert.True(IsHttpClientDisposed(originalHttpClient));
+    }
+
+    [Fact]
+    public async Task LegacyQrzSetupDoesNotReplaceLotwProgressAfterRestart()
+    {
+        var path = Path.Combine(_tempDirectory, "isolated.db");
+        var builder = new Storage.Sqlite.SqliteStorageBuilder().Path(path);
+        var last = DateTimeOffset.FromUnixTimeSeconds(1_786_275_296);
+        var saved = new Storage.SyncMetadata
+        {
+            LotwLastSync = last,
+            LotwLastQsl = "2026-08-09 12:34:56",
+            QrzQsoCount = 15,
+            QrzLogbookOwner = "KC7AVA",
+        };
+        try
+        {
+            using (var first = builder.Build())
+            {
+                await first.Logbook.UpsertSyncMetadataAsync(saved);
+            }
+
+            var legacy = Path.Combine(_tempDirectory, "dotnet-engine.json");
+            await File.WriteAllTextAsync(legacy, """{"lastSyncUtc":"2026-01-01T00:00:00Z"}""");
+            using var reopened = builder.Build();
+            var state = new ManagedEngineState(Path.Combine(_tempDirectory, "config.toml"), reopened);
+            var expected = saved with { LastSync = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero) };
+            Assert.Equal(expected, await reopened.Logbook.GetSyncMetadataAsync());
+            Assert.Equal(15U, state.GetSyncStatus().QrzQsoCount);
+        }
+        finally
+        {
+            // Release only this test's pooled file handle before the fixture removes its directory.
+            using var pool = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = path,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+            }.ConnectionString);
+            SqliteConnection.ClearPool(pool);
+        }
     }
 
     [Fact]

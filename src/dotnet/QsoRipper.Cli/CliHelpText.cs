@@ -36,6 +36,7 @@ internal static class CliHelpText
             Engine:
               status                           Show sync status and QSO counts
               sync [--force]                   Sync with QRZ logbook (--force = full sync)
+              lotw-sync [--download] [--upload]  Get LoTW confirmations or upload eligible contacts
               sync-status                      Detailed sync status and scheduling info
               upload-review-list               List uploads that need review (JSON)
               upload-review-resolve [args]     Record a decision for an upload
@@ -381,6 +382,15 @@ internal static class CliHelpText
                 a summary including downloaded, uploaded, conflict, and delete counters.
 
                   --force              Run a full sync instead of incremental
+                """,
+            "lotw-sync" => """
+                lotw-sync [--download [--full]] [--upload] [--json]
+
+                Select --download, --upload, or both.
+                --download gets confirmations. Add --full to ignore the saved time.
+                --upload sends eligible contacts through TQSL with the configured station location.
+                Check upload-review-list before you retry an upload with an unknown result.
+                --json prints the final result as JSON.
                 """,
             "sync-status" => """
                 Usage: sync-status

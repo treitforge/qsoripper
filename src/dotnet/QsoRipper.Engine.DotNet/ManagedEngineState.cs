@@ -322,7 +322,11 @@ internal sealed partial class ManagedEngineState
 
         if (loadedSetup.LastSyncUtc is { } lastSync)
         {
-            Sync(_storage.Logbook.UpsertSyncMetadataAsync(new SyncMetadata { LastSync = lastSync }));
+            var metadata = Sync(_storage.Logbook.GetSyncMetadataAsync());
+            if (metadata.LastSync is null)
+            {
+                Sync(_storage.Logbook.UpdateProviderMetadataAsync(CreateSyncProvider.Qrz, metadata with { LastSync = lastSync }));
+            }
         }
     }
 
@@ -634,13 +638,53 @@ internal sealed partial class ManagedEngineState
         }
     }
 
+    // An edit can prohibit an upload. It cannot clear a prohibition or assert provider success.
+    private static void ApplyLotwSentPolicy(QsoRecord qso, QsoRecord? existing, QsoRecord requested)
+    {
+        if (UploadClaimMetadata.IsLotwExcluded(requested) && (existing is null || !UploadClaimMetadata.IsLotwExcluded(existing)))
+        {
+            if (requested.LotwSentStatus == QslStatus.Ignore)
+            {
+                qso.ClearLotwSent();
+                qso.LotwSentStatus = QslStatus.Ignore;
+            }
+            else
+            {
+                qso.LotwSent = false;
+                qso.LotwSentStatus = QslStatus.No;
+            }
+            return;
+        }
+        if (existing?.HasLotwSent == true)
+        {
+            qso.LotwSent = existing.LotwSent;
+        }
+        else
+        {
+            qso.ClearLotwSent();
+        }
+        qso.LotwSentStatus = existing?.LotwSentStatus ?? QslStatus.Unspecified;
+    }
+
+    private static void InitializeLotwStatus(QsoRecord qso)
+    {
+        ApplyLotwSentPolicy(qso, null, qso);
+        qso.ClearLotwReceived();
+        qso.LotwReceivedStatus = QslStatus.Unspecified;
+        qso.LotwSentDate = null;
+        qso.LotwReceivedDate = null;
+        qso.LotwSyncStatus = LotwSyncStatus.LocalOnly;
+    }
+
     public LogQsoResponse LogQso(LogQsoRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
 
+        QsoRecord qso;
+        LogQsoResponse response;
         lock (_gate)
         {
-            var qso = request.Qso?.Clone() ?? throw new InvalidOperationException("qso is required.");
+            qso = request.Qso?.Clone() ?? throw new InvalidOperationException("qso is required.");
             if (GetBaseProfileNoLock() is null)
             {
                 throw new NoActiveStationProfileException();
@@ -652,13 +696,7 @@ internal sealed partial class ManagedEngineState
             qso.StationCallsign = string.Empty;
             qso.StationSnapshot = null;
             qso.SyncStatus = SyncStatus.LocalOnly;
-            qso.ClearLotwSent();
-            qso.ClearLotwReceived();
-            qso.LotwSentStatus = QslStatus.Unspecified;
-            qso.LotwReceivedStatus = QslStatus.Unspecified;
-            qso.LotwSentDate = null;
-            qso.LotwReceivedDate = null;
-            qso.LotwSyncStatus = LotwSyncStatus.LocalOnly;
+            InitializeLotwStatus(qso);
             qso.ClearQrzLogid();
             qso.ClearQrzBookid();
             qso.DeletedAt = null;
@@ -672,17 +710,16 @@ internal sealed partial class ManagedEngineState
             ValidateQsoNoLock(qso);
             ManagedQsoParity.ValidateClientFields(qso, null);
 
-            var response = new LogQsoResponse
+            response = new LogQsoResponse
             {
                 LocalId = qso.LocalId,
             };
 
             Sync(_storage.Logbook.InsertQsoAsync(qso));
             ApplySyncFlagsNoLock(qso, request.SyncToQrz, response);
-            ApplyLotwSyncFlagNoLock(qso, request.SyncToLotw, response);
-
-            return response;
         }
+        ApplyLotwSyncFlag(qso, request.SyncToLotw, response);
+        return response;
     }
 
     public GetLogbookIdentityResponse GetLogbookIdentity() => new()
@@ -698,6 +735,10 @@ internal sealed partial class ManagedEngineState
         var input = request.Qso ?? throw new LogQsoOnceValidationException("qso is required.");
         var digest = CanonicalQsoDigest.Compute(input, request.SyncToQrz, request.SyncToLotw);
 
+        QsoRecord qso;
+        var sync = new LogQsoResponse();
+        var qrzState = request.SyncToQrz ? LogQsoOnceSyncState.Pending : LogQsoOnceSyncState.NotRequested;
+        LogQsoOnceSyncState lotwState;
         lock (_gate)
         {
             if (!string.Equals(Sync(_storage.Logbook.GetLogbookIdentityAsync()), expectedIdentity, StringComparison.Ordinal))
@@ -716,7 +757,7 @@ internal sealed partial class ManagedEngineState
                 return BuildOnceResponse(existing, inserted: false);
             }
 
-            var qso = input.Clone();
+            qso = input.Clone();
             if (GetBaseProfileNoLock() is null)
             {
                 throw new NoActiveStationProfileException();
@@ -725,13 +766,7 @@ internal sealed partial class ManagedEngineState
             qso.StationCallsign = string.Empty;
             qso.StationSnapshot = null;
             qso.SyncStatus = SyncStatus.LocalOnly;
-            qso.ClearLotwSent();
-            qso.ClearLotwReceived();
-            qso.LotwSentStatus = QslStatus.Unspecified;
-            qso.LotwReceivedStatus = QslStatus.Unspecified;
-            qso.LotwSentDate = null;
-            qso.LotwReceivedDate = null;
-            qso.LotwSyncStatus = LotwSyncStatus.LocalOnly;
+            InitializeLotwStatus(qso);
             qso.ClearQrzLogid();
             qso.ClearQrzBookid();
             qso.DeletedAt = null;
@@ -752,8 +787,8 @@ internal sealed partial class ManagedEngineState
                 return BuildOnceResponse(rejected, inserted: false);
             }
 
-            var qrzState = request.SyncToQrz ? LogQsoOnceSyncState.Pending : LogQsoOnceSyncState.NotRequested;
-            var lotwState = request.SyncToLotw ? LogQsoOnceSyncState.Pending : LogQsoOnceSyncState.NotRequested;
+            lotwState = !request.SyncToLotw ? LogQsoOnceSyncState.NotRequested :
+                UploadClaimMetadata.IsLotwExcluded(qso) ? LogQsoOnceSyncState.Failed : LogQsoOnceSyncState.Pending;
             var result = Sync(_storage.Logbook.InsertLogQsoOnceAsync(expectedIdentity, operationId, digest, qso,
                 (int)qrzState, (int)lotwState));
             if (!result.Inserted)
@@ -761,7 +796,6 @@ internal sealed partial class ManagedEngineState
                 return BuildOnceResponse(result.Operation, inserted: false);
             }
 
-            var sync = new LogQsoResponse();
             if (request.SyncToQrz)
             {
                 ApplySyncFlagsNoLock(qso, true, sync, createOperationId: operationId);
@@ -777,24 +811,28 @@ internal sealed partial class ManagedEngineState
                 Sync(_storage.Logbook.SetLogQsoOperationSyncAsync(operationId, (int)qrzState, (int)lotwState,
                     null));
             }
-            if (request.SyncToLotw)
-            {
-                var definitelyUnsent = ApplyLotwSyncFlagNoLock(qso, true, sync, createOperationId: operationId);
-                lotwState = sync.LotwSyncSuccess ? LogQsoOnceSyncState.Succeeded :
-                    definitelyUnsent ? LogQsoOnceSyncState.Failed : LogQsoOnceSyncState.Unknown;
-                Sync(_storage.Logbook.SetLogQsoOperationSyncAsync(operationId, (int)qrzState, (int)lotwState,
-                    null));
-            }
-            var stored = Sync(_storage.Logbook.GetLogQsoOperationAsync(operationId))
-                ?? throw new InvalidOperationException("Saved operation could not be found.");
-            var response = BuildOnceResponse(stored, inserted: true);
-            if (response.QrzSyncState == LogQsoOnceSyncState.Unknown && sync.HasSyncError &&
-                string.Equals(sync.SyncError, QrzSyncEngine.DuplicateReviewMessage, StringComparison.Ordinal))
-            {
-                response.QrzSyncError = QrzSyncEngine.DuplicateReviewMessage;
-            }
-            return response;
         }
+        if (lotwState == LogQsoOnceSyncState.Pending)
+        {
+            var definitelyUnsent = ApplyLotwSyncFlag(qso, true, sync, createOperationId: operationId);
+            lotwState = sync.LotwSyncSuccess ? LogQsoOnceSyncState.Succeeded :
+                definitelyUnsent ? LogQsoOnceSyncState.Failed : LogQsoOnceSyncState.Unknown;
+            Sync(_storage.Logbook.SetLogQsoOperationSyncAsync(operationId, (int)qrzState, (int)lotwState,
+                null));
+        }
+        var stored = Sync(_storage.Logbook.GetLogQsoOperationAsync(operationId))
+            ?? throw new InvalidOperationException("Saved operation could not be found.");
+        var response = BuildOnceResponse(stored, inserted: true);
+        if (response.QrzSyncState == LogQsoOnceSyncState.Unknown && sync.HasSyncError &&
+            string.Equals(sync.SyncError, QrzSyncEngine.DuplicateReviewMessage, StringComparison.Ordinal))
+        {
+            response.QrzSyncError = QrzSyncEngine.DuplicateReviewMessage;
+        }
+        if (sync.HasLotwSyncError)
+        {
+            response.LotwSyncError = sync.LotwSyncError;
+        }
+        return response;
     }
 
     private static string NormalizeOperationUuid(string input, string field)
@@ -823,6 +861,10 @@ internal sealed partial class ManagedEngineState
             QrzSyncState = qrz == LogQsoOnceSyncState.Pending ? LogQsoOnceSyncState.Unknown : qrz,
             LotwSyncState = lotw == LogQsoOnceSyncState.Pending ? LogQsoOnceSyncState.Unknown : lotw,
         };
+        if (lotw == LogQsoOnceSyncState.Failed && operation.Qso is { } qso && UploadClaimMetadata.IsLotwExcluded(qso))
+        {
+            response.LotwSyncError = "This QSO excludes LoTW upload.";
+        }
         if (operation.Qso is { HasQrzLogid: true })
         {
             response.QrzLogid = operation.Qso.QrzLogid;
@@ -834,9 +876,11 @@ internal sealed partial class ManagedEngineState
     {
         ArgumentNullException.ThrowIfNull(request);
 
+        QsoRecord qso;
+        UpdateQsoResponse response;
         lock (_gate)
         {
-            var qso = request.Qso?.Clone() ?? throw new InvalidOperationException("qso is required.");
+            qso = request.Qso?.Clone() ?? throw new InvalidOperationException("qso is required.");
             var requestedLocalId = qso.LocalId?.Trim();
             if (string.IsNullOrWhiteSpace(requestedLocalId))
             {
@@ -879,14 +923,7 @@ internal sealed partial class ManagedEngineState
             }
             qso.DeletedAt = existing.DeletedAt?.Clone();
             qso.PendingRemoteDelete = existing.PendingRemoteDelete;
-            if (existing.HasLotwSent)
-            {
-                qso.LotwSent = existing.LotwSent;
-            }
-            else
-            {
-                qso.ClearLotwSent();
-            }
+            ApplyLotwSentPolicy(qso, existing, request.Qso);
             if (existing.HasLotwReceived)
             {
                 qso.LotwReceived = existing.LotwReceived;
@@ -895,18 +932,15 @@ internal sealed partial class ManagedEngineState
             {
                 qso.ClearLotwReceived();
             }
-            qso.LotwSentStatus = existing.LotwSentStatus;
             qso.LotwReceivedStatus = existing.LotwReceivedStatus;
             qso.LotwSentDate = existing.LotwSentDate?.Clone();
             qso.LotwReceivedDate = existing.LotwReceivedDate?.Clone();
-            qso.LotwSyncStatus = existing.LotwSyncStatus is LotwSyncStatus.Uploaded or LotwSyncStatus.Confirmed
-                ? LotwSyncStatus.Modified
-                : existing.LotwSyncStatus;
             qso.SyncStatus = existing.SyncStatus == SyncStatus.Synced
                 ? SyncStatus.Modified
                 : existing.SyncStatus;
 
             ManagedQsoParity.NormalizeQsoForPersistence(qso);
+            qso.LotwSyncStatus = LotwStatusAfterEdit(existing, qso);
             RetainActivation(existing, qso, importing: false);
             qso.WorkedGridUnverified = existing.WorkedGridUnverified
                 && qso.HasWorkedGrid == existing.HasWorkedGrid
@@ -915,17 +949,16 @@ internal sealed partial class ManagedEngineState
             ManagedQsoParity.ValidateClientFields(qso, existing);
             FinalizeQsoForWrite(qso, isNew: false);
 
-            var response = new UpdateQsoResponse { Success = true };
+            response = new UpdateQsoResponse { Success = true };
             // A concurrent membership correction must survive a legacy full replacement.
             if (!Sync(_storage.Logbook.UpdateQsoIfUnchangedAsync(existing, qso)))
             {
                 throw new QsoMergeConflictException("The QSO changed. Read it again before retrying.");
             }
             ApplySyncFlagsNoLock(qso, request.SyncToQrz, response);
-            ApplyLotwSyncFlagNoLock(qso, request.SyncToLotw, response);
-
-            return response;
         }
+        ApplyLotwSyncFlag(qso, request.SyncToLotw, response);
+        return response;
     }
 
     public MergeQsoUpdateResponse MergeQsoUpdate(MergeQsoUpdateRequest request)
@@ -943,9 +976,11 @@ internal sealed partial class ManagedEngineState
             throw new ArgumentException("Conflict choices require the displayed current QSO.");
         }
 
-        lock (_gate)
+        for (int attempt = 0; attempt < 8; attempt++)
         {
-            for (int attempt = 0; attempt < 8; attempt++)
+            QsoRecord qso;
+            var sync = new UpdateQsoResponse { Success = true };
+            lock (_gate)
             {
                 var existing = Sync(_storage.Logbook.GetQsoAsync(original.LocalId));
                 if (existing is null)
@@ -967,14 +1002,14 @@ internal sealed partial class ManagedEngineState
                 {
                     return MergeConflict(existing, analysis.Groups);
                 }
-                var qso = request.ResolutionCurrent is null
+                qso = request.ResolutionCurrent is null
                     ? analysis.Merged
                     : ManagedQsoMerge.Resolve(analysis, desired, request.Resolutions);
+                ApplyLotwSentPolicy(qso, existing, desired);
                 QsoImportKey.RetainOriginal(existing, qso);
-                qso.LotwSyncStatus = existing.LotwSyncStatus is LotwSyncStatus.Uploaded or LotwSyncStatus.Confirmed
-                    ? LotwSyncStatus.Modified : existing.LotwSyncStatus;
                 qso.SyncStatus = existing.SyncStatus == SyncStatus.Synced ? SyncStatus.Modified : existing.SyncStatus;
                 ManagedQsoParity.NormalizeQsoForPersistence(qso);
+                qso.LotwSyncStatus = LotwStatusAfterEdit(existing, qso);
                 RetainActivation(existing, qso, importing: false);
                 qso.WorkedGridUnverified = existing.WorkedGridUnverified
                     && qso.HasWorkedGrid == existing.HasWorkedGrid
@@ -987,29 +1022,48 @@ internal sealed partial class ManagedEngineState
                     continue;
                 }
 
-                var sync = new UpdateQsoResponse { Success = true };
                 ApplySyncFlagsNoLock(qso, request.SyncToQrz, sync);
-                ApplyLotwSyncFlagNoLock(qso, request.SyncToLotw, sync);
-                var response = new MergeQsoUpdateResponse
-                {
-                    Qso = Sync(_storage.Logbook.GetQsoAsync(qso.LocalId)) ?? qso,
-                    SyncSuccess = sync.SyncSuccess,
-                    LotwSyncSuccess = sync.LotwSyncSuccess,
-                };
-                if (sync.HasSyncError)
-                {
-                    response.SyncError = sync.SyncError;
-                }
-
-                if (sync.HasLotwSyncError)
-                {
-                    response.LotwSyncError = sync.LotwSyncError;
-                }
-
-                return response;
             }
+            ApplyLotwSyncFlag(qso, request.SyncToLotw, sync);
+            var response = new MergeQsoUpdateResponse
+            {
+                Qso = Sync(_storage.Logbook.GetQsoAsync(qso.LocalId)) ?? qso,
+                SyncSuccess = sync.SyncSuccess,
+                LotwSyncSuccess = sync.LotwSyncSuccess,
+            };
+            if (sync.HasSyncError)
+            {
+                response.SyncError = sync.SyncError;
+            }
+
+            if (sync.HasLotwSyncError)
+            {
+                response.LotwSyncError = sync.LotwSyncError;
+            }
+
+            return response;
         }
         throw new QsoMergeConflictException("The QSO changed repeatedly. Retry the update.");
+    }
+
+    private static LotwSyncStatus LotwStatusAfterEdit(QsoRecord original, QsoRecord current)
+    {
+        if (original.LotwSyncStatus is not (LotwSyncStatus.Uploaded or LotwSyncStatus.Confirmed))
+        {
+            return original.LotwSyncStatus;
+        }
+#pragma warning disable CS0612, CS0618 // Older records can have only the kHz fields.
+        var sameContact = original.StationCallsign == current.StationCallsign
+            && original.WorkedCallsign == current.WorkedCallsign
+            && Equals(original.UtcTimestamp, current.UtcTimestamp)
+            && original.Band == current.Band && original.BandRx == current.BandRx
+            && original.Mode == current.Mode && original.Submode == current.Submode
+            && original.FrequencyHz == current.FrequencyHz && original.FrequencyKhz == current.FrequencyKhz
+            && original.FrequencyRxHz == current.FrequencyRxHz && original.FrequencyRxKhz == current.FrequencyRxKhz
+            && original.PropMode == current.PropMode && original.SatName == current.SatName
+            && original.SatMode == current.SatMode;
+#pragma warning restore CS0612, CS0618
+        return sameContact ? original.LotwSyncStatus : LotwSyncStatus.Modified;
     }
 
     private static MergeQsoUpdateResponse MergeConflict(QsoRecord current, IEnumerable<QsoMergeConflictGroup> groups)
@@ -1308,8 +1362,9 @@ internal sealed partial class ManagedEngineState
         }
     }
 
-    public void EnsureLotwSyncAvailable()
+    public void EnsureLotwSyncAvailable(SyncWithLotwRequest request)
     {
+        ArgumentNullException.ThrowIfNull(request);
         lock (_gate)
         {
             if (_isLotwSyncing)
@@ -1317,7 +1372,7 @@ internal sealed partial class ManagedEngineState
                 throw new LotwConfigurationException("A LoTW sync is already in progress.");
             }
 
-            var (_, ownedClient) = CreateLotwSyncEngineNoLock();
+            var (_, ownedClient) = CreateLotwSyncEngineNoLock(request);
             ownedClient?.Dispose();
         }
     }
@@ -1334,7 +1389,7 @@ internal sealed partial class ManagedEngineState
             {
                 throw new LotwConfigurationException("A LoTW sync is already in progress.");
             }
-            (engine, ownedClient) = CreateLotwSyncEngineNoLock();
+            (engine, ownedClient) = CreateLotwSyncEngineNoLock(request);
             _isLotwSyncing = true;
         }
 
@@ -1345,7 +1400,7 @@ internal sealed partial class ManagedEngineState
                 request.HasUpload ? request.Upload : true,
                 request.HasDownload ? request.Download : true,
                 cancellationToken));
-            return new SyncWithLotwResponse
+            var response = new SyncWithLotwResponse
             {
                 TotalRecords = ToUInt32(result.TotalRecords),
                 ProcessedRecords = ToUInt32(result.ProcessedRecords),
@@ -1354,11 +1409,18 @@ internal sealed partial class ManagedEngineState
                 UnmatchedRecords = ToUInt32(result.UnmatchedRecords),
                 ConflictRecords = ToUInt32(result.ConflictRecords),
                 ErrorRecords = ToUInt32(result.ErrorRecords),
-                ConfirmationHighWater = result.ConfirmationHighWater ?? string.Empty,
                 CurrentAction = "LoTW sync completed.",
                 Complete = true,
-                Error = result.ErrorSummary ?? string.Empty,
             };
+            if (result.ConfirmationHighWater is { } highWater)
+            {
+                response.ConfirmationHighWater = highWater;
+            }
+            if (result.ErrorSummary is { } error)
+            {
+                response.Error = error;
+            }
+            return response;
         }
         finally
         {
@@ -2472,7 +2534,7 @@ internal sealed partial class ManagedEngineState
         }
     }
 
-    private bool ApplyLotwSyncFlagNoLock(QsoRecord qso, bool syncToLotw, LogQsoResponse response, string? createOperationId = null)
+    private bool ApplyLotwSyncFlag(QsoRecord qso, bool syncToLotw, LogQsoResponse response, string? createOperationId = null)
     {
         if (!syncToLotw)
         {
@@ -2482,7 +2544,7 @@ internal sealed partial class ManagedEngineState
 
         try
         {
-            var (engine, ownedClient) = CreateLotwSyncEngineNoLock();
+            var (engine, ownedClient) = CreateLotwUploadEngine();
             using (ownedClient)
             {
                 Sync(engine.UploadSingleAsync(qso.Clone(), CancellationToken.None, createOperationId));
@@ -2490,7 +2552,7 @@ internal sealed partial class ManagedEngineState
             response.LotwSyncSuccess = true;
             return false;
         }
-        catch (LotwConfigurationException exception)
+        catch (Exception exception) when (exception is LotwConfigurationException or LotwNotSentException)
         {
             response.LotwSyncSuccess = false;
             response.LotwSyncError = exception.Message;
@@ -2504,7 +2566,7 @@ internal sealed partial class ManagedEngineState
         }
     }
 
-    private void ApplyLotwSyncFlagNoLock(QsoRecord qso, bool syncToLotw, UpdateQsoResponse response)
+    private void ApplyLotwSyncFlag(QsoRecord qso, bool syncToLotw, UpdateQsoResponse response)
     {
         if (!syncToLotw)
         {
@@ -2514,7 +2576,7 @@ internal sealed partial class ManagedEngineState
 
         try
         {
-            var (engine, ownedClient) = CreateLotwSyncEngineNoLock();
+            var (engine, ownedClient) = CreateLotwUploadEngine();
             using (ownedClient)
             {
                 Sync(engine.UploadSingleAsync(qso.Clone(), CancellationToken.None));
@@ -2528,14 +2590,25 @@ internal sealed partial class ManagedEngineState
         }
     }
 
-    private (LotwSyncEngine Engine, IDisposable? OwnedClient) CreateLotwSyncEngineNoLock()
+    private (LotwSyncEngine Engine, IDisposable? OwnedClient) CreateLotwUploadEngine()
+    {
+        // Take one station snapshot under the state lock. Only the upload guard spans TQSL.
+        lock (_gate)
+        {
+            return CreateLotwSyncEngineNoLock();
+        }
+    }
+
+    private (LotwSyncEngine Engine, IDisposable? OwnedClient) CreateLotwSyncEngineNoLock(SyncWithLotwRequest? request = null)
     {
         if (_lotwApi is not null)
         {
             return (new LotwSyncEngine(_lotwApi, _storage.Logbook, _lotwUploadLocks), null);
         }
 
-        var client = new LotwClient(_lotwSettings);
+        var upload = request is null || !request.HasUpload || request.Upload;
+        var download = request is not null && (!request.HasDownload || request.Download);
+        var client = new LotwClient(_lotwSettings, upload ? GetEffectiveActiveProfileNoLock() : null, upload, download);
         return (new LotwSyncEngine(client, _storage.Logbook, _lotwUploadLocks), client);
     }
 

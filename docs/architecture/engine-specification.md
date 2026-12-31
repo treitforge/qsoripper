@@ -233,6 +233,7 @@ Creates a new QSO record in the local logbook.
 5. Capture a `StationSnapshot` from the active station context and attach it to the QSO.
 6. Set `created_at` and `updated_at` to the current UTC time.
 7. Set QRZ and LoTW sync states to local-only. Clear remote linkage, confirmation fields, and soft-delete state.
+   Keep a LoTW upload exclusion. Ignore a client claim of upload or confirmation success.
 8. Persist the record via the storage backend.
 9. If `sync_to_qrz=true`, immediately push the new record to QRZ Logbook.
    This operation uses the per-operation sync in Section 7.3.
@@ -245,12 +246,11 @@ Creates a new QSO record in the local logbook.
    - Put a clear message in `sync_error`.
    - The local save MUST succeed for all sync results.
    - If sync was not requested, set `sync_success=false` and omit `sync_error`.
-10. If `sync_to_lotw=true`, send the new record through TQSL.
-    - On success, set `lotw_sync_status=LOTW_SYNC_STATUS_UPLOADED`.
-    - Set `lotw_sent_status=QSL_STATUS_YES` and set `lotw_sent_date`.
-    - Set `LogQsoResponse.lotw_sync_success=true`.
-    - On failure, set `lotw_sync_status=LOTW_SYNC_STATUS_FAILED`.
-    - Keep the local QSO and put a safe message in `lotw_sync_error`.
+10. If `sync_to_lotw=true`, apply the upload rules in `SyncWithLotw` after the local save.
+    - Do not hold the shared logbook lock while TQSL runs.
+    - Set `LogQsoResponse.lotw_sync_success=true` on success.
+    - Keep the local QSO on failure. Put a safe message in `lotw_sync_error`.
+    - For an excluded QSO, `LogQsoOnce` records a failed LoTW request without an upload claim.
 11. Return the generated `local_id` and a successful QRZ `qrz_logid`.
     The response does not contain a `QsoRecord`.
     Clients that need the stored row call `GetQso`.
@@ -304,8 +304,11 @@ Updates an existing QSO record by `local_id`.
    - If sync was not requested, set `sync_success=false` and omit `sync_error`.
    - The local save MUST succeed for all sync results.
 7. Preserve LoTW confirmation fields from the stored record.
-   Change an uploaded or confirmed LoTW state to `LOTW_SYNC_STATUS_MODIFIED`.
-8. If `sync_to_lotw=true`, send the updated record through TQSL.
+   Keep an existing upload exclusion. Accept a new exclusion on an update, a merge, or an import refresh.
+   Change an uploaded or confirmed state to `LOTW_SYNC_STATUS_MODIFIED` only if the contact data changes.
+   Compare both callsigns, UTC start, both bands, both frequencies, mode, submode, propagation mode, satellite name, and satellite mode.
+   Changes to notes, comments, or location details for the other station do not require another upload.
+8. If `sync_to_lotw=true`, apply the upload rules in `SyncWithLotw`.
    Use the LoTW result fields in `UpdateQsoResponse`.
 9. Return `success=true`.
    The response does not contain a `QsoRecord`.
@@ -518,42 +521,73 @@ The server stream MUST contain a terminal response with `complete=true`. Engines
 
 #### SyncWithLotw
 
-Uploads local QSOs through TQSL and downloads LoTW confirmations.
+Both engines use the same upload and confirmation rules.
+An omitted `upload` or `download` field enables that phase.
+Reject a request that disables both phases with `INVALID_ARGUMENT`.
+Check the settings for each requested phase before the first response.
+Return `FAILED_PRECONDITION` if a required setting is missing or invalid.
 
-**Behavior:**
+**Upload**
 
-1. Select active QSOs with a local-only, queued, modified, or failed LoTW state.
-2. Write the selected records to a temporary ADIF file.
-3. Run TQSL in batch mode with the configured station location.
-4. Mark each successful upload as uploaded.
-5. Request the LoTW confirmation report.
-6. Use `APP_LoTW_LASTQSL` as the next incremental high-water value.
-7. Match each confirmation by station, worked callsign, band, mode, and QSO time.
-8. Permit a QSO time difference of 30 minutes or less.
-9. Mark one match as confirmed.
-10. Mark all ambiguous matches as conflicts.
-11. Count a report record with no match as unmatched.
+1. Select active QSOs in the local-only, queued, modified, or failed LoTW state.
+2. Exclude a QSO with `LOTW_QSL_SENT=N`, `I`, an unknown sent status, or an explicit false `lotw_sent`.
+   A missing flag, `R`, or `Q` permits an upload. A previous `Y` does not prevent a correction.
+3. Compare the QSO with the active station profile for this request.
+   Use the effective location, including any active session.
+   Require the same station callsign. Check the saved station snapshot if present.
+   Reject conflicting callsigns, states, counties, DXCC values, or grids.
+   For two known grids, require the shorter grid to match the start of the longer grid.
+   Count each incompatible QSO as an error. Continue with compatible QSOs.
+4. Get the LoTW upload guard for each candidate. Check the current QSO again when the store reserves the attempt.
+   Do not repeat an unresolved upload. Do not change the QRZ upload state.
+5. Check the reserved records before staging. Use one temporary ADIF file and one TQSL location for the batch.
+6. On complete success, set `lotw_sent_date`. Set `lotw_sent=true` and `lotw_sent_status=QSL_STATUS_YES` unless the operator added an exclusion.
+   Set an unchanged QSO to `LOTW_SYNC_STATUS_UPLOADED`. Keep any later confirmation, conflict, or local correction.
+7. If staging or process startup fails, the engine knows that TQSL sent no records.
+   TQSL exit code `8` also indicates that TQSL processed no records.
+   Mark each eligible QSO as failed. Release only the corresponding claims.
+   Record a failed LoTW request for the associated `LogQsoOnce` operation. Permit a later explicit sync.
+8. Keep claims for unknown results, including a timeout, partial processing, or a connection failure.
+   Do not count a partial batch as uploaded. Require operator review before another attempt.
 
-The engine keeps local notes and comments during confirmation updates.
-The engine can add missing LoTW confirmation data to the local QSO.
-Before each write, the engine checks the current QSO against the confirmation.
-If the only match no longer qualifies, count the confirmation as unmatched.
-If three conditional writes fail, count a conflict.
-Keep existing location fields and the grid marker.
-When a confirmation supplies a missing grid for a portable contact, set `worked_grid_unverified`.
-The request can disable upload or download for one sync.
-An absent upload or download field means enabled.
-A full sync does not send the saved high-water value.
+**Confirmation download**
 
-The server stream MUST contain a terminal response with `complete=true`.
-The terminal response contains upload, confirmation, unmatched, conflict, and error counts.
+1. Use the saved `APP_LoTW_LASTQSL` for an incremental request.
+   Set `qso_qslsince=1970-01-01` for a full sync or if no valid value exists.
+   This explicit date prevents an earlier account query from limiting the first download.
+2. Validate the complete ADIF report before the first write.
+   Require one header, an integer `APP_LoTW_NUMREC`, and that number of complete records.
+   Reject duplicate fields, incomplete records, or invalid dates.
+   Each record needs a call, UTC date and time, band, and mode.
+   Require `QSL_RCVD=Y` or the legacy `LOTW_QSL_RCVD=Y`. Reject a contradictory value.
+   A report error keeps the previous download time and does not undo a successful upload.
+3. Match active QSOs by station callsign, worked callsign, band, and mode.
+   Use `STATION_CALLSIGN` first. Use `APP_LoTW_OWNCALL` only as a fallback.
+   Never substitute the owner or operator.
+   If `MODE` is absent, use a recognized `APP_LoTW_MODE`.
+   Reject a match with an unknown band, an unknown mode, or conflicting submodes.
+   Permit a difference of at most 30 minutes between UTC start times, including nanoseconds.
+4. For one match, set `lotw_received=true`, `lotw_received_status=QSL_STATUS_YES`, and `LOTW_SYNC_STATUS_CONFIRMED`.
+   Use `LOTW_QSLRDATE`, then `QSLRDATE`, then the existing date. Do not invent a date.
+   Fill missing grid, state, county, country, DXCC, CQ zone, and ITU zone values for the worked station.
+   Preserve notes, comments, and existing location data.
+   Set `worked_grid_unverified` when a portable contact gets a missing grid.
+5. Check the current QSO before each conditional write.
+   Count a lost match as unmatched. Count three failed conditional writes as a conflict.
+   For multiple matches, mark the remaining candidates as conflicts. Count the report record once.
+   Count a report record without a match as unmatched.
+6. Save the new `APP_LoTW_LASTQSL` only after report processing succeeds.
+   Retain the previous value if the report omits the field.
 
-**Error semantics:**
+**Result**
 
-- `FAILED_PRECONDITION` - Required LoTW or TQSL configuration is not available.
-- TQSL and report failures do not remove local QSOs.
-- A terminal response contains failures that occur after the first stream message.
-- Error text MUST NOT contain a password, certificate passphrase, or report URL query.
+The server stream MUST end with one response that has `complete=true`.
+Report upload, confirmation, unmatched, conflict, and error counts.
+`total_records` counts active local QSOs. `processed_records` counts uploads and report records.
+Both phases can process the same QSO.
+Report failures after the first response in the terminal response.
+Keep the local QSO on failure.
+Omit credentials, raw signer output, and report queries from errors.
 
 #### GetSyncStatus
 
@@ -2201,15 +2235,19 @@ The memory backend enforces the same rules for the life of the logbook.
 
 #### `sync_metadata` table
 
-Singleton row tracking remote logbook sync state.
+One row contains the sync data for both services.
+Each sync MUST write only its own fields in one atomic operation.
+A QRZ sync cannot replace the LoTW download time or the confirmation date.
+A LoTW sync cannot replace the QRZ count, owner, or sync time.
+When the engine loads a legacy QRZ time, keep an existing time from the logbook.
 
 | Column | Type | Constraints | Description |
 |---|---|---|---|
 | `id` | `INTEGER` | `PRIMARY KEY CHECK (id = 1)` | Always 1 (singleton) |
 | `qrz_qso_count` | `INTEGER` | `NOT NULL DEFAULT 0` | QSO count reported by QRZ |
-| `last_sync_ms` | `INTEGER` | | Last sync timestamp in ms |
+| `last_sync_ms` | `INTEGER` | | Last QRZ sync timestamp in ms |
 | `qrz_logbook_owner` | `TEXT` | | QRZ logbook owner callsign |
-| `lotw_last_sync_ms` | `INTEGER` | | Latest completed LoTW sync timestamp in ms |
+| `lotw_last_sync_ms` | `INTEGER` | | Latest successful LoTW download in ms |
 | `lotw_last_qsl` | `TEXT` | | Latest `APP_LoTW_LASTQSL` value |
 
 The backend inserts a seed row `(1, 0)` during creation.
@@ -2237,7 +2275,7 @@ Cached callsign lookup results.
 
 All backends must implement the `EngineStorage` trait, which decomposes into:
 
-- **`LogbookStore`** - `insert_qso`, `update_qso`, `delete_qso`, `get_qso`, `list_qsos`, `qso_counts`, `get_sync_metadata`, `upsert_sync_metadata`
+- **`LogbookStore`** - `insert_qso`, `update_qso`, `delete_qso`, `get_qso`, `list_qsos`, `qso_counts`, `get_sync_metadata`, `upsert_sync_metadata`, `update_provider_metadata`
 - **`LookupSnapshotStore`** - `get_lookup_snapshot`, `upsert_lookup_snapshot`, `delete_lookup_snapshot`
 - **`backend_name()`** - returns the backend identifier string (for example, `"memory"`, `"sqlite"`)
 
@@ -2310,13 +2348,16 @@ Omit it when the engine cannot safely normalize the local value.
 The engine writes upload records to a temporary ADIF file.
 It runs TQSL with `-a compliant -d -l <location> -u <file> -x`.
 It adds `-p <passphrase>` only when the certificate passphrase is configured.
-The engine deletes the temporary file after TQSL stops.
+The engine removes the temporary file after TQSL stops.
+The passphrase can be visible in the process arguments. The engine discards signer output.
+The operator must verify the TQSL certificate and location against the active station profile.
 
 **Report endpoint:** `https://lotw.arrl.org/lotwuser/lotwreport.adi`
 
-The engine requests confirmed QSOs with detail fields.
-It supplies the saved `APP_LoTW_LASTQSL` value for an incremental request.
-The engine parses the returned data as ADIF.
+The engine requests confirmed QSOs with `qso_query=1`, `qso_qsl=yes`, `qso_qsldetail=yes`, `qso_mydetail=yes`, and `qso_withown=yes`.
+Use HTTPS. Permit HTTP only on `localhost`, `127.0.0.1`, or `[::1]` for local tests.
+Reject redirects and configured URLs with credentials, a query, or a fragment.
+See the confirmation rules in `SyncWithLotw` for the `qso_qslsince` value.
 
 **Credential environment variables:**
 
@@ -2551,7 +2592,7 @@ The engine must start and function even when external integrations are unavailab
 |---|---|
 | QRZ XML credentials | QRZ lookups disabled. Lookup entry points return `LookupState.LOOKUP_STATE_ERROR` with a sanitized configuration message. |
 | QRZ logbook API key | Logbook sync disabled. `SyncWithQrz` returns `FAILED_PRECONDITION`. |
-| LoTW credentials or TQSL settings | LoTW sync disabled. `SyncWithLotw` returns `FAILED_PRECONDITION`. |
+| Missing settings for a requested LoTW phase | `SyncWithLotw` returns `FAILED_PRECONDITION`. The other phase can run in a separate request. |
 | rigctld host/port | Rig control disabled. `GetRigStatus` returns `RIG_CONNECTION_STATUS_DISABLED`. |
 | NOAA weather disabled | Space weather disabled. Weather RPCs return a snapshot with `SPACE_WEATHER_STATUS_ERROR`. |
 | Contest calendar disabled | Contest lookup disabled. `GetActiveContests` returns `CONTEST_CALENDAR_STATUS_DISABLED`. |

@@ -68,6 +68,8 @@ pub enum UploadCompletion {
     },
     /// The provider was not contacted.
     NotSent,
+    /// TQSL could not start or confirmed that it processed no contacts.
+    LotwNotSent,
     /// The provider may have applied the upload.
     Unknown,
 }
@@ -82,6 +84,17 @@ pub fn upload_timestamp() -> prost_types::Timestamp {
         seconds: i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
         nanos: i32::try_from(elapsed.subsec_nanos()).unwrap_or(0),
     }
+}
+
+/// A missing sent flag permits normal sync. An explicit negative flag prevents it.
+#[must_use]
+pub fn lotw_upload_excluded(qso: &crate::proto::qsoripper::domain::QsoRecord) -> bool {
+    use crate::proto::qsoripper::domain::QslStatus;
+    qso.lotw_sent == Some(false)
+        || matches!(
+            QslStatus::try_from(qso.lotw_sent_status),
+            Ok(QslStatus::No | QslStatus::Ignore) | Err(_)
+        )
 }
 
 /// Check provider eligibility against the latest stored record.
@@ -99,13 +112,16 @@ pub fn upload_is_eligible(
             SyncStatus::try_from(qso.sync_status),
             Ok(SyncStatus::LocalOnly | SyncStatus::Modified)
         ),
-        CreateSyncProvider::Lotw => matches!(
-            LotwSyncStatus::try_from(qso.lotw_sync_status).unwrap_or(LotwSyncStatus::LocalOnly),
-            LotwSyncStatus::LocalOnly
-                | LotwSyncStatus::Queued
-                | LotwSyncStatus::Modified
-                | LotwSyncStatus::Failed
-        ),
+        CreateSyncProvider::Lotw => {
+            !lotw_upload_excluded(qso)
+                && matches!(
+                    LotwSyncStatus::try_from(qso.lotw_sync_status),
+                    Ok(LotwSyncStatus::LocalOnly
+                        | LotwSyncStatus::Queued
+                        | LotwSyncStatus::Modified
+                        | LotwSyncStatus::Failed)
+                )
+        }
     }
 }
 
@@ -242,8 +258,11 @@ pub fn apply_upload_success(
             }
         }
         CreateSyncProvider::Lotw => {
-            current.lotw_sent = Some(true);
-            current.lotw_sent_status = QslStatus::Yes as i32;
+            // The operator can exclude future uploads while this attempt is in flight.
+            if !lotw_upload_excluded(current) {
+                current.lotw_sent = Some(true);
+                current.lotw_sent_status = QslStatus::Yes as i32;
+            }
             current.lotw_sent_date = Some(upload_timestamp());
             if current.lotw_sync_status != LotwSyncStatus::Confirmed as i32
                 && current.lotw_sync_status != LotwSyncStatus::Conflict as i32

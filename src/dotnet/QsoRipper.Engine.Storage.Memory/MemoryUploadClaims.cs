@@ -85,6 +85,29 @@ public sealed partial class MemoryStorage
     }
 
     /// <inheritdoc />
+    public ValueTask FailUnsentLotwUploadAsync(UploadClaim claim)
+    {
+        ArgumentNullException.ThrowIfNull(claim);
+        lock (_lock)
+        {
+            var stored = GetMatchingClaimCore(claim);
+            if (stored.Provider != CreateSyncProvider.Lotw ||
+                (stored.CreateOperationId is { } id &&
+                    (!_createOperations.TryGetValue(id, out var operation) || operation.LotwSyncState != 2)))
+            {
+                throw new InvalidOperationException("Expected a pending LoTW upload.");
+            }
+            if (_qsos.TryGetValue(stored.LocalId, out var qso) && UploadClaimMetadata.IsEligible(qso, stored.Provider))
+            {
+                qso.LotwSyncStatus = LotwSyncStatus.Failed;
+            }
+            SetClaimOperationStateCore(stored, 4);
+            _uploadClaims.Remove((stored.LocalId, stored.Provider));
+        }
+        return default;
+    }
+
+    /// <inheritdoc />
     public ValueTask ResolveUploadClaimAsync(string expectedIdentity, UploadClaim claim, UploadClaimResolution resolution, string? qrzLogid)
     {
         ArgumentNullException.ThrowIfNull(claim);
